@@ -1,0 +1,327 @@
+"""
+风控管理器：
+  - 预交易检查（仓位上限、总敞口上限、市场数量上限）
+  - Kelly 公式仓位计算
+  - 止损检查
+  - S8: VPIN 杀生开关（Roan 对冲基金架构 — VPIN > 0.6 暂停做市）
+  - S11: 日内最大亏损次数限制（Kropanchik 交易纪律）
+  - Layer 2: 活跃挂单已承诺资金计入敞口
+  - Layer 3: USDC 余额硬限制（最后防线）
+"""
+
+from __future__ import annotations
+
+import logging
+from collections import deque
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING, Callable, Optional
+
+from src.data.orderbook import OrderbookManager
+from src.execution.position_manager import PositionManager
+
+if TYPE_CHECKING:
+    from src.execution.order_manager import OrderManager
+
+logger = logging.getLogger(__name__)
+
+
+class RiskManager:
+    """
+    风控规则：
+    1. 单市场最大持仓（USDC）
+    2. 跨市场总敞口上限
+    3. 同时参与市场数量上限
+    4. 止损：若持仓亏损超过阈值，返回平仓信号
+    5. Kelly 公式计算最优仓位大小
+    6. VPIN 杀生开关：知情交易者活跃时暂停下单
+    7. 日内连续亏损限制
+    """
+
+    def __init__(
+        self,
+        config: dict,
+        position_manager: PositionManager,
+        order_manager: Optional[OrderManager] = None,
+        balance_func: Optional[Callable[[], float]] = None,
+    ):
+        risk_cfg = config["risk"]
+        self.max_position_usdc = risk_cfg["max_position_usdc"]
+        self.max_total_usdc = risk_cfg["max_total_usdc"]
+        self.kelly_fraction = risk_cfg["kelly_fraction"]
+        self.stop_loss_pct = risk_cfg["stop_loss_pct"]
+        self.max_markets = risk_cfg["max_markets"]
+        self.pos_mgr = position_manager
+
+        # Layer 2: 活跃挂单敞口追踪
+        self.order_mgr = order_manager
+
+        # Layer 3: 余额硬限制
+        self._get_balance = balance_func
+        self.min_balance_usdc = risk_cfg.get("min_balance_usdc", 10.0)
+
+        # S8: VPIN 杀生开关
+        self.vpin_kill_threshold = risk_cfg.get("vpin_kill_threshold", 0.60)
+        self._vpin_killed = False  # 当前是否被 VPIN 杀生
+
+        # S11: 日内亏损计数
+        self.max_daily_losses = risk_cfg.get("max_daily_losses", 4)
+        self._daily_loss_count = 0
+        self._daily_loss_date: Optional[str] = None  # "YYYY-MM-DD"
+        self._daily_killed = False
+
+    # ------------------------------------------------------------------
+    # S8: VPIN 计算与杀生开关
+    # ------------------------------------------------------------------
+    def compute_vpin(self, ob_manager: OrderbookManager, token_ids: list[str]) -> float:
+        """
+        简化版 VPIN：基于当前订单簿快照的买卖量失衡。
+        VPIN = |V_buy - V_sell| / (V_buy + V_sell)
+        ∈ [0, 1]，高值表示知情交易者活跃。
+
+        完整 VPIN 需要滚动交易数据，此处用订单簿深度近似。
+        """
+        total_bid = 0.0
+        total_ask = 0.0
+        for tid in token_ids:
+            book = ob_manager.get_book(tid)
+            if book is None:
+                continue
+            total_bid += sum(level.size for level in book.bids[:10])
+            total_ask += sum(level.size for level in book.asks[:10])
+        total = total_bid + total_ask
+        if total == 0:
+            return 0.0
+        return abs(total_bid - total_ask) / total
+
+    def check_vpin(self, ob_manager: OrderbookManager, token_ids: list[str]) -> bool:
+        """
+        检查 VPIN 是否触发杀生开关。
+        返回 True = 允许交易，False = 暂停交易。
+        """
+        vpin = self.compute_vpin(ob_manager, token_ids)
+        if vpin >= self.vpin_kill_threshold:
+            if not self._vpin_killed:
+                logger.warning(
+                    f"VPIN 杀生开关触发! VPIN={vpin:.3f} >= {self.vpin_kill_threshold} — 暂停下单"
+                )
+                self._vpin_killed = True
+            return False
+        if self._vpin_killed:
+            logger.info(f"VPIN 恢复正常: {vpin:.3f} < {self.vpin_kill_threshold} — 恢复交易")
+            self._vpin_killed = False
+        return True
+
+    @property
+    def is_vpin_killed(self) -> bool:
+        return self._vpin_killed
+
+    # ------------------------------------------------------------------
+    # S11: 日内亏损计数
+    # ------------------------------------------------------------------
+    def record_loss(self) -> None:
+        """记录一笔亏损交易。当日亏损达上限时触发停机。"""
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        if self._daily_loss_date != today:
+            self._daily_loss_date = today
+            self._daily_loss_count = 0
+            self._daily_killed = False
+
+        self._daily_loss_count += 1
+        if self._daily_loss_count >= self.max_daily_losses:
+            if not self._daily_killed:
+                logger.warning(
+                    f"日内亏损限制触发! 已亏损 {self._daily_loss_count} 笔 >= {self.max_daily_losses} — 今日停机"
+                )
+                self._daily_killed = True
+
+    def record_win(self) -> None:
+        """记录一笔盈利交易（不重置亏损计数，但保持追踪）。"""
+        pass
+
+    @property
+    def is_daily_killed(self) -> bool:
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        if self._daily_loss_date != today:
+            return False
+        return self._daily_killed
+
+    # ------------------------------------------------------------------
+    # 原有风控
+    # ------------------------------------------------------------------
+    def _count_active_markets(self) -> int:
+        """
+        实时计算当前活跃市场数 = 有持仓的市场 + 有挂单但无持仓的市场。
+        每次调用都重新计算，避免循环内使用过期计数。
+        """
+        # 有持仓的市场
+        pos_ids = {p.market_id for p in self.pos_mgr.all_positions()}
+        market_ids = set(pos_ids)
+        # 有活跃挂单但无持仓的市场
+        order_ids = set()
+        if self.order_mgr:
+            for o in self.order_mgr.all_active_orders():
+                order_ids.add(o.market_id)
+                market_ids.add(o.market_id)
+        count = len(market_ids)
+        # [DIAG] 临时诊断
+        if count > 0 and not pos_ids:
+            import time as _t
+            _now = int(_t.time())
+            if not hasattr(self, '_last_rc_diag') or _now - self._last_rc_diag >= 30:
+                self._last_rc_diag = _now
+                order_keys = list(self.order_mgr._active_orders.keys()) if self.order_mgr else []
+                logger.info(
+                    f"[RC-DIAG] count={count} pos={pos_ids} "
+                    f"order_market_ids={order_ids} order_keys={order_keys}"
+                )
+        return count
+
+    def check_order(
+        self,
+        market_id: str,
+        requested_size: float,
+    ) -> tuple[bool, float, str]:
+        """
+        预交易检查（三层防御）。
+        返回 (allowed: bool, allowed_size: float, reason: str)
+
+        注意: 市场计数在内部实时计算，不再依赖外部传入（防止循环内过期）。
+        """
+        # 0. VPIN / 日内亏损杀生检查
+        if self._vpin_killed:
+            return False, 0.0, "VPIN 杀生开关已触发，暂停交易"
+        if self.is_daily_killed:
+            return False, 0.0, f"日内亏损已达 {self._daily_loss_count} 笔，今日停机"
+
+        # Layer 3: USDC 余额硬限制 — 最后防线
+        if self._get_balance is not None:
+            balance = self._get_balance()
+            if balance < self.min_balance_usdc:
+                return False, 0.0, f"USDC 余额不足: ${balance:.2f} < ${self.min_balance_usdc:.2f}"
+
+        # 1. 市场数量限制（实时计算，新市场才检查）
+        existing_pos = self.pos_mgr.get_position(market_id)
+        has_active_order = self.order_mgr and self.order_mgr.get_active_order(market_id) is not None
+        if existing_pos is None and not has_active_order:
+            current_market_count = self._count_active_markets()
+            if current_market_count >= self.max_markets:
+                return False, 0.0, f"已达市场数量上限 ({current_market_count}/{self.max_markets})"
+
+        # 2. 单市场持仓上限（持仓 + 活跃挂单）
+        current_exposure = self.pos_mgr.market_exposure(market_id) + self._committed_market_exposure(market_id)
+        remaining_market = self.max_position_usdc - current_exposure
+        if remaining_market <= 0:
+            return False, 0.0, f"市场 {market_id[:16]} 已达仓位上限 (敞口=${current_exposure:.2f})"
+
+        # 3. 总敞口上限（持仓 + 活跃挂单）
+        total_exposure = self.pos_mgr.total_exposure() + self._committed_total_exposure()
+        remaining_total = self.max_total_usdc - total_exposure
+        if remaining_total <= 0:
+            return False, 0.0, f"总敞口已达上限 (${total_exposure:.2f}/${self.max_total_usdc:.2f})"
+
+        # 4. 计算实际允许金额（USDC）
+        allowed = min(requested_size, remaining_market, remaining_total)
+        if allowed < 5.0:
+            return False, 0.0, "允许金额不足 5 USDC（Polymarket 最小下单量）"
+
+        return True, allowed, "OK"
+
+    # ------------------------------------------------------------------
+    # Layer 2: 活跃挂单已承诺资金
+    # ------------------------------------------------------------------
+    def _committed_market_exposure(self, market_id: str) -> float:
+        """活跃挂单中该市场的已承诺资金（尚未成交但已占用额度）。"""
+        if self.order_mgr is None:
+            return 0.0
+        # 如果 pos_mgr 已有该市场持仓（已通过 record_fill 记录），不重复计算
+        if self.pos_mgr.get_position(market_id) is not None:
+            return 0.0
+        order = self.order_mgr.get_active_order(market_id)
+        if order is None:
+            return 0.0
+        return order.cost_usdc  # price * shares = USDC
+
+    def _committed_total_exposure(self) -> float:
+        """所有活跃挂单的已承诺资金总和（排除已有持仓的市场避免重复计算）。"""
+        if self.order_mgr is None:
+            return 0.0
+        total = 0.0
+        for o in self.order_mgr.all_active_orders():
+            if self.pos_mgr.get_position(o.market_id) is not None:
+                continue  # 已在 pos_mgr 中计算
+            total += o.cost_usdc  # price * shares = USDC
+        return total
+
+    def kelly_size(
+        self,
+        edge: float,
+        win_prob: float,
+        bankroll: float,
+        odds: float = 1.0,
+    ) -> float:
+        """
+        Kelly 公式：f* = (b*p - q) / b
+          b = odds（净赔率，二元市场约为 1/price - 1）
+          p = 胜率（win_prob）
+          q = 1 - p
+
+        返回建议仓位（USDC），已乘以 kelly_fraction 保守系数。
+        """
+        if edge <= 0 or win_prob <= 0 or win_prob >= 1:
+            return 0.0
+        q = 1.0 - win_prob
+        b = odds if odds > 0 else 1.0
+        kelly_pct = (b * win_prob - q) / b
+        kelly_pct = max(0.0, kelly_pct)
+        size = bankroll * kelly_pct * self.kelly_fraction
+        return min(size, self.max_position_usdc)
+
+    def check_stop_loss(self, market_id: str) -> bool:
+        """
+        检查指定市场是否触发止损。
+        返回 True 表示应当平仓（Stop Loss）。
+
+        注意: 仅在 current_price > 0 时检查（价格未更新时跳过，避免 -100% 误触发）。
+        """
+        pos = self.pos_mgr.get_position(market_id)
+        if pos is None:
+            return False
+        # current_price 默认为 0，未更新前不触发止损
+        if pos.current_price <= 0:
+            return False
+        if pos.unrealized_pnl_pct <= -self.stop_loss_pct:
+            logger.warning(
+                f"止损触发! 市场={market_id[:20]} "
+                f"未实现亏损={pos.unrealized_pnl_pct:.1%}"
+            )
+            return True
+        return False
+
+    def should_close_near_resolution(self, market, position) -> bool:
+        """
+        若市场临近结算且持仓亏损，提前平仓锁定损失。
+        （二元市场到期变为 0 或 1，临近时市场价即公允价）
+        """
+        if not market.is_near_resolution:
+            return False
+        if position.unrealized_pnl < 0 and position.current_price < position.avg_price * 0.5:
+            return True
+        return False
+
+    def get_risk_summary(self) -> dict:
+        pos_exp = self.pos_mgr.total_exposure()
+        committed = self._committed_total_exposure()
+        total_exp = pos_exp + committed
+        return {
+            "total_exposure": total_exp,
+            "position_exposure": pos_exp,
+            "committed_capital": committed,
+            "max_total_usdc": self.max_total_usdc,
+            "exposure_utilization": total_exp / self.max_total_usdc if self.max_total_usdc > 0 else 0,
+            "active_markets": len(self.pos_mgr.all_positions()),
+            "total_pnl": self.pos_mgr.total_pnl,
+            "win_rate": self.pos_mgr.win_rate,
+            "vpin_killed": self._vpin_killed,
+            "daily_losses": self._daily_loss_count,
+            "daily_killed": self.is_daily_killed,
+        }

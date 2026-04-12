@@ -1,0 +1,386 @@
+"""
+Polymarket 订单簿管理器（WebSocket 实时订阅）
+维护每个 token_id 的最新订单簿状态，计算订单簿失衡指标。
+"""
+
+import asyncio
+import json
+import logging
+from dataclasses import dataclass, field
+from typing import Optional
+
+import websockets
+
+logger = logging.getLogger(__name__)
+
+POLY_WS_URL = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
+
+
+@dataclass
+class Level:
+    price: float
+    size: float
+
+
+@dataclass
+class OrderBook:
+    token_id: str
+    bids: list[Level] = field(default_factory=list)  # 排序后降序: [best_bid, ..., 0.01]
+    asks: list[Level] = field(default_factory=list)  # 排序后升序: [best_ask, ..., 0.99]
+
+    @property
+    def best_bid(self) -> Optional[float]:
+        return self.bids[0].price if self.bids else None
+
+    @property
+    def best_ask(self) -> Optional[float]:
+        return self.asks[0].price if self.asks else None
+
+    @property
+    def mid_price(self) -> Optional[float]:
+        if self.best_bid and self.best_ask:
+            return (self.best_bid + self.best_ask) / 2
+        return None
+
+    @property
+    def spread(self) -> Optional[float]:
+        if self.best_bid and self.best_ask:
+            return self.best_ask - self.best_bid
+        return None
+
+    def imbalance(self, depth: int = 5) -> float:
+        """
+        订单簿失衡指标（OBI）= bid_vol / (bid_vol + ask_vol)
+        范围 [0, 1]，> 0.5 表示买方力量更强（偏向 Up）。
+        """
+        bid_vol = sum(l.size for l in self.bids[:depth])
+        ask_vol = sum(l.size for l in self.asks[:depth])
+        total = bid_vol + ask_vol
+        if total == 0:
+            return 0.5
+        return bid_vol / total
+
+
+class _InvalidTokenError(Exception):
+    """WS 返回 INVALID OPERATION，需要重连。"""
+    pass
+
+
+class OrderbookManager:
+    """
+    订阅 Polymarket WebSocket，维护多个 token_id 的实时订单簿。
+
+    设计原则（v3 — 简化版）：
+    - 不再使用 _sub_loop + pending queue（容易导致 INVALID 毒化连接后无法恢复）
+    - 所有订阅通过 _safe_subscribe_all 在连接建立时完成
+    - 新 token 加入时，触发 WS 重连以重新订阅
+    - 每 30s 检查一次是否有未订阅的 token，自动重连
+    """
+
+    def __init__(self):
+        self._books: dict[str, OrderBook] = {}
+        self._subscribed: set[str] = set()          # 期望订阅的 token 集合
+        self._ws_subscribed: set[str] = set()        # WS 上实际已订阅的 token
+        self._invalid_tokens: dict[str, float] = {}  # WS 拒绝的 token → 标记时间戳
+        self._invalid_retry_s = 120.0                 # INVALID token 重试间隔（秒）
+        self._running = False
+        self._ws_task: Optional[asyncio.Task] = None
+        self._ws: Optional[websockets.WebSocketClientProtocol] = None
+        self._needs_reconnect = asyncio.Event()      # 信号: 需要重连以更新订阅
+
+    async def start(self) -> None:
+        self._running = True
+        self._ws_task = asyncio.create_task(self._run(), name="orderbook_ws")
+        logger.info("订单簿 WebSocket 管理器启动")
+
+    async def stop(self) -> None:
+        self._running = False
+        self._needs_reconnect.set()  # 唤醒等待中的 recv_loop
+        if self._ws_task:
+            self._ws_task.cancel()
+            try:
+                await self._ws_task
+            except asyncio.CancelledError:
+                pass
+        logger.info("订单簿 WebSocket 管理器已停止")
+
+    async def subscribe(self, token_ids: list[str]) -> None:
+        """订阅一批 token_id 的订单簿更新。"""
+        import time as _t
+        now_ts = _t.time()
+
+        # 清除过期的 INVALID 标记（允许重试）
+        expired = [
+            tid for tid, ts in self._invalid_tokens.items()
+            if now_ts - ts >= self._invalid_retry_s
+        ]
+        for tid in expired:
+            del self._invalid_tokens[tid]
+            self._ws_subscribed.discard(tid)
+            logger.info(f"INVALID 标记过期，允许重试: {tid[:30]}...")
+
+        new_tokens = False
+        for tid in token_ids:
+            if tid not in self._subscribed:
+                self._subscribed.add(tid)
+                self._books[tid] = OrderBook(token_id=tid)
+                new_tokens = True
+            elif tid in self._books and not self._books[tid].bids and not self._books[tid].asks:
+                # 已订阅但无数据 — 可能需要重新订阅
+                if tid not in self._ws_subscribed and tid not in self._invalid_tokens:
+                    new_tokens = True
+
+        # 检查是否有 token 需要新订阅（不在 WS 上且非无效）
+        need_sub = self._subscribed - self._ws_subscribed - set(self._invalid_tokens.keys())
+        if need_sub and new_tokens:
+            logger.info(f"需要订阅 {len(need_sub)} 个新 token，触发 WS 重连")
+            self._needs_reconnect.set()
+
+    def get_book(self, token_id: str) -> Optional[OrderBook]:
+        book = self._books.get(token_id)
+        if book and not book.bids and not book.asks:
+            return None
+        return book
+
+    def cleanup_stale(self, active_token_ids: set[str]) -> None:
+        """清理过期 token 的订阅和订单簿数据，防止累积。"""
+        stale = self._subscribed - active_token_ids
+        if stale:
+            for tid in stale:
+                self._subscribed.discard(tid)
+                self._ws_subscribed.discard(tid)
+                self._books.pop(tid, None)
+                self._invalid_tokens.pop(tid, None)
+            logger.debug(f"清理 {len(stale)} 个过期 token 订阅")
+
+    def get_imbalance(self, token_id: str, depth: int = 5) -> float:
+        book = self._books.get(token_id)
+        if book is None:
+            return 0.5
+        return book.imbalance(depth)
+
+    async def _run(self) -> None:
+        retry_delay = 2.0
+        while self._running:
+            self._needs_reconnect.clear()
+            try:
+                async with websockets.connect(
+                    POLY_WS_URL,
+                    ping_interval=20,
+                    ping_timeout=20,
+                    close_timeout=5,
+                ) as ws:
+                    self._ws = ws
+                    self._ws_subscribed.clear()
+                    retry_delay = 2.0
+                    logger.info("Polymarket 订单簿 WS 连接成功")
+
+                    # 逐个订阅，检测 INVALID OPERATION
+                    if self._subscribed:
+                        await self._safe_subscribe_all(ws, list(self._subscribed))
+
+                    # 接收消息（同时监听重连信号）
+                    await self._recv_loop(ws)
+
+            except asyncio.CancelledError:
+                break
+            except _InvalidTokenError:
+                logger.info("WS 因无效 token 重连（已标记，重连后跳过）")
+                self._ws = None
+                await asyncio.sleep(0.5)
+                continue
+            except Exception as e:
+                logger.warning(f"订单簿 WS 断线: {e}，{retry_delay:.0f}s 后重连")
+                self._ws = None
+                await asyncio.sleep(retry_delay)
+                retry_delay = min(retry_delay * 2, 60.0)
+
+    async def _recv_loop(self, ws) -> None:
+        msg_count = 0
+        import time as _time
+        last_report = _time.time()
+
+        while self._running:
+            # 检查是否需要重连（新 token 要订阅）
+            if self._needs_reconnect.is_set():
+                logger.info("收到重连信号，断开以重新订阅")
+                return  # 正常退出，_run 的 while 循环会重连
+
+            try:
+                raw = await asyncio.wait_for(ws.recv(), timeout=1.0)
+            except asyncio.TimeoutError:
+                continue
+            except websockets.ConnectionClosed:
+                logger.warning("WS 连接已关闭")
+                return
+
+            # INVALID OPERATION: WS 不再推送数据，必须重连
+            if isinstance(raw, str) and "INVALID" in raw:
+                logger.warning("WS INVALID OPERATION，重连")
+                raise _InvalidTokenError("recv_loop")
+
+            self._handle_message(raw)
+            msg_count += 1
+            now = _time.time()
+            if now - last_report >= 60:
+                books_with_data = sum(
+                    1 for b in self._books.values()
+                    if b.bids or b.asks
+                )
+                logger.info(
+                    f"订单簿 WS: {msg_count}条消息/min "
+                    f"有数据={books_with_data}/{len(self._books)}本 "
+                    f"WS订阅={len(self._ws_subscribed)} "
+                    f"无效={len(self._invalid_tokens)}个"
+                )
+                msg_count = 0
+                last_report = now
+
+    async def _safe_subscribe_all(self, ws, token_ids: list[str]) -> None:
+        """
+        逐个订阅并检测 INVALID OPERATION（仅在 recv_loop 启动前调用）。
+        遇到 INVALID 时标记该 token 并立即重连（INVALID 会毒化连接）。
+        经过几轮重连后所有无效 token 都被标记，有效 token 正常订阅。
+        """
+        valid_count = 0
+        for tid in token_ids:
+            if tid in self._invalid_tokens:
+                continue
+            msg = {
+                "type": "subscribe",
+                "channel": "order_book",
+                "assets_ids": [tid],
+            }
+            await ws.send(json.dumps(msg))
+
+            # 读取多条消息（最多 5 条或 2 秒），检测 INVALID
+            got_data = False
+            read_deadline = asyncio.get_event_loop().time() + 2.0
+            for _ in range(5):
+                remaining = read_deadline - asyncio.get_event_loop().time()
+                if remaining <= 0:
+                    break
+                try:
+                    raw = await asyncio.wait_for(ws.recv(), timeout=min(remaining, 0.5))
+                    if isinstance(raw, str) and "INVALID" in raw:
+                        import time as _t
+                        self._invalid_tokens[tid] = _t.time()
+                        logger.warning(f"WS INVALID: {tid[:30]}... (已标记 {len(self._invalid_tokens)} 个, {self._invalid_retry_s:.0f}s后重试)")
+                        raise _InvalidTokenError(tid)
+                    self._handle_message(raw)
+                    got_data = True
+                except asyncio.TimeoutError:
+                    break
+            self._ws_subscribed.add(tid)
+            valid_count += 1
+
+        # 排水检查：读取残余消息，检测延迟的 INVALID
+        drain_end = asyncio.get_event_loop().time() + 1.5
+        while asyncio.get_event_loop().time() < drain_end:
+            try:
+                raw = await asyncio.wait_for(ws.recv(), timeout=0.5)
+                if isinstance(raw, str) and "INVALID" in raw:
+                    logger.warning(f"排水阶段检测到延迟 INVALID (已标记)")
+                    # 无法确定是哪个 token，但连接已毒化
+                    raise _InvalidTokenError("drain_phase")
+                self._handle_message(raw)
+            except asyncio.TimeoutError:
+                break
+
+        logger.info(f"订阅完成: {valid_count} 有效, {len(self._invalid_tokens)} 无效")
+
+    def _handle_message(self, raw: str) -> None:
+        try:
+            data = json.loads(raw)
+        except Exception:
+            return
+
+        # Polymarket WS 可能发送批量消息（JSON array）
+        if isinstance(data, list):
+            for item in data:
+                if isinstance(item, dict):
+                    self._process_message(item)
+            return
+        if isinstance(data, dict):
+            self._process_message(data)
+
+    def _process_message(self, msg: dict) -> None:
+        msg_type = msg.get("type") or msg.get("event_type", "")
+        asset_id = msg.get("asset_id") or msg.get("market", "")
+
+        if not asset_id or asset_id not in self._books:
+            if "price_changes" in msg:
+                self._process_price_changes(msg["price_changes"])
+            return
+
+        book = self._books[asset_id]
+
+        if msg_type in ("book", "snapshot") or (
+            not msg_type and ("bids" in msg or "asks" in msg)
+        ):
+            # 全量快照（Polymarket WS 快照可能不带 type 字段）
+            book.bids = self._parse_levels(msg.get("bids", []))
+            book.asks = self._parse_levels(msg.get("asks", []))
+            book.bids.sort(key=lambda l: -l.price)
+            book.asks.sort(key=lambda l: l.price)
+            logger.debug(
+                f"订单簿快照: asset={asset_id[:20]}... "
+                f"bids={len(book.bids)} asks={len(book.asks)} "
+                f"best_bid={book.best_bid} best_ask={book.best_ask}"
+            )
+
+        elif msg_type in ("price_change", "update"):
+            changes = msg.get("changes") or msg.get("price_changes", [])
+            for update in changes:
+                side = update.get("side", "").upper()
+                price = float(update.get("price", 0))
+                size = float(update.get("size", 0))
+                self._apply_update(book, side, price, size)
+
+    def _process_price_changes(self, changes: list) -> None:
+        """处理无顶层 asset_id 的 price_change 消息。"""
+        for change in changes:
+            aid = change.get("asset_id", "")
+            if aid not in self._books:
+                continue
+            book = self._books[aid]
+            side = change.get("side", "").upper()
+            price = float(change.get("price", 0))
+            size = float(change.get("size", 0))
+            self._apply_update(book, side, price, size)
+
+    def _parse_levels(self, raw_levels: list) -> list[Level]:
+        levels = []
+        for item in raw_levels:
+            try:
+                if isinstance(item, dict):
+                    price = float(item.get("price", item.get("p", 0)))
+                    size = float(item.get("size", item.get("s", 0)))
+                elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                    price, size = float(item[0]), float(item[1])
+                else:
+                    continue
+                if size > 0:
+                    levels.append(Level(price=price, size=size))
+            except Exception:
+                continue
+        return levels
+
+    def _apply_update(self, book: OrderBook, side: str, price: float, size: float) -> None:
+        levels = book.bids if side == "BUY" else book.asks
+
+        for i, lvl in enumerate(levels):
+            if abs(lvl.price - price) < 1e-6:
+                if size == 0:
+                    levels.pop(i)
+                else:
+                    lvl.size = size
+                break
+        else:
+            if size > 0:
+                levels.append(Level(price=price, size=size))
+
+        if side == "BUY":
+            book.bids.sort(key=lambda l: -l.price)
+        else:
+            book.asks.sort(key=lambda l: l.price)

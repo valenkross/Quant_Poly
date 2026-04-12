@@ -1,0 +1,321 @@
+"""
+Rich TUI 仪表盘：实时显示交易状态、持仓、信号和 P&L。
+每秒刷新一次，使用 rich.Live + Layout。
+"""
+
+from datetime import datetime, timezone
+from typing import Optional
+
+from rich.columns import Columns
+from rich.console import Console
+from rich.layout import Layout
+from rich.live import Live
+from rich.panel import Panel
+from rich.table import Table
+from rich.text import Text
+from rich import box
+
+from src.data.btc_feed import BtcFeed
+from src.execution.position_manager import PositionManager, TradeRecord
+from src.execution.order_manager import OrderManager
+from src.strategy.signal import Signal
+from src.discovery.market_scanner import Market
+
+
+console = Console()
+
+
+def _fmt_pnl(val: float) -> Text:
+    if val > 0:
+        return Text(f"+{val:.2f}", style="bold green")
+    elif val < 0:
+        return Text(f"{val:.2f}", style="bold red")
+    return Text(f"{val:.2f}", style="dim")
+
+
+def _fmt_direction(direction: str) -> Text:
+    if direction == "UP":
+        return Text("▲ UP", style="bold green")
+    elif direction == "DOWN":
+        return Text("▼ DOWN", style="bold red")
+    return Text("— NONE", style="dim")
+
+
+def _fmt_edge(edge: float) -> Text:
+    if edge >= 0.05:
+        return Text(f"{edge:+.3f}", style="bold green")
+    elif edge >= 0.03:
+        return Text(f"{edge:+.3f}", style="green")
+    return Text(f"{edge:+.3f}", style="dim")
+
+
+def build_header(btc_feed: BtcFeed, balance: float, dry_run: bool, state: str = "") -> Panel:
+    price = btc_feed.get_price()
+    vol = btc_feed.get_volatility()
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    price_str = f"${price:,.2f}" if price else "N/A"
+
+    if dry_run:
+        mode_str = "[bold yellow]纸交易[/]"
+    elif state == "TRADING":
+        mode_str = "[bold green on black] ▶ 实盘交易中 [/]"
+    elif state == "CONFIRMING":
+        mode_str = "[bold yellow on black] ? 按 Y 确认启动 / N 取消 [/]"
+    elif state == "STOPPED":
+        mode_str = "[bold red on white] ■ 已紧急停止 [/]"
+    else:  # OBSERVING
+        mode_str = "[bold cyan]观察模式[/]"
+
+    content = (
+        f"[bold cyan]BTC/USDT:[/] [bold white]{price_str}[/]  "
+        f"[dim]Vol(60m): {vol:.2f}[/]  "
+        f"[bold cyan]余额:[/] [bold white]${balance:.2f}[/]  "
+        f"模式: {mode_str}  [dim]{now}[/]"
+    )
+    return Panel(content, title="[bold]BTC 5min Quant Trader[/]", border_style="blue")
+
+
+def build_markets_table(
+    markets: list[Market],
+    signals: dict[str, Signal],
+    pos_mgr: PositionManager,
+    order_mgr: OrderManager,
+) -> Panel:
+    table = Table(
+        box=box.SIMPLE_HEAVY,
+        show_header=True,
+        header_style="bold magenta",
+        expand=True,
+    )
+    table.add_column("市场", style="cyan", no_wrap=True)
+    table.add_column("剩余时间", justify="right")
+    table.add_column("公允P(Up)", justify="right")
+    table.add_column("市场价", justify="right")
+    table.add_column("Edge", justify="right")
+    table.add_column("信号", justify="center")
+    table.add_column("持仓", justify="right")
+    table.add_column("未实现P&L", justify="right")
+
+    for market in markets:
+        sig = signals.get(market.market_id)
+        pos = pos_mgr.get_position(market.market_id)
+        order = order_mgr.get_active_order(market.market_id)
+
+        # 剩余时间格式化
+        remaining = market.seconds_remaining
+        if remaining > 60:
+            time_str = f"{remaining/60:.1f}m"
+        else:
+            time_str = f"[bold red]{remaining:.0f}s[/]"
+
+        # 信号列
+        if sig:
+            fv_str = f"{sig.fair_value_up:.3f}"
+            mid_str = f"{sig.market_mid_up:.3f}"
+            edge_text = _fmt_edge(sig.combined_score)
+            dir_text = _fmt_direction(sig.direction)
+        else:
+            fv_str = "—"
+            mid_str = "—"
+            edge_text = Text("—", style="dim")
+            dir_text = Text("—", style="dim")
+
+        # 持仓列
+        if pos:
+            pos_str = f"${pos.cost:.2f} {pos.direction}"
+            pnl_text = _fmt_pnl(pos.unrealized_pnl)
+        elif order:
+            pos_str = f"[dim]挂单 ${order.size:.2f}[/]"
+            pnl_text = Text("—", style="dim")
+        else:
+            pos_str = "—"
+            pnl_text = Text("—", style="dim")
+
+        table.add_row(
+            market.display_name,
+            time_str,
+            fv_str,
+            mid_str,
+            edge_text,
+            dir_text,
+            pos_str,
+            pnl_text,
+        )
+
+    return Panel(table, title="[bold]活跃市场[/]", border_style="blue")
+
+
+def build_stats_panel(pos_mgr: PositionManager, order_mgr: OrderManager) -> Panel:
+    active_orders = len(order_mgr.all_active_orders())
+    exposure = pos_mgr.total_exposure()
+    pnl = pos_mgr.total_pnl
+    win_rate = pos_mgr.win_rate
+    trades = pos_mgr.trade_count
+
+    content = (
+        f"挂单数: [bold]{active_orders}[/]  "
+        f"总敞口: [bold]${exposure:.2f}[/]  "
+        f"累计P&L: {_fmt_pnl(pnl).__str__()}  "  # noqa
+        f"胜率: [bold]{win_rate:.0%}[/] ({trades}笔)"
+    )
+    # 重新构建以使用 rich markup
+    stats = Text()
+    stats.append(f"挂单数: ", style="dim")
+    stats.append(f"{active_orders}", style="bold white")
+    stats.append("  总敞口: ", style="dim")
+    stats.append(f"${exposure:.2f}", style="bold white")
+    stats.append("  累计P&L: ", style="dim")
+    stats.append_text(_fmt_pnl(pnl))
+    stats.append("  胜率: ", style="dim")
+    win_style = "bold green" if win_rate >= 0.5 else "bold red"
+    stats.append(f"{win_rate:.0%} ({trades}笔)", style=win_style)
+
+    return Panel(stats, title="[bold]统计[/]", border_style="blue")
+
+
+def build_trades_panel(pos_mgr: PositionManager) -> Panel:
+    table = Table(box=box.SIMPLE, show_header=True, header_style="bold", expand=True)
+    table.add_column("时间", style="dim", no_wrap=True)
+    table.add_column("方向")
+    table.add_column("操作")
+    table.add_column("金额", justify="right")
+    table.add_column("P&L", justify="right")
+    table.add_column("结果")
+
+    for record in reversed(pos_mgr.recent_trades(8)):
+        ts = record.timestamp[11:19]  # HH:MM:SS
+        dir_text = _fmt_direction(record.direction)
+        pnl_text = _fmt_pnl(record.pnl) if record.action in ("SETTLE", "SELL") else Text("—", style="dim")
+
+        if record.outcome == "WIN":
+            outcome_text = Text("✓ WIN", style="bold green")
+        elif record.outcome == "LOSS":
+            outcome_text = Text("✗ LOSS", style="bold red")
+        else:
+            outcome_text = Text("…", style="dim")
+
+        table.add_row(
+            ts,
+            dir_text,
+            record.action,
+            f"${record.amount_usdc:.2f}",
+            pnl_text,
+            outcome_text,
+        )
+
+    return Panel(table, title="[bold]最近交易[/]", border_style="blue")
+
+
+def build_footer(state: str = "", dry_run: bool = True) -> Panel:
+    """底部快捷键提示栏，根据状态显示不同操作。"""
+    if dry_run:
+        content = "[dim]纸交易模式 — 不会下真实订单[/]  [bold yellow] [Ctrl+C] 退出 [/]"
+        border = "dim"
+    elif state == "TRADING":
+        content = (
+            "[bold red] [Q/ESC] 紧急停止 [/]  "
+            "[dim]撤销所有挂单并暂停[/]  "
+            "[bold yellow] [Ctrl+C] 退出 [/]"
+        )
+        border = "green"
+    elif state == "CONFIRMING":
+        content = (
+            "[bold green on black] [Y] 确认启动实盘 [/]  "
+            "[bold red] [N] 取消 [/]  "
+            "[bold yellow] [Ctrl+C] 退出 [/]"
+        )
+        border = "yellow"
+    elif state == "STOPPED":
+        content = (
+            "[bold red] ■ 已紧急停止 — 所有挂单已撤销 [/]  "
+            "[bold green] [S] 重新启动 [/]  "
+            "[bold yellow] [Ctrl+C] 退出 [/]"
+        )
+        border = "red"
+    else:  # OBSERVING
+        content = (
+            "[bold green] [S] 启动实盘交易 [/]  "
+            "[dim]当前仅观察信号，不下单[/]  "
+            "[bold yellow] [Ctrl+C] 退出 [/]"
+        )
+        border = "cyan"
+    return Panel(content, border_style=border)
+
+
+class Dashboard:
+    """
+    TUI 仪表盘控制器。
+    在 asyncio 主循环中调用 update() 刷新显示。
+    """
+
+    def __init__(
+        self,
+        btc_feed: BtcFeed,
+        pos_mgr: PositionManager,
+        order_mgr: OrderManager,
+        dry_run: bool = True,
+    ):
+        self.btc_feed = btc_feed
+        self.pos_mgr = pos_mgr
+        self.order_mgr = order_mgr
+        self.dry_run = dry_run
+        self._balance: float = 0.0
+        self._markets: list[Market] = []
+        self._signals: dict[str, Signal] = {}
+        self._live: Optional[Live] = None
+        self.emergency_stopped: bool = False
+        self.state: str = ""  # 由 TradingEngine 设置
+
+    def start(self) -> None:
+        layout = self._build_layout()
+        self._live = Live(layout, console=console, refresh_per_second=1, screen=True)
+        self._live.start()
+
+    def stop(self) -> None:
+        if self._live:
+            self._live.stop()
+
+    def set_state(self, state: str) -> None:
+        """更新交易状态，刷新 TUI 显示。"""
+        self.state = state
+        self.emergency_stopped = (state == "STOPPED")
+        if self._live:
+            self._live.update(self._render())
+
+    def mark_emergency_stopped(self) -> None:
+        """标记为紧急停止状态，刷新 TUI 显示。"""
+        self.set_state("STOPPED")
+
+    def update(
+        self,
+        balance: float,
+        markets: list[Market],
+        signals: dict[str, Signal],
+    ) -> None:
+        self._balance = balance
+        self._markets = markets
+        self._signals = signals
+        if self._live:
+            self._live.update(self._render())
+
+    def _render(self) -> Layout:
+        layout = Layout()
+        layout.split_column(
+            Layout(
+                build_header(self.btc_feed, self._balance, self.dry_run, self.state),
+                size=3,
+            ),
+            Layout(
+                build_markets_table(
+                    self._markets, self._signals, self.pos_mgr, self.order_mgr
+                ),
+                ratio=2,
+            ),
+            Layout(build_stats_panel(self.pos_mgr, self.order_mgr), size=3),
+            Layout(build_trades_panel(self.pos_mgr), ratio=1),
+            Layout(build_footer(self.state, self.dry_run), size=3),
+        )
+        return layout
+
+    def _build_layout(self) -> Layout:
+        return self._render()

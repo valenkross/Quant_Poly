@@ -1,0 +1,139 @@
+network:
+  chain_id: 137
+  clob_host: "https://clob.polymarket.com"
+  gamma_host: "https://gamma-api.polymarket.com"
+  proxy: "http://127.0.0.1:7890"   # Clash 本地 HTTP 代理（仅用于 CLOB 下单）
+
+strategy:
+  min_edge: 0.02          # 最小入场 edge（覆盖 2% 手续费）— 降低门槛增加交易频率
+  fv_weight: 0.60         # Fallback: 对数正态信号权重
+  obi_weight: 0.40        # Fallback: 订单簿失衡信号权重
+  vol_window_min: 60      # 滚动波动率计算窗口（分钟）
+  vol_fallback: 0.80      # BTC 年化波动率 fallback
+
+  # 微结构信号模型（v2 — BTC tick 数据驱动）
+  microstructure:
+    enabled: true
+    micro_weight: 0.80          # 微结构模型权重（80%）
+    obi_weight: 0.20            # Polymarket OBI 辅助权重（20%）
+    momentum_windows: [5, 15, 60]   # 动量多窗口（秒）
+    tick_imbalance_window_s: 30     # Tick 失衡窗口（秒）
+    vol_ratio_short_s: 30           # 短期 vol 窗口
+    vol_ratio_long_s: 300           # 长期 vol 窗口
+    drift_coefficient: 0.5          # 动量漂移修正系数（0=不修正, 1=全信任）
+    sigmoid_steepness: 3.0          # 得分→概率映射的陡峭度
+    min_consensus: 2                # 最少 N 个特征方向一致才交易
+    max_displacement_z: 3.0         # |z|超过此值不交易（结果已定）
+    max_vol_ratio: 3.0              # vol 比超过此值不交易（极端波动）
+    max_spread: 0.06                # Polymarket spread 超过此值不入场
+    trending_vol_ratio: 1.5         # vol 比超过此值 → 趋势模式
+    ranging_vol_ratio: 0.7          # vol 比低于此值 → 震荡模式
+    min_btc_move_pct: 0.01          # BTC 最近 30s 最小变动%（低于此值 edge 可能是噪音）
+    momentum_confirm_weight: 0.3    # 动量确认权重（信心调整系数）
+
+  # v4 多策略融合权重（Lognormal + Markov-MC + 多信号组合）
+  fusion:
+    w_lognormal: 0.40       # Lognormal FV 权重（始终可用，作为锚）
+    w_markov: 0.30          # Markov-MC 路径模拟权重（数据不足时自动降权）
+    w_combiner: 0.30        # 多弱信号组合引擎权重（数据不足时自动降权）
+
+  # Markov-MC 参数 (0xMovez 框架)
+  markov_mc:
+    n_sims: 5000            # 蒙特卡洛模拟次数
+    lookback_s: 600         # 回溯窗口（秒）— 用于构建转移矩阵
+    min_samples: 30         # 最少样本数（低于此不启用 Markov-MC）
+    step_seconds: 5         # 模拟步长（秒）
+
+  # 狙击防御参数 (wuli238 防御手册)
+  sniper_defense:
+    signal_confirm_cycles: 1       # 信号方向一致即出信号（降低 → 增加交易频率）
+    chainlink_divergence_warn: 50  # 交易所 vs Chainlink 偏差超过 $50 时警告（CL 更新延迟 ~27s）
+    chainlink_divergence_kill: 100 # 偏差超过 $100 时禁止入场（极端延迟/RPC 故障）
+    chainlink_direction_check: true  # 结算前校验 Chainlink 方向一致性
+    chainlink_poll_interval_s: 10    # Chainlink 轮询间隔（秒）
+
+  # 多弱信号组合引擎参数 (Roan 框架)
+  signal_combiner:
+    min_signals: 4          # 最少信号数（低于此不启用组合引擎）
+    sigmoid_scale: 3.0      # 综合分数→概率映射灵敏度
+    category_weights:
+      momentum: 0.25        # 价格与动量
+      reversion: 0.20       # 均值回归
+      volatility: 0.15      # 波动率建模
+      factor: 0.15          # 因子信号
+      microstructure: 0.25  # 微观结构
+
+  # 模型校准（v3.1 — 结构性剥削 + 防逆市场交易）
+  vol_floor: 0.60               # FV 计算用 vol 下限（60%，略高于 BTC 典型实现 vol）
+  fv_min: 0.05                  # FV 下限
+  fv_max: 0.95                  # FV 上限
+  market_consensus_threshold: 0.58  # 市场一致性门槛：mid > 58% 时禁止逆向交易（更尊重市场定价）
+  exit_max_spread: 0.12         # 退出 spread 门槛：spread > 12c 时禁止卖出，持仓到结算
+
+  # S7: 时间窗口过滤（Kropanchik BTC 5/15m 手册）
+  # 5min 市场仅在剩余 active_window 内积极交易
+  active_window_start_s: 300  # 窗口开始：剩余 300s（5min 市场开盘）
+  active_window_end_s: 30     # 窗口结束：最后 30s 不开新仓
+  golden_zone_start_s: 240    # 黄金时段开始：剩余 4min（结构已现）
+  golden_zone_end_s: 60       # 黄金时段结束：剩余 1min
+  golden_zone_edge_mult: 0.7  # 黄金时段 min_edge 乘数（更积极）
+  early_phase_edge_mult: 1.0  # 早期阶段 min_edge 乘数（降低门槛，让交易机会更多）
+
+  # S9: 交易时段感知（Kropanchik 时段逻辑）
+  session_adjustments:
+    asia:                     # 亚洲时段 19:00-03:00 EST (00:00-08:00 UTC)
+      hours_utc: [0, 8]
+      min_edge_mult: 1.3     # 低波动，提高阈值
+      obi_weight_override: 0.55  # 均值回归，加重 OBI
+    london:                   # 伦敦杀手区 02:00-05:00 EST (07:00-10:00 UTC)
+      hours_utc: [7, 10]
+      min_edge_mult: 1.5     # 陷阱多，更保守
+    ny_open:                  # 纽约开盘 07:00-11:00 EST (12:00-16:00 UTC)
+      hours_utc: [12, 16]
+      min_edge_mult: 0.8     # 高波动趋势，降低阈值更积极
+    ny_close:                 # 收盘 10:00-12:00 EST (15:00-17:00 UTC)
+      hours_utc: [15, 17]
+      min_edge_mult: 1.2     # 趋势竭尽，略保守
+
+execution:
+  order_size_usdc: 10.0   # 单笔默认金额（USDC），Kelly 仓位优先
+  price_tick: 0.01        # 最小价格步长
+  refresh_threshold: 0.02 # 当公允价值偏移超过此值时刷新挂单
+  max_entry_price: 0.55   # 入场价上限（用 ask 价 — 限制在 ~1:1 赔率范围）
+  loop_interval_s: 3      # 主交易循环间隔（秒）
+  dry_run: true           # true = 纸交易验证（订单簿修正后重新验证信号质量）
+  min_order_usdc: 5.0     # Kelly 计算后的最低下单金额
+  sell_cooldown_s: 15     # 卖出后冷却期（秒），防止振荡交易，冷却后允许同市场重入
+
+  # 提前退出参数（v3.1 — 混合策略：提前退出 + 持仓到结算）
+  # 提前退出只在利润够大时触发（覆盖结算风险），否则持仓让结算决定
+  exit_target_pct: 0.30   # 目标利润 30%（只有大幅领先才提前锁利）
+  exit_stop_loss_pct: 0.10  # 止损 10%（已被 spread 检查覆盖，基本不触发）
+  exit_min_edge: 0.005    # Edge 低于此值时退出（市场修正完成）
+  exit_time_s: 30         # 结算前 30s 有利润时退出（不赌结算）
+
+risk:
+  max_position_usdc: 5.0   # 小额实盘验证阶段（原值 8.0，验证通过后恢复）
+  max_total_usdc: 200.0    # 跨所有市场最大总敞口（USDC）
+  kelly_fraction: 0.15     # Kelly 系数（1/6.7 Kelly — 更保守，配合高频小额策略）
+  stop_loss_pct: 0.20      # 止损阈值（持仓亏损 20% 时平仓）
+  max_markets: 1           # 同时参与最大市场数（仅交易当前时间窗口的 1 个 slug）
+  vpin_kill_threshold: 0.95  # S8: VPIN 杀生开关阈值（放宽：低值太敏感，5min 市场 VPIN 天然偏高）
+  max_daily_losses: 4        # S11: 日内最大连续亏损次数，达到后停机
+  min_balance_usdc: 10.0     # Layer 3: USDC 余额低于此值时拒绝所有新单（最后防线）
+
+arbitrage:
+  enabled: true              # 启用无套利检测
+  fee_rate: 0.02             # Polymarket 赢方手续费（保守 2%）
+  min_profit_usdc: 0.05      # 最小净利润（USDC），低于此不执行（覆盖单腿失败风险）
+  min_profit_pct: 0.02       # 最小净利率（2.0%），确保期望值为正
+  max_order_usdc: 50.0       # 单次套利最大金额
+
+markets:
+  btc_5min: true
+  btc_15min: false         # 先只启用 5min
+  scan_interval_s: 30      # 市场扫描间隔（秒）
+
+logging:
+  trade_log: "logs/trades.csv"
+  level: "INFO"

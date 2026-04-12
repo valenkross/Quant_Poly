@@ -1,0 +1,1008 @@
+"""
+信号聚合器 v4 — 多策略融合架构
+
+策略来源：
+  S1 (保留): Lognormal FV — 对数正态模型 P(Up)
+  S2 (保留): 结构性剥削 — 检测 Polymarket 错价
+  S3 (新增): Markov-MC — 非参数化蒙特卡洛路径模拟
+  S4 (新增): 多弱信号组合 — IR = IC × √N (Roan 框架)
+
+融合方式：
+  final_p_up = w1 × Lognormal_FV
+             + w2 × Markov_MC_P(Up)
+             + w3 × SignalCombiner_P(Up)
+  edge = final_p_up - market_ask_price
+  （自动降权数据不足的策略）
+
+退出信号：
+  - 目标利润达成
+  - 方向逆转止损
+  - 时间到期锁利
+
+仓位管理：修正 Kelly 准则，仓位随 edge × confidence 缩放
+"""
+
+import logging
+import math
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Optional
+
+from scipy.stats import norm
+
+from src.data.btc_feed import BtcFeed
+from src.data.chainlink_feed import ChainlinkFeed
+from src.data.orderbook import OrderbookManager
+from src.discovery.market_scanner import Market
+from src.execution.position_manager import Position
+from src.strategy.markov_mc import MarkovMCEstimator
+from src.strategy.obi import OBISignal
+from src.strategy.signal_combiner import SignalCombiner
+
+logger = logging.getLogger(__name__)
+
+SECONDS_PER_YEAR = 365 * 24 * 3600
+
+
+@dataclass
+class Signal:
+    market_id: str
+    action: str              # "BUY", "SELL", "HOLD", "NONE"
+    direction: str           # "UP", "DOWN", "NONE"
+    edge: float              # 绝对 edge 强度 ∈ [0, 1]
+    fair_value_up: float     # 模型估算的 P(Up)
+    market_mid_up: float     # 市场 Up token 中间价
+    obi_signal: float        # OBI 信号 ∈ [-1, 1]
+    combined_score: float    # 综合得分（正 → UP，负 → DOWN）
+    time_remaining_s: float
+    vol: float
+    kelly_size_usdc: float = 0.0    # Kelly 推荐仓位 (USDC)
+    target_price: float = 0.0       # 建议入场/退出价格
+    exit_reason: str = ""            # SELL: "target_hit", "stop_loss", "edge_gone", "time_exit"
+    strategy: str = ""               # "lag", "mean_reversion", "fallback"
+    time_phase: str = ""
+    confidence: float = 1.0          # 信心系数 [0, 1]
+
+
+class SignalAggregator:
+    """
+    结构性剥削信号引擎 v3。
+
+    入场: fair_value vs market_price → 检测错价 → Kelly 仓位
+    退出: 利润目标 / 止损 / edge 消失 / 时间到期
+    """
+
+    def __init__(self, config: dict):
+        strat = config["strategy"]
+        self.base_min_edge = strat["min_edge"]
+
+        # 波动率
+        self.vol_fallback = strat.get("vol_fallback", 0.80)
+
+        # OBI 辅助
+        self.obi_signal = OBISignal(depth=5)
+        self.obi_weight = strat.get("microstructure", {}).get("obi_weight", 0.20)
+
+        # Spread 上限
+        self.max_spread = strat.get("microstructure", {}).get("max_spread", 0.06)
+
+        # S7: 时间窗口
+        self.active_window_end_s = strat.get("active_window_end_s", 30)
+        self.golden_start_s = strat.get("golden_zone_start_s", 240)
+        self.golden_end_s = strat.get("golden_zone_end_s", 60)
+        self.golden_edge_mult = strat.get("golden_zone_edge_mult", 0.7)
+        self.early_edge_mult = strat.get("early_phase_edge_mult", 1.5)
+
+        # S9: 时段调整
+        self.session_adjustments = strat.get("session_adjustments", {})
+
+        # 退出参数
+        exec_cfg = config["execution"]
+        self.exit_target_pct = exec_cfg.get("exit_target_pct", 0.15)
+        self.exit_stop_pct = exec_cfg.get("exit_stop_loss_pct", 0.12)
+        self.exit_min_edge = exec_cfg.get("exit_min_edge", 0.005)
+        self.exit_time_s = exec_cfg.get("exit_time_s", 30)
+
+        # Kelly 参数
+        risk_cfg = config["risk"]
+        self.kelly_fraction = risk_cfg.get("kelly_fraction", 0.25)
+        self.min_order_usdc = exec_cfg.get("min_order_usdc", 5.0)
+        self.max_order_usdc = risk_cfg.get("max_position_usdc", 50.0)
+
+        # 微结构过滤器参数
+        micro_cfg = strat.get("microstructure", {})
+        self.min_btc_move_pct = micro_cfg.get("min_btc_move_pct", 0.01)
+        self.momentum_confirm_weight = micro_cfg.get("momentum_confirm_weight", 0.3)
+
+        # 模型校准参数
+        self.vol_floor = strat.get("vol_floor", 0.60)     # 年化 vol 下限（60%，略高于 BTC 典型实现 vol）
+        self.fv_min = strat.get("fv_min", 0.05)           # FV 下限
+        self.fv_max = strat.get("fv_max", 0.95)           # FV 上限
+        # 市场一致性门槛：mid > 此值视为市场强方向信号
+        self.market_consensus_threshold = strat.get("market_consensus_threshold", 0.65)
+
+        # ====== v4 新增策略 ======
+        # S3: Markov-MC 路径模拟器
+        self.markov_estimator = MarkovMCEstimator(config)
+        # S4: 多弱信号组合引擎
+        self.signal_combiner = SignalCombiner(config)
+        # 策略融合权重（数据不足时自动降权）
+        fusion_cfg = strat.get("fusion", {})
+        self.w_lognormal = fusion_cfg.get("w_lognormal", 0.40)
+        self.w_markov = fusion_cfg.get("w_markov", 0.30)
+        self.w_combiner = fusion_cfg.get("w_combiner", 0.30)
+        # 提前退出 spread 门槛：spread > 此值时禁止卖出（持仓到结算）
+        self.exit_max_spread = strat.get("exit_max_spread", 0.12)
+
+        # ====== 狙击防御 (wuli238 防御手册) ======
+        defense_cfg = strat.get("sniper_defense", {})
+        # P0-a: 信号确认周期 — 连续 N 次方向一致才出信号
+        self.signal_confirm_cycles = defense_cfg.get("signal_confirm_cycles", 2)
+        self._confirm_direction: str = "NONE"   # 当前确认中的方向
+        self._confirm_count: int = 0            # 连续确认计数
+        self._confirm_market_id: str = ""       # 确认中的市场 ID
+
+        # P0-b/c: Chainlink 偏差检测
+        self.chainlink_divergence_warn = defense_cfg.get("chainlink_divergence_warn", 15.0)
+        self.chainlink_divergence_kill = defense_cfg.get("chainlink_divergence_kill", 30.0)
+        self.chainlink_direction_check = defense_cfg.get("chainlink_direction_check", True)
+        self._chainlink_feed: Optional[ChainlinkFeed] = None  # 外部注入
+
+    def set_chainlink_feed(self, feed: ChainlinkFeed) -> None:
+        """注入 Chainlink 喂价源（由 TradingEngine 在启动时调用）。"""
+        self._chainlink_feed = feed
+
+    # ------------------------------------------------------------------
+    # 信号确认周期（wuli238 P0-a）
+    # ------------------------------------------------------------------
+    def _check_signal_confirmation(
+        self, market_id: str, direction: str
+    ) -> bool:
+        """
+        信号确认机制：连续 N 次同方向信号才确认入场。
+
+        防御场景：
+          - 结算延迟引发的虚假波动（价格一闪即逝）
+          - 单次信号噪音（BTC 微小移动 → 模型过度反应）
+
+        Returns:
+            True = 信号已确认, False = 需继续观察
+        """
+        if self.signal_confirm_cycles <= 1:
+            return True  # 禁用确认机制
+
+        # 市场切换 → 重置
+        if market_id != self._confirm_market_id:
+            self._confirm_market_id = market_id
+            self._confirm_direction = direction
+            self._confirm_count = 1
+            logger.debug(
+                f"信号确认: 新市场 {market_id[:20]} 方向={direction} "
+                f"计数=1/{self.signal_confirm_cycles}"
+            )
+            return False
+
+        # 方向一致 → 累加
+        if direction == self._confirm_direction:
+            self._confirm_count += 1
+            if self._confirm_count >= self.signal_confirm_cycles:
+                logger.debug(
+                    f"信号确认通过: {direction} 连续={self._confirm_count} "
+                    f"市场={market_id[:20]}"
+                )
+                return True
+            else:
+                logger.debug(
+                    f"信号确认中: {direction} 计数={self._confirm_count}/"
+                    f"{self.signal_confirm_cycles} 市场={market_id[:20]}"
+                )
+                return False
+
+        # 方向翻转 → 重置计数器
+        logger.debug(
+            f"信号方向翻转: {self._confirm_direction}→{direction} "
+            f"重置计数 市场={market_id[:20]}"
+        )
+        self._confirm_direction = direction
+        self._confirm_count = 1
+        return False
+
+    # ------------------------------------------------------------------
+    # Chainlink 偏差检测（wuli238 P0-b/c）
+    # ------------------------------------------------------------------
+    def _check_chainlink_divergence(
+        self, exchange_price: float, start_price: float, direction: str
+    ) -> tuple[float, bool]:
+        """
+        检查交易所价格 vs Chainlink 喂价的偏差。
+
+        Returns:
+            (confidence_mult, should_block)
+            - confidence_mult: 信心乘数 [0.3, 1.0]
+            - should_block: True = 偏差过大/方向不一致，禁止入场
+        """
+        if self._chainlink_feed is None:
+            return 1.0, False  # Chainlink 未集成，不影响
+
+        cl_price = self._chainlink_feed.get_price()
+        if cl_price is None:
+            return 1.0, False  # Chainlink 不可用
+
+        # 1. 价格偏差检查
+        divergence = abs(exchange_price - cl_price)
+        if divergence > self.chainlink_divergence_kill:
+            logger.warning(
+                f"Chainlink 偏差过大: ${divergence:.1f} > ${self.chainlink_divergence_kill} "
+                f"(交易所=${exchange_price:,.2f} Chainlink=${cl_price:,.2f}) → 禁止入场"
+            )
+            return 0.0, True
+
+        conf_mult = 1.0
+        if divergence > self.chainlink_divergence_warn:
+            # 偏差警告区：线性降低信心
+            penalty = 1.0 - (divergence - self.chainlink_divergence_warn) / (
+                self.chainlink_divergence_kill - self.chainlink_divergence_warn
+            )
+            conf_mult = max(0.3, penalty)
+            logger.debug(
+                f"Chainlink 偏差警告: ${divergence:.1f} "
+                f"conf_mult={conf_mult:.2f}"
+            )
+
+        # 2. 方向一致性检查（分级响应）
+        # Chainlink 更新延迟 ~27s，微小偏移时方向不一致是常态（噪音）
+        # 只有当 Chainlink 在开盘价另一侧有显著偏移时，才认为不一致有意义
+        if self.chainlink_direction_check and start_price > 0:
+            matches = self._chainlink_feed.direction_matches(exchange_price, start_price)
+            if matches is False:
+                # 计算 Chainlink 相对于开盘价的偏移幅度
+                cl_disp_pct = abs(cl_price - start_price) / start_price * 100
+                ex_disp_pct = abs(exchange_price - start_price) / start_price * 100
+
+                if cl_disp_pct > 0.03 and ex_disp_pct > 0.03:
+                    # 双方都有显著偏移且方向相反 → 硬拦截
+                    logger.warning(
+                        f"Chainlink 方向不一致 → 拦截: 交易所={direction} "
+                        f"CL={'UP' if cl_price >= start_price else 'DOWN'} "
+                        f"(EX偏移={ex_disp_pct:.3f}% CL偏移={cl_disp_pct:.3f}% "
+                        f"开盘=${start_price:,.2f})"
+                    )
+                    return 0.0, True
+                elif cl_disp_pct > 0.01:
+                    # Chainlink 有微小偏移到另一侧 → 降低信心（不硬拦截）
+                    conf_mult *= 0.5
+                    logger.info(
+                        f"Chainlink 方向微弱不一致: 交易所={direction} "
+                        f"CL偏移={cl_disp_pct:.3f}% → conf×0.5"
+                    )
+                # cl_disp_pct < 0.01 → Chainlink 在开盘价附近震荡，忽略不一致
+
+        return conf_mult, False
+
+    # ------------------------------------------------------------------
+    # 公允价值计算
+    # ------------------------------------------------------------------
+    def _calc_fair_value_up(
+        self,
+        current_price: float,
+        start_price: float,
+        time_remaining_s: float,
+        vol_annual: float,
+    ) -> float:
+        """
+        对数正态模型: P(BTC >= start_price at resolution)
+
+        关键修正：波动率地板 + FV 区间限制
+          - 5min BTC 市场价格本质是随机游走，微小的 BTC 移动 (<0.2%)
+            不应该产生 >90% 的方向确信度
+          - vol_floor 确保模型在低波动环境下不会过度自信
+          - fv clamp 防止极端 edge（>0.40）导致过大仓位
+        """
+        if start_price <= 0 or current_price <= 0 or time_remaining_s <= 0:
+            return 0.5
+        vol = vol_annual if vol_annual > 0 else self.vol_fallback
+        # 波动率地板：5min 二元期权需要更高的隐含 vol 来反映不确定性
+        # BTC 5min 实现 vol 可能很低，但价格可能突然跳动
+        # 使用 vol_floor 防止模型在安静市场中过度自信
+        vol = max(vol, self.vol_floor)
+        T = max(time_remaining_s, 5.0) / SECONDS_PER_YEAR
+        try:
+            d = math.log(current_price / start_price) / (vol * math.sqrt(T))
+            fv = float(norm.cdf(d))
+            # FV 区间限制：防止极端概率（edge > 0.40 几乎肯定是模型错误）
+            return max(self.fv_min, min(self.fv_max, fv))
+        except Exception:
+            return 0.5
+
+    # ------------------------------------------------------------------
+    # 多策略融合
+    # ------------------------------------------------------------------
+    def _fuse_estimates(
+        self,
+        fv_lognormal: float,
+        fv_markov: float | None,
+        markov_conf: float,
+        fv_combiner: float | None,
+        combiner_conf: float,
+    ) -> float:
+        """
+        加权融合多个策略的 P(Up) 估计。
+
+        策略数据不足时自动降权，将权重重新分配给有数据的策略。
+
+        Args:
+            fv_lognormal: Lognormal 模型 P(Up)（始终可用）
+            fv_markov: Markov-MC P(Up)（可能为 None）
+            markov_conf: Markov-MC 置信度 [0, 1]
+            fv_combiner: 多信号组合 P(Up)（可能为 None）
+            combiner_conf: 多信号组合置信度 [0, 1]
+
+        Returns:
+            融合后的 P(Up) ∈ [fv_min, fv_max]
+        """
+        weights = {}
+        values = {}
+
+        # S1: Lognormal 始终参与
+        weights["lognormal"] = self.w_lognormal
+        values["lognormal"] = fv_lognormal
+
+        # S3: Markov-MC（按置信度缩放权重）
+        if fv_markov is not None and markov_conf > 0.2:
+            weights["markov"] = self.w_markov * markov_conf
+            values["markov"] = fv_markov
+
+        # S4: 多信号组合（按置信度缩放权重）
+        if fv_combiner is not None and combiner_conf > 0.2:
+            weights["combiner"] = self.w_combiner * combiner_conf
+            values["combiner"] = fv_combiner
+
+        # 归一化权重
+        total_w = sum(weights.values())
+        if total_w <= 0:
+            return fv_lognormal
+
+        fused = sum(values[k] * weights[k] for k in values) / total_w
+
+        # 日志（仅当多策略参与时）
+        if len(values) > 1:
+            parts = " | ".join(
+                f"{k}={values[k]:.3f}(w={weights[k]/total_w:.2f})"
+                for k in values
+            )
+            logger.debug(f"FV 融合: {parts} → fused={fused:.3f}")
+
+        return max(self.fv_min, min(self.fv_max, fused))
+
+    # ------------------------------------------------------------------
+    # Kelly 仓位计算
+    # ------------------------------------------------------------------
+    def _kelly_size(
+        self, edge: float, entry_price: float, balance: float, confidence: float = 1.0
+    ) -> float:
+        """
+        简化 Kelly: f* = (edge / entry_price) × kelly_fraction × confidence
+        - edge 大 → 仓位大
+        - entry_price 高 → 风险大 → 仓位小
+        - confidence 低 → 仓位小
+        """
+        if edge <= 0 or entry_price <= 0 or entry_price >= 1.0:
+            return 0.0
+        kelly_pct = (edge / entry_price) * self.kelly_fraction * confidence
+        size = balance * kelly_pct
+        return max(0.0, min(size, self.max_order_usdc))
+
+    # ------------------------------------------------------------------
+    # 时间/时段过滤（保留）
+    # ------------------------------------------------------------------
+    def _get_time_phase(self, remaining_s: float, interval_min: int) -> str:
+        if remaining_s <= self.active_window_end_s:
+            return "blocked"
+        total_s = interval_min * 60
+        elapsed_s = total_s - remaining_s
+        early_threshold_s = max(30, total_s * 0.1)  # 5min市场: 30s (was 60s)
+        if elapsed_s < early_threshold_s:
+            return "early"
+        if self.golden_end_s < remaining_s <= self.golden_start_s:
+            return "golden"
+        return "late"
+
+    def _get_time_edge_multiplier(self, phase: str) -> float:
+        if phase == "early":
+            return self.early_edge_mult
+        if phase == "golden":
+            return self.golden_edge_mult
+        if phase == "late":
+            return 1.0
+        return 999.0  # blocked
+
+    def _get_session_adjustment(self) -> float:
+        if not self.session_adjustments:
+            return 1.0
+        hour_utc = datetime.now(timezone.utc).hour
+        for _name, adj in self.session_adjustments.items():
+            hours = adj.get("hours_utc", [0, 24])
+            if hours[0] <= hour_utc < hours[1]:
+                return adj.get("min_edge_mult", 1.0)
+        return 1.0
+
+    # ------------------------------------------------------------------
+    # 信心系数（微结构过滤器）
+    # ------------------------------------------------------------------
+    def _compute_confidence(
+        self,
+        edge_direction: int,
+        btc_feed: BtcFeed,
+        obi_raw: float,
+    ) -> float:
+        """
+        用微结构指标调整信心（不再作为信号主体，仅作过滤器）。
+        edge_direction: +1 (UP) or -1 (DOWN)
+        返回 confidence ∈ [0.3, 1.5]
+
+        关键改进：
+          - 多时间窗口趋势检查（5s/15s/60s），防止逆趋势入场
+          - 急跌/急涨后微弱反弹时大幅降低信心
+        """
+        conf = 1.0
+
+        # 1. BTC 最近是否有显著移动？无移动时 edge 可能是噪音
+        btc_chg_5s = btc_feed.price_change_pct(5)
+        btc_chg_15s = btc_feed.price_change_pct(15)
+        btc_chg_30s = btc_feed.price_change_pct(30)
+        btc_chg_60s = btc_feed.price_change_pct(60)
+
+        has_recent_move = False
+        if btc_chg_30s is not None and abs(btc_chg_30s) > self.min_btc_move_pct:
+            has_recent_move = True
+        if btc_chg_15s is not None and abs(btc_chg_15s) > self.min_btc_move_pct:
+            has_recent_move = True
+
+        if not has_recent_move:
+            conf *= 0.6  # 无明显 BTC 波动，edge 可能是订单簿噪音
+
+        # 2. 多窗口趋势一致性检查
+        # 统计 5s/15s/30s/60s 中有多少个和 edge_direction 一致/矛盾
+        trend_confirm = 0
+        trend_oppose = 0
+        for chg in [btc_chg_5s, btc_chg_15s, btc_chg_30s, btc_chg_60s]:
+            if chg is not None and abs(chg) > 0.005:
+                chg_sign = 1 if chg > 0 else -1
+                if chg_sign == edge_direction:
+                    trend_confirm += 1
+                else:
+                    trend_oppose += 1
+
+        if trend_confirm >= 3:
+            conf *= 1.3  # 多窗口一致确认 → 强趋势，大幅提升信心
+        elif trend_confirm >= 2 and trend_oppose == 0:
+            conf *= 1.15  # 趋势确认
+        elif trend_oppose >= 3:
+            conf *= 0.3  # 多窗口一致反对 → 逆趋势，几乎否决
+        elif trend_oppose >= 2:
+            conf *= 0.5  # 趋势矛盾 → 大幅降低（防假反弹）
+
+        # 3. 急跌/急涨后微弱反弹检测
+        # 60s 跌了很多，但 5s 微微反弹 → 这种"假反弹"不可靠
+        if btc_chg_60s is not None and btc_chg_5s is not None:
+            chg_60_sign = 1 if btc_chg_60s > 0 else -1
+            chg_5_sign = 1 if btc_chg_5s > 0 else -1
+            if (abs(btc_chg_60s) > 0.05 and  # 60s 内大幅变动
+                chg_60_sign != edge_direction and  # 大趋势与入场方向相反
+                chg_5_sign == edge_direction and  # 5s 微弱反弹与入场方向相同
+                abs(btc_chg_5s) < abs(btc_chg_60s) * 0.3):  # 反弹力度 < 30%
+                conf *= 0.4  # 假反弹警告
+                logger.debug(
+                    f"假反弹检测: 60s变动={btc_chg_60s:.3f}% 5s反弹={btc_chg_5s:.3f}% "
+                    f"方向={edge_direction} → conf×0.4"
+                )
+
+        # 4. OBI 是否确认方向？
+        obi_direction = 1 if obi_raw > 0.1 else (-1 if obi_raw < -0.1 else 0)
+        if obi_direction == edge_direction:
+            conf *= 1.1  # OBI 确认
+
+        # 5. Tick 失衡确认
+        tick_imb = btc_feed.get_tick_imbalance(15)
+        tick_dir = 1 if tick_imb > 0.1 else (-1 if tick_imb < -0.1 else 0)
+        if tick_dir == edge_direction:
+            conf *= 1.1
+
+        return max(0.3, min(1.5, conf))
+
+    # ------------------------------------------------------------------
+    # 入场信号（核心）
+    # ------------------------------------------------------------------
+    def compute(
+        self,
+        market: Market,
+        btc_feed: BtcFeed,
+        ob_manager: OrderbookManager,
+        balance: float = 100.0,
+    ) -> Optional[Signal]:
+        """
+        计算入场信号。
+
+        核心逻辑（Roan 模式3 — 结构性剥削）：
+          1. 用对数正态模型算 fair_value
+          2. 比较 fair_value vs market_price → 检测错价
+          3. 微结构指标作为信心过滤器（非信号源）
+          4. Kelly 仓位随 edge 缩放
+        """
+        current_price = btc_feed.get_price()
+        if current_price is None:
+            return None
+
+        vol = btc_feed.get_volatility()
+        time_remaining = market.seconds_remaining
+        if time_remaining <= 0:
+            return None
+
+        # 时间阶段
+        phase = self._get_time_phase(time_remaining, market.interval_minutes)
+        time_edge_mult = self._get_time_edge_multiplier(phase)
+        session_edge_mult = self._get_session_adjustment()
+        effective_min_edge = self.base_min_edge * time_edge_mult * session_edge_mult
+
+        # 市场价格（使用 ask 计算入场 edge — 必须扣除 spread 成本）
+        book_up = ob_manager.get_book(market.token_id_up)
+        book_down = ob_manager.get_book(market.token_id_down)
+
+        if book_up is None:
+            logger.debug(f"订单簿为空，跳过信号: 市场={market.market_id[:20]}")
+            return None
+
+        # mid_price 可能为 None（单边订单簿：只有 asks 没有 bids，或反之）
+        # 此时用可用的一侧价格作为 fallback
+        if book_up.mid_price is not None:
+            market_mid_up = book_up.mid_price
+        elif book_up.best_ask is not None:
+            market_mid_up = book_up.best_ask
+        elif book_up.best_bid is not None:
+            market_mid_up = book_up.best_bid
+        else:
+            logger.debug(f"订单簿完全为空，跳过信号: 市场={market.market_id[:20]}")
+            return None
+
+        # ask 价格 = 实际买入成本（mid 只是参考，不是执行价）
+        ask_up = book_up.best_ask if (book_up and book_up.best_ask) else market_mid_up
+        ask_down = book_down.best_ask if (book_down and book_down.best_ask) else (1.0 - market_mid_up)
+
+        # ====== 公允价值（多策略融合）======
+        start_price = market.start_price if market.start_price > 0 else current_price
+        btc_displacement_pct = abs(current_price - start_price) / start_price * 100 if start_price > 0 else 0
+
+        # --- S1: Lognormal FV（原有策略）---
+        fv_lognormal = self._calc_fair_value_up(current_price, start_price, time_remaining, vol)
+
+        # 平盘区过滤（渐进缩放，不再硬切 0.50）
+        if btc_displacement_pct < 0.003:
+            fv_lognormal = 0.50  # 真正平盘（< $2 移动）
+        elif btc_displacement_pct < 0.01:
+            # 灰色地带：0.003%-0.01% 线性混合
+            blend = (btc_displacement_pct - 0.003) / (0.01 - 0.003)
+            fv_lognormal = 0.50 + blend * (fv_lognormal - 0.50)
+
+        # --- S3: Markov-MC（新策略）---
+        fv_markov = None
+        markov_conf = 0.0
+        try:
+            markov_est = self.markov_estimator.estimate(btc_feed, start_price, time_remaining)
+            if markov_est is not None:
+                fv_markov = markov_est.p_up
+                markov_conf = markov_est.confidence
+        except Exception as e:
+            logger.debug(f"Markov-MC 异常: {e}")
+
+        # --- S4: 多弱信号组合（新策略）---
+        fv_combiner = None
+        combiner_conf = 0.0
+        try:
+            combiner_est = self.signal_combiner.estimate(market, btc_feed, ob_manager)
+            if combiner_est is not None:
+                fv_combiner = combiner_est.p_up
+                combiner_conf = combiner_est.confidence
+        except Exception as e:
+            logger.debug(f"SignalCombiner 异常: {e}")
+
+        # --- 融合：加权平均（缺失策略自动降权）---
+        fv_up = self._fuse_estimates(fv_lognormal, fv_markov, markov_conf, fv_combiner, combiner_conf)
+        fv_down = 1.0 - fv_up
+
+        # ====== 错价检测（核心改进：edge 用 ask 而非 mid）======
+        # edge = fair_value - ask_price
+        # 正 edge = 我们认为 token 值 fv，但市场卖价只有 ask（便宜了）
+        # 这自然扣除了 spread 成本
+        edge_up = fv_up - ask_up      # 买 UP 的 edge
+        edge_down = fv_down - ask_down  # 买 DOWN 的 edge
+
+        # OBI 辅助修正
+        obi_raw = self.obi_signal.compute(
+            market.token_id_up, market.token_id_down, ob_manager
+        )
+        obi_contribution = obi_raw * 0.02  # 最多 ±0.02
+
+        # ====== 市场一致性检查（v3.1：不做逆市场交易）======
+        # Roan 模式3 = 检测市场 LAG（滞后），而非认为市场 WRONG（错误）
+        # mid_up > 0.65 → 市场强看涨 → 禁止买 DOWN（别和市场唱反调）
+        # mid_up < 0.35 → 市场强看跌 → 禁止买 UP
+        # 0.35-0.65 → 市场无共识 → 两方向都允许
+        mkt_threshold = self.market_consensus_threshold
+        if market_mid_up > mkt_threshold:
+            edge_down = -1.0  # 市场看涨，禁止逆向买 DOWN
+        if market_mid_up < (1.0 - mkt_threshold):
+            edge_up = -1.0    # 市场看跌，禁止逆向买 UP
+
+        # 选择 edge 更大的方向
+        if edge_up >= edge_down:
+            combined_edge = edge_up + self.obi_weight * obi_contribution
+        else:
+            combined_edge = -(edge_down - self.obi_weight * obi_contribution)
+
+        abs_edge = max(edge_up, edge_down)
+        edge_direction = 1 if edge_up >= edge_down else -1
+
+        # ====== 信心系数 ======
+        confidence = self._compute_confidence(edge_direction, btc_feed, obi_raw)
+
+        # ====== 偏移幅度对信心的调节 ======
+        # 偏移 0.005%-0.02% 是"灰色地带"，适度降低信心
+        # 偏移 > 0.02% 即有方向性意义（BTC ~$14 变动）
+        if btc_displacement_pct < 0.02:
+            displacement_penalty = max(0.7, btc_displacement_pct / 0.02)
+            confidence *= displacement_penalty
+
+        # ====== 入场决策 ======
+        # [DIAG] 每 30s 打印一次信号诊断（不管是否通过）
+        import time as _diag_time
+        _diag_now = int(_diag_time.time())
+        if not hasattr(self, '_last_diag_ts') or _diag_now - self._last_diag_ts >= 10:
+            self._last_diag_ts = _diag_now
+            logger.info(
+                f"[DIAG] phase={phase} T={time_remaining:.0f}s "
+                f"fv_up={fv_up:.3f} mid={market_mid_up:.3f} "
+                f"ask_up={ask_up:.3f} ask_dn={ask_down:.3f} "
+                f"edge_up={edge_up:.4f} edge_dn={edge_down:.4f} abs={abs_edge:.4f} "
+                f"min_edge={effective_min_edge:.4f} "
+                f"disp={btc_displacement_pct:.4f}% start=${start_price:,.2f} "
+                f"BTC=${current_price:,.2f} vol={vol}"
+            )
+
+        if abs_edge < effective_min_edge:
+            direction = "NONE"
+            action = "NONE"
+            logger.debug(
+                f"Edge不足: {abs_edge:.4f} < {effective_min_edge:.4f} "
+                f"(fv_up={fv_up:.3f} ask_up={ask_up:.3f} ask_dn={ask_down:.3f} "
+                f"disp={btc_displacement_pct:.4f}%) 市场={market.market_id[:16]}"
+            )
+        elif phase == "blocked":
+            direction = "NONE"
+            action = "NONE"
+            logger.debug(f"Blocked phase: 市场={market.market_id[:16]}")
+        elif phase == "early" and btc_displacement_pct < 0.005:
+            # early phase + BTC 偏移极小 → 方向不确定，不入场（$3.5 门槛）
+            direction = "NONE"
+            action = "NONE"
+            logger.debug(
+                f"Early phase 偏移不足: disp={btc_displacement_pct:.4f}% < 0.005%"
+            )
+        else:
+            direction = "UP" if combined_edge > 0 else "DOWN"
+            action = "BUY"
+
+        # ====== Spread 检查 ======
+        if action == "BUY" and book_up is not None:
+            spread = book_up.spread
+            if spread is not None and spread > self.max_spread:
+                logger.debug(f"Spread 过大 {spread:.3f} > {self.max_spread}，跳过")
+                direction = "NONE"
+                action = "NONE"
+
+        # ====== 狙击防御 P0-a: 信号确认周期 ======
+        if action == "BUY":
+            logger.info(
+                f"信号 {direction} edge={abs_edge:.4f} conf={confidence:.2f} "
+                f"fv_up={fv_up:.3f} mid={market_mid_up:.3f} "
+                f"disp={btc_displacement_pct:.3f}% 市场={market.market_id[:16]}"
+            )
+            if not self._check_signal_confirmation(market.market_id, direction):
+                # 信号未确认 — 需更多连续同方向信号
+                action = "NONE"
+                # 注意：不清除 direction，下次循环继续累加
+                logger.info(
+                    f"信号未确认: {direction} "
+                    f"计数={self._confirm_count}/{self.signal_confirm_cycles}"
+                )
+
+        # ====== 狙击防御 P0-b/c: Chainlink 偏差 + 方向校验 ======
+        if action == "BUY":
+            cl_conf_mult, cl_blocked = self._check_chainlink_divergence(
+                current_price, start_price, direction
+            )
+            if cl_blocked:
+                action = "NONE"
+                direction = "NONE"
+            else:
+                confidence *= cl_conf_mult
+
+        # ====== Kelly 仓位 ======
+        kelly_size = 0.0
+        target_price = 0.0
+        strategy = "lag"
+        if action == "BUY":
+            if direction == "UP":
+                entry_price = ask_up  # 实际买入价 = ask
+                target_price = entry_price
+            else:
+                entry_price = ask_down  # 实际买入价 = ask
+                target_price = entry_price
+
+            kelly_size = self._kelly_size(abs_edge, entry_price, balance, confidence)
+            if kelly_size < self.min_order_usdc:
+                # Kelly 建议金额过小 → 使用最低下单金额（信号已通过所有过滤）
+                kelly_size = self.min_order_usdc
+
+            # 判断策略类型
+            btc_chg = btc_feed.price_change_pct(30) or 0.0
+            if abs(btc_chg) > 0.02:
+                strategy = "lag"  # BTC 大幅波动 → 延迟套利
+            else:
+                strategy = "mean_reversion"  # 无大幅波动 → 均值回归
+
+        # 日志
+        if action == "BUY":
+            logger.info(
+                f"入场信号 {direction} edge={abs_edge:.4f} "
+                f"fv={fv_up:.3f} ask_up={ask_up:.3f} ask_dn={ask_down:.3f} mid={market_mid_up:.3f} "
+                f"conf={confidence:.2f} kelly=${kelly_size:.1f} "
+                f"strategy={strategy} phase={phase} T={time_remaining:.0f}s"
+            )
+        elif abs_edge > self.base_min_edge and action == "NONE" and phase not in ("blocked", "early"):
+            # 有 edge 但被过滤 — 诊断用
+            blocked_dir = "UP" if edge_up >= edge_down else "DOWN"
+            logger.debug(
+                f"信号被过滤 {blocked_dir} edge={abs_edge:.4f} conf={confidence:.2f} "
+                f"mid={market_mid_up:.3f} phase={phase} T={time_remaining:.0f}s"
+            )
+
+        return Signal(
+            market_id=market.market_id,
+            action=action,
+            direction=direction,
+            edge=abs_edge,
+            fair_value_up=fv_up,
+            market_mid_up=market_mid_up,
+            obi_signal=obi_raw,
+            combined_score=combined_edge,
+            time_remaining_s=time_remaining,
+            vol=vol or self.vol_fallback,
+            kelly_size_usdc=kelly_size,
+            target_price=target_price,
+            strategy=strategy,
+            time_phase=phase,
+            confidence=confidence,
+        )
+
+    # ------------------------------------------------------------------
+    # 退出信号
+    # ------------------------------------------------------------------
+    def compute_exit(
+        self,
+        market: Market,
+        position: Position,
+        btc_feed: BtcFeed,
+        ob_manager: OrderbookManager,
+    ) -> Signal:
+        """
+        计算退出信号。每个循环对所有有持仓的市场调用。
+
+        退出条件（按优先级）：
+          0. Spread 检查：spread > exit_max_spread → 禁止卖出，持仓到结算
+             （Polymarket 5min 二元期权 spread 常达 10-40 cents，
+              卖出 = 白送做市商利润。不如持仓赌结算）
+          1. 目标利润: P&L >= exit_target_pct（且 spread 合理）
+          2. 时间到期: 距结算 < exit_time_s 且有利润（且 spread 合理）
+
+        重要决策变更（v3.1）：
+          - 移除基于 bid 的止损 — spread 过大时 bid 不反映真实价值
+          - 持仓到结算是 5min 二元期权的最优策略（结算支付 $1 或 $0）
+          - 只在 spread 窄且有利润时才提前卖出
+        """
+        current_btc = btc_feed.get_price()
+        vol = btc_feed.get_volatility() or self.vol_fallback
+        time_remaining = market.seconds_remaining
+
+        # 获取持仓 token 的订单簿
+        if position.direction == "UP":
+            book = ob_manager.get_book(market.token_id_up)
+        else:
+            book = ob_manager.get_book(market.token_id_down)
+
+        sell_price = 0.0
+        spread = 1.0  # 默认假设 spread 极大
+        if book:
+            if book.best_bid:
+                sell_price = book.best_bid
+            elif book.mid_price:
+                sell_price = book.mid_price * 0.99
+            if book.spread is not None:
+                spread = book.spread
+
+        # ====== 0. Chainlink 止损（最高优先级，不受 spread 限制）======
+        # Chainlink 是结算源。如果 CL 明确翻到对面方向，持仓到结算几乎必亏。
+        # 此时即使 spread 大，卖出回收部分资金也比全亏 $5 好。
+        if (self._chainlink_feed is not None and current_btc and
+                market.start_price > 0 and sell_price > 0):
+            cl_price = self._chainlink_feed.get_price()
+            if cl_price is not None:
+                pos_wants_up = (position.direction == "UP")
+                cl_says_up = (cl_price >= market.start_price)
+                cl_disp_pct = abs(cl_price - market.start_price) / market.start_price * 100
+
+                # Chainlink 在对面方向偏移 > 0.05%（~$36）→ 结算大概率反方向
+                if cl_says_up != pos_wants_up and cl_disp_pct > 0.05:
+                    logger.info(
+                        f"Chainlink 止损: {position.direction} 但 CL={'UP' if cl_says_up else 'DOWN'} "
+                        f"CL偏移={cl_disp_pct:.3f}% CL=${cl_price:,.2f} "
+                        f"开盘=${market.start_price:,.2f} "
+                        f"sell@{sell_price:.3f} spread={spread:.3f} "
+                        f"T={time_remaining:.0f}s 市场={market.market_id[:20]}"
+                    )
+                    return self._sell_signal(
+                        market, position, sell_price, vol, time_remaining,
+                        exit_reason="chainlink_stop", edge=0.0
+                    )
+
+        # 无法获取卖价 或 spread 太大 → 持有到结算
+        if sell_price <= 0 or spread > self.exit_max_spread:
+            # 但如果连 sell_price 都没有，Chainlink 止损也无法执行
+            if spread > self.exit_max_spread:
+                logger.debug(
+                    f"退出检查: spread={spread:.3f} > {self.exit_max_spread} "
+                    f"→ 持仓到结算 市场={market.market_id[:20]}"
+                )
+            return self._hold_signal(market, position, vol, time_remaining)
+
+        # P&L 计算（基于 bid，仅在 spread 合理时才有意义）
+        pnl_pct = (sell_price - position.avg_price) / position.avg_price if position.avg_price > 0 else 0
+
+        # ====== 1. 目标利润（spread 已通过检查）======
+        if pnl_pct >= self.exit_target_pct:
+            logger.info(
+                f"目标利润达成: {position.direction} P&L={pnl_pct:.1%} "
+                f"sell@{sell_price:.3f} avg={position.avg_price:.3f} "
+                f"spread={spread:.3f} 市场={market.market_id[:20]}"
+            )
+            return self._sell_signal(
+                market, position, sell_price, vol, time_remaining,
+                exit_reason="target_hit", edge=0.0
+            )
+
+        # ====== 2. 时间到期退出 ======
+        if time_remaining <= self.exit_time_s:
+            # 2a. 有利润 → 锁利退出
+            if pnl_pct > 0.02:  # 至少 2% 利润才值得提前卖（覆盖手续费）
+                logger.info(
+                    f"时间到期退出: {position.direction} P&L={pnl_pct:.1%} "
+                    f"T={time_remaining:.0f}s spread={spread:.3f} "
+                    f"市场={market.market_id[:20]}"
+                )
+                return self._sell_signal(
+                    market, position, sell_price, vol, time_remaining,
+                    exit_reason="time_exit", edge=0.0
+                )
+
+            # 2b. 边界不确定 → 避免赌结算（核心改进）
+            # BTC 与开盘价差距极小时，结果几乎是抛硬币
+            # 此时卖出损失 = (avg_price - sell_price)，远小于赌输的全亏风险
+            if current_btc and market.start_price > 0:
+                btc_disp_pct = abs(current_btc - market.start_price) / market.start_price * 100
+                # 偏移 < 0.03%（~$21 for $72k BTC）→ 结果不确定
+                if btc_disp_pct < 0.03 and sell_price > 0:
+                    # 卖出损失 vs 赌输损失：即使只有 45% 概率赌赢，提前走也更优
+                    expected_loss_sell = max(0, position.avg_price - sell_price) * position.shares
+                    expected_loss_hold = position.cost * 0.50  # 约 50% 概率全亏
+                    if expected_loss_sell < expected_loss_hold * 0.80:  # 卖出损失 < 80% 的赌输期望损失
+                        logger.info(
+                            f"边界不确定退出: {position.direction} "
+                            f"BTC偏移={btc_disp_pct:.4f}% sell@{sell_price:.3f} "
+                            f"卖出损失=${expected_loss_sell:.2f} vs 赌输期望=${expected_loss_hold:.2f} "
+                            f"T={time_remaining:.0f}s 市场={market.market_id[:20]}"
+                        )
+                        return self._sell_signal(
+                            market, position, sell_price, vol, time_remaining,
+                            exit_reason="borderline_exit", edge=0.0
+                        )
+
+        # ====== 2c. 方向逐渐回归（T<90s 且 displacement 收窄）→ 提前离场 ======
+        # 即使不在最后 30s，如果剩余不到 90s 且 BTC 正在回归到开盘价附近，
+        # 说明方向不再明确，应提前离场避免结算在边界
+        if time_remaining <= 90 and current_btc and market.start_price > 0 and sell_price > 0:
+            btc_disp_pct = abs(current_btc - market.start_price) / market.start_price * 100
+            pos_direction = 1 if position.direction == "UP" else -1
+            btc_direction = 1 if current_btc > market.start_price else -1
+            # 方向反转（BTC 不再支持我们）+ displacement 小 → 提前走
+            if btc_direction != pos_direction and btc_disp_pct < 0.02:
+                logger.info(
+                    f"方向回归退出: {position.direction} BTC偏移={btc_disp_pct:.4f}% "
+                    f"方向反转 sell@{sell_price:.3f} T={time_remaining:.0f}s "
+                    f"市场={market.market_id[:20]}"
+                )
+                return self._sell_signal(
+                    market, position, sell_price, vol, time_remaining,
+                    exit_reason="revert_exit", edge=0.0
+                )
+
+        # ====== 3. 方向逆转止损（v3.2）======
+        # 如果 BTC 走势已明确反转到对手方向，且 bid > 0 + spread 合理，提前止损
+        # 比持有到结��被清零好（止损 vs 全亏）
+        if current_btc and market.start_price > 0:
+            btc_direction = 1 if current_btc > market.start_price else -1
+            pos_direction = 1 if position.direction == "UP" else -1
+            btc_disp_pct = abs(current_btc - market.start_price) / market.start_price * 100
+
+            # BTC 明确逆向移动 0.05%+（~$36 for $73k BTC）→ 我方大概率要亏
+            if btc_direction != pos_direction and btc_disp_pct > 0.05:
+                # 用 FV 模型估算我方当前胜率
+                fv_mine = self._calc_fair_value_up(current_btc, market.start_price, time_remaining, vol)
+                if position.direction == "DOWN":
+                    fv_mine = 1.0 - fv_mine
+                # 胜率 < 35% → 止损退出（比持有到结算被清零好）
+                if fv_mine < 0.35 and pnl_pct < -0.10:
+                    logger.info(
+                        f"方向逆转止损: {position.direction} fv_mine={fv_mine:.3f} "
+                        f"P&L={pnl_pct:.1%} BTC_disp={btc_disp_pct:.3f}% "
+                        f"sell@{sell_price:.3f} T={time_remaining:.0f}s "
+                        f"市场={market.market_id[:20]}"
+                    )
+                    return self._sell_signal(
+                        market, position, sell_price, vol, time_remaining,
+                        exit_reason="reversal_stop", edge=0.0
+                    )
+
+        # 其他情况 → 持仓到结算
+        # 5min 二元期权结算支付 $1(正确) 或 $0(错误)
+        # 在 spread 大的市场中，持仓到结算的期望值 > 止损卖出
+        return self._hold_signal(market, position, vol, time_remaining)
+
+    def _sell_signal(
+        self,
+        market: Market,
+        position: Position,
+        sell_price: float,
+        vol: float,
+        time_remaining: float,
+        exit_reason: str,
+        edge: float,
+    ) -> Signal:
+        return Signal(
+            market_id=market.market_id,
+            action="SELL",
+            direction=position.direction,
+            edge=edge,
+            fair_value_up=0.5,
+            market_mid_up=0.5,
+            obi_signal=0.0,
+            combined_score=0.0,
+            time_remaining_s=time_remaining,
+            vol=vol,
+            target_price=sell_price,
+            exit_reason=exit_reason,
+        )
+
+    def _hold_signal(
+        self, market: Market, position: Position, vol: float, time_remaining: float
+    ) -> Signal:
+        return Signal(
+            market_id=market.market_id,
+            action="HOLD",
+            direction=position.direction,
+            edge=0.0,
+            fair_value_up=0.5,
+            market_mid_up=0.5,
+            obi_signal=0.0,
+            combined_score=0.0,
+            time_remaining_s=time_remaining,
+            vol=vol,
+        )

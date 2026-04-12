@@ -1,0 +1,722 @@
+"""
+Polymarket BTC 5min 量化交易系统 — 主入口
+
+运行方式：
+  python -m src.main                  # 使用 config/config.yaml
+  python -m src.main --config path    # 指定配置文件
+
+操作方式（TUI 内）：
+  S       → 启动实盘交易（需二次确认）
+  Q / ESC → 紧急停止（撤销所有挂单，回到观察模式）
+  Ctrl+C  → 退出程序
+"""
+
+import argparse
+import asyncio
+import logging
+import signal
+import sys
+from pathlib import Path
+
+import yaml
+from dotenv import load_dotenv
+
+from datetime import datetime, timedelta, timezone
+from typing import Optional
+
+from src.client.polymarket import PolymarketClient
+from src.data.btc_feed import BtcFeed
+from src.data.chainlink_feed import ChainlinkFeed
+from src.data.orderbook import OrderbookManager
+from src.discovery.market_scanner import Market, MarketScanner
+from src.execution.order_manager import OrderManager
+from src.execution.position_manager import PositionManager
+from src.risk.risk_manager import RiskManager
+from src.strategy.arbitrage import ArbitrageDetector
+from src.strategy.signal import Signal, SignalAggregator
+from src.ui.dashboard import Dashboard
+
+load_dotenv()
+
+
+def setup_logging(level: str) -> None:
+    logging.basicConfig(
+        level=getattr(logging, level.upper(), logging.INFO),
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        handlers=[
+            logging.FileHandler("logs/system.log", encoding="utf-8"),
+        ],
+    )
+
+
+def load_config(path: str = "config/config.yaml") -> dict:
+    with open(path, "r", encoding="utf-8") as f:
+        return yaml.safe_load(f)
+
+
+# ======================================================================
+# 交易引擎状态机
+# ======================================================================
+#   OBSERVING  ──[S]──▸  CONFIRMING  ──[Y]──▸  TRADING
+#      ▲                    │ [N/其他]            │
+#      │                    ▼                     │ [Q/ESC]
+#      └───────────────── OBSERVING ◂─────────────┘
+# ======================================================================
+
+STATE_OBSERVING = "OBSERVING"     # 观察模式：数据运行，不下单
+STATE_CONFIRMING = "CONFIRMING"   # 等待二次确认
+STATE_TRADING = "TRADING"         # 实盘交易中
+STATE_STOPPED = "STOPPED"         # 紧急停止后（可恢复）
+
+
+class TradingEngine:
+    """
+    主交易引擎：串联所有模块，运行异步事件循环。
+    """
+
+    def __init__(self, config: dict):
+        self.config = config
+        self.dry_run = config["execution"].get("dry_run", True)
+        self.loop_interval = config["execution"].get("loop_interval_s", 5)
+        self.scan_interval = config["markets"].get("scan_interval_s", 30)
+
+        # 初始化各组件
+        self.btc_feed = BtcFeed(config)
+        self.ob_manager = OrderbookManager()
+        self.scanner = MarketScanner(config)
+        self.poly_client = PolymarketClient(config)
+        self.pos_mgr = PositionManager(config)
+        self.order_mgr = OrderManager(config, self.poly_client, self.pos_mgr, self.ob_manager)
+        self.risk_mgr = RiskManager(
+            config,
+            self.pos_mgr,
+            order_manager=self.order_mgr,
+            balance_func=lambda: self._balance,
+        )
+        self.signal_agg = SignalAggregator(config)
+        self.arb_detector = ArbitrageDetector(config)
+
+        # Chainlink 链上喂价（狙击防御）
+        defense_cfg = config.get("strategy", {}).get("sniper_defense", {})
+        cl_poll = defense_cfg.get("chainlink_poll_interval_s", 10)
+        self.chainlink_feed = ChainlinkFeed(config, poll_interval_s=cl_poll)
+        self.signal_agg.set_chainlink_feed(self.chainlink_feed)
+        self.dashboard = Dashboard(
+            self.btc_feed, self.pos_mgr, self.order_mgr, self.dry_run
+        )
+
+        self._active_markets: list[Market] = []
+        self._signals: dict[str, Signal] = {}
+        self._running = False          # 程序主循环是否运行
+        self._balance: float = 0.0
+
+        # 交易状态机
+        if self.dry_run:
+            self._state = STATE_TRADING  # 纸交易直接进入交易状态
+        else:
+            self._state = STATE_OBSERVING  # 实盘默认观察模式，需手动启动
+
+    @property
+    def is_trading(self) -> bool:
+        """是否在实际下单（纸交易视为永远下单）。"""
+        return self._state == STATE_TRADING
+
+    async def start(self) -> None:
+        """启动所有子系统。"""
+        logging.getLogger(__name__).info("正在初始化交易引擎...")
+
+        # 连接 Polymarket（认证）
+        self.poly_client.connect()
+        if not self.poly_client.get_ok():
+            raise RuntimeError("Polymarket 连接失败，请检查网络和 API 凭证")
+
+        self._balance = self.poly_client.get_balance()
+        logging.getLogger(__name__).info(f"USDC 余额: ${self._balance:.2f}")
+
+        # 启动数据源
+        await self.btc_feed.start()
+        await self.ob_manager.start()
+        await self.chainlink_feed.start()
+
+        # 等待 BTC 价格就绪（60s 超时，需要至少 3 个 tick）
+        for i in range(60):
+            if self.btc_feed.is_ready():
+                break
+            if i > 0 and i % 10 == 0:
+                n = len(self.btc_feed._prices)
+                logging.getLogger(__name__).info(
+                    f"等待 BTC 价格就绪... {i}s, ticks={n}"
+                )
+            await asyncio.sleep(1)
+        else:
+            raise RuntimeError("BTC 价格数据源未能在 60s 内就绪")
+
+        logging.getLogger(__name__).info(
+            f"BTC 实时价格: ${self.btc_feed.get_price():,.2f}"
+        )
+
+        # 启动 TUI（同步初始状态）
+        self.dashboard.state = self._state
+        if not self.dry_run:
+            logging.getLogger(__name__).info(
+                "实盘模式: 已进入观察模式，按 [S] 启动交易"
+            )
+        self.dashboard.start()
+
+        self._running = True
+
+    # ------------------------------------------------------------------
+    # 交易状态切换
+    # ------------------------------------------------------------------
+    def _sync_state_to_dashboard(self) -> None:
+        """同步状态到 TUI。"""
+        self.dashboard.state = self._state
+        self.dashboard.update(self._balance, self._active_markets, self._signals)
+
+    def start_trading(self) -> None:
+        """从观察/停止模式切换到实盘交易。"""
+        logger = logging.getLogger(__name__)
+        if self._state == STATE_TRADING:
+            return
+        self._state = STATE_TRADING
+        self.dashboard.emergency_stopped = False
+        logger.warning(">>> 实盘交易已启动 <<<")
+        logger.info(f"余额: ${self._balance:.2f}  市场数: {len(self._active_markets)}")
+        self._sync_state_to_dashboard()
+
+    def request_start(self) -> None:
+        """用户按 S，进入二次确认状态。"""
+        if self._state in (STATE_OBSERVING, STATE_STOPPED):
+            self._state = STATE_CONFIRMING
+            self._sync_state_to_dashboard()
+
+    def confirm_start(self, confirmed: bool) -> None:
+        """二次确认结果。"""
+        if self._state != STATE_CONFIRMING:
+            return
+        if confirmed:
+            self.start_trading()
+        else:
+            self._state = STATE_OBSERVING
+            self._sync_state_to_dashboard()
+
+    def emergency_stop(self) -> None:
+        """
+        紧急停止：立即撤销所有挂单，回到观察模式。
+        按键触发：Q / ESC
+        """
+        if self._state == STATE_STOPPED:
+            return
+
+        logger = logging.getLogger(__name__)
+        prev_state = self._state
+        self._state = STATE_STOPPED
+
+        logger.warning("!!! 紧急停止触发 — 撤销所有挂单 !!!")
+
+        # 立即撤销所有挂单（最重要的操作）
+        try:
+            self.order_mgr.cancel_all()
+            logger.info("紧急停止: 所有挂单已撤销")
+        except Exception as e:
+            logger.error(f"紧急停止: 撤单失败 {e}，请手动检查!")
+
+        # 更新 TUI 显示紧急停止状态
+        self.dashboard.mark_emergency_stopped()
+
+        # 刷新余额
+        try:
+            self._balance = self.poly_client.get_balance()
+            logger.info(f"紧急停止后余额: ${self._balance:.2f}")
+        except Exception:
+            pass
+
+    async def stop(self) -> None:
+        """优雅退出：撤销所有挂单，关闭连接。"""
+        self._running = False
+        logging.getLogger(__name__).info("正在优雅退出...")
+
+        # 撤销所有挂单
+        self.order_mgr.cancel_all()
+
+        # 关闭数据源
+        await self.btc_feed.stop()
+        await self.ob_manager.stop()
+        await self.chainlink_feed.stop()
+        await self.scanner.close()
+
+        # 关闭 TUI
+        self.dashboard.stop()
+
+        logging.getLogger(__name__).info(
+            f"退出完成。累计 P&L: ${self.pos_mgr.total_pnl:+.2f} "
+            f"胜率: {self.pos_mgr.win_rate:.0%} ({self.pos_mgr.trade_count}笔)"
+        )
+
+    # ------------------------------------------------------------------
+    # 主循环
+    # ------------------------------------------------------------------
+    async def run_scan_loop(self) -> None:
+        """市场扫描循环：定期发现新市场并订阅订单簿。"""
+        logger = logging.getLogger(__name__)
+        # 记录上一轮扫描到的市场 ID，用于检测结算
+        prev_market_ids: set[str] = set()
+
+        while self._running:
+            try:
+                markets = await self.scanner.scan_active_markets()
+                # 仅在有结果时更新（避免 API 瞬断清空活跃市场列表）
+                if markets:
+                    self._active_markets = markets
+
+                btc_now = self.btc_feed.get_price()
+                if btc_now:
+                    # 注入开盘价 (Price To Beat)
+                    # 优先级: Chainlink > 交易所（Chainlink 是 Polymarket 结算源）
+                    cl_price = self.chainlink_feed.get_price()
+                    now = datetime.now(timezone.utc)
+                    for m in markets:
+                        window_start = m.resolution_time - timedelta(
+                            seconds=m.interval_minutes * 60
+                        )
+                        if window_start <= now:
+                            # Chainlink 价格始终覆盖（它就是 Price To Beat）
+                            if cl_price is not None:
+                                self.scanner.set_start_price(
+                                    m.market_id, cl_price, source="chainlink"
+                                )
+                            else:
+                                # Chainlink 不可用时 fallback 到交易所
+                                self.scanner.set_start_price(
+                                    m.market_id, btc_now, source="exchange"
+                                )
+
+                # 只订阅已开窗市场的 token（防止 INVALID OPERATION 风暴）
+                # 未开窗市场的 CLOB token 可能尚未激活，订阅会导致 WS 中毒
+                now_dt = datetime.now(timezone.utc)
+                eligible = []
+                for m in sorted(markets, key=lambda m: m.resolution_time):
+                    if m.seconds_remaining <= 0:
+                        continue
+                    window_start = m.resolution_time - timedelta(
+                        seconds=m.interval_minutes * 60
+                    )
+                    if window_start <= now_dt:
+                        eligible.append(m)  # 已开窗
+                    elif len(eligible) < 2:
+                        # 最多预订阅 1 个即将开窗的市场（距开窗 < 60s）
+                        time_to_window = (window_start - now_dt).total_seconds()
+                        if time_to_window < 60:
+                            eligible.append(m)
+                all_token_ids = []
+                for m in eligible:
+                    all_token_ids.extend([m.token_id_up, m.token_id_down])
+                if all_token_ids:
+                    await self.ob_manager.subscribe(all_token_ids)
+                    # 清理过期 token 订阅，防止 WS 重连时订阅列表过大
+                    self.ob_manager.cleanup_stale(set(all_token_ids))
+
+                # ====== 自动结算检测 ======
+                # 方式1：上一轮存在、本轮消失的市场 → 已结算
+                current_ids = {m.market_id for m in markets}
+                expired_ids = prev_market_ids - current_ids
+                for mid in expired_ids:
+                    self._settle_expired_market(mid, btc_now)
+                prev_market_ids = current_ids
+
+                # 方式2：时间已过但 Gamma 仍返回的市场 → 强制结算
+                for m in markets:
+                    if m.seconds_remaining <= 0 and not self.pos_mgr.is_settled(m.market_id):
+                        pos = self.pos_mgr.get_position(m.market_id)
+                        if pos is not None:
+                            logger.info(f"强制结算(时间已过): {m.market_id[:20]}")
+                            self._settle_expired_market(m.market_id, btc_now)
+
+            except Exception as e:
+                logger.warning(f"市场扫描异常: {e}")
+
+            await asyncio.sleep(self.scan_interval)
+
+    def _settle_expired_market(self, market_id: str, btc_now: Optional[float]) -> None:
+        """
+        市场从扫描中消失 → 已结算。
+        优先使用 Chainlink 喂价判定胜负（与 Polymarket 链上结算一致），
+        Chainlink 不可用时 fallback 到交易所价格。
+        """
+        logger = logging.getLogger(__name__)
+        pos = self.pos_mgr.get_position(market_id)
+        if pos is None:
+            return  # 该市场没有持仓，无需结算
+
+        # 获取该市场的开盘价
+        cached_market = self.scanner.get_market(market_id)
+        if cached_market is None or cached_market.start_price <= 0:
+            logger.warning(f"结算: 市场 {market_id[:20]} 无开盘价，跳过")
+            return
+
+        start_price = cached_market.start_price
+        if btc_now is None or btc_now <= 0:
+            logger.warning(f"结算: 市场 {market_id[:20]} 无当前 BTC 价格，跳过")
+            return
+
+        # 优先使用 Chainlink 结算价（wuli238 P0-c: 与链上结算源一致）
+        settle_price = btc_now
+        settle_source = "交易所"
+        cl_price = self.chainlink_feed.get_settlement_price()
+        if cl_price is not None:
+            settle_price = cl_price
+            settle_source = "Chainlink"
+            # 记录偏差（用于监控）
+            divergence = abs(btc_now - cl_price)
+            if divergence > 10:
+                logger.info(
+                    f"结算价偏差: 交易所=${btc_now:,.2f} Chainlink=${cl_price:,.2f} "
+                    f"差=${divergence:.1f}"
+                )
+
+        # 判定胜负：settle_price ≥ 开盘价 → UP wins, 否则 DOWN wins
+        up_wins = settle_price >= start_price
+        winning_direction = "UP" if up_wins else "DOWN"
+
+        # 判定我们的持仓是否赢了
+        # 方向性持仓: UP / DOWN
+        # 套利持仓: ARB_UP / ARB_DOWN（双腿对冲，总是赢）
+        if pos.direction.startswith("ARB"):
+            won = True  # 套利双腿总有一腿赢
+        else:
+            won = (pos.direction == winning_direction)
+
+        self.pos_mgr.record_settlement(market_id, won)
+        # 结算后清理该市场的挂单，防止风控仍计数
+        self.order_mgr.cancel_market_orders(market_id)
+        logger.info(
+            f"自动结算: 市场={market_id[:20]} "
+            f"开盘价=${start_price:,.2f} 结算价=${settle_price:,.2f}({settle_source}) "
+            f"结果={winning_direction} wins | "
+            f"我方={pos.direction} {'✓ WIN' if won else '✗ LOSS'} "
+            f"P&L=${pos.market_value - pos.cost:+.2f}"
+        )
+
+    async def run_trading_loop(self) -> None:
+        """主交易循环：计算信号 → 风控 → 下单。"""
+        logger = logging.getLogger(__name__)
+        while self._running:
+            try:
+                await self._trading_step()
+            except Exception as e:
+                logger.error(f"交易循环异常: {e}", exc_info=True)
+
+            await asyncio.sleep(self.loop_interval)
+
+    def _select_current_market(self) -> Optional[Market]:
+        """
+        从所有活跃市场中选择**当前时间窗口**的唯一市场。
+
+        规则：
+          1. 当前 UTC 时间必须处于市场的时间窗口内
+             （窗口 = [resolution_time - interval, resolution_time]）
+          2. 跳过已结算/已卖出的市场（防止卖出后无法切换到下一个市场）
+          3. 若有多个满足条件的市场，选最近要结算的那个
+          4. 这确保任何时刻只交易一个 slug
+        """
+        now = datetime.now(timezone.utc)
+        best: Optional[Market] = None
+
+        for m in self._active_markets:
+            # 跳过已结算的市场 — 卖出/结算后应选择下一个可用市场
+            if self.pos_mgr.is_settled(m.market_id):
+                continue
+
+            window_seconds = m.interval_minutes * 60
+            window_start = m.resolution_time - timedelta(seconds=window_seconds)
+            # 当前时间在该市场的活跃窗口内
+            if window_start <= now <= m.resolution_time:
+                if best is None or m.resolution_time < best.resolution_time:
+                    best = m
+
+        return best
+
+    async def _trading_step(self) -> None:
+        """
+        单次交易迭代（v3 — 结构性剥削架构）。
+
+        流程：
+          0. 套利扫描（无风险）
+          1. 退出检查：所有有持仓的市场，检测是否应卖出
+          2. 入场检查：仅当前时间窗口市场，检测错价 → 买入
+        """
+        if not self._active_markets:
+            return
+
+        logger = logging.getLogger(__name__)
+
+        # 每轮更新余额
+        if not self.dry_run:
+            try:
+                self._balance = self.poly_client.get_balance()
+            except Exception:
+                pass
+
+        self._signals = {}
+        can_trade = self.is_trading
+
+        # ====== 选择当前时间窗口的唯一市场 ======
+        current_market = self._select_current_market()
+        # 每 30s 打印当前市场选择（避免太频繁）
+        import time as _time
+        _now_ts = int(_time.time())
+        if not hasattr(self, '_last_market_log_ts') or _now_ts - self._last_market_log_ts >= 30:
+            self._last_market_log_ts = _now_ts
+            if current_market:
+                book_up = self.ob_manager.get_book(current_market.token_id_up)
+                book_dn = self.ob_manager.get_book(current_market.token_id_down)
+                books_with_data = sum(
+                    1 for b in self.ob_manager._books.values()
+                    if b.bids or b.asks
+                )
+                logger.info(
+                    f"当前窗口市场: {current_market.market_id[:16]} "
+                    f"剩余{current_market.seconds_remaining:.0f}s "
+                    f"开盘价=${current_market.start_price:,.2f} "
+                    f"OB_UP={'有' if book_up else '无'} OB_DN={'有' if book_dn else '无'} "
+                    f"总有数据={books_with_data}/{len(self.ob_manager._books)} "
+                    f"token_up={current_market.token_id_up[:16]}"
+                )
+            else:
+                logger.info("当前无活跃窗口市场")
+
+        # ====== 阶段 0：套利扫描（仅当前市场，无风险）======
+        if can_trade and current_market:
+            arb_opps = self.arb_detector.scan([current_market], self.ob_manager)
+            for opp in arb_opps:
+                order_size = opp.max_executable
+                allowed, allowed_size, reason = self.risk_mgr.check_order(
+                    opp.market_id, order_size
+                )
+                if allowed:
+                    self.order_mgr.execute_arbitrage(opp, current_market, allowed_size)
+
+        # VPIN 检查
+        all_token_ids = []
+        for m in self._active_markets:
+            all_token_ids.extend([m.token_id_up, m.token_id_down])
+        vpin_ok = self.risk_mgr.check_vpin(self.ob_manager, all_token_ids)
+
+        for market in self._active_markets:
+            # 更新持仓市价
+            for tok in [market.token_id_up, market.token_id_down]:
+                book = self.ob_manager.get_book(tok)
+                if book and book.mid_price:
+                    self.pos_mgr.update_prices(tok, book.mid_price)
+
+            pos = self.pos_mgr.get_position(market.market_id)
+
+            # ====== 阶段 1：退出检查（所有有持仓的市场）======
+            if pos and can_trade:
+                exit_sig = self.signal_agg.compute_exit(
+                    market, pos, self.btc_feed, self.ob_manager
+                )
+                self._signals[market.market_id] = exit_sig
+                if exit_sig.action == "SELL":
+                    self.order_mgr.place_exit_order(exit_sig, market, pos)
+                    # 退出后记录风控
+                    if exit_sig.exit_reason == "stop_loss":
+                        self.risk_mgr.record_loss()
+                    else:
+                        self.risk_mgr.record_win()
+                    continue  # 本轮不再对该市场做入场
+
+            # ====== 阶段 2：入场检查（仅当前时间窗口 + 无持仓）======
+            # 计算入场信号（所有市场都计算，供 TUI 显示）
+            sig = self.signal_agg.compute(
+                market, self.btc_feed, self.ob_manager, balance=self._balance
+            )
+            if sig is None:
+                continue
+            self._signals[market.market_id] = sig
+
+            if not can_trade:
+                continue
+            if current_market is None or market.market_id != current_market.market_id:
+                if sig.action == "BUY":
+                    logger.info(
+                        f"信号 BUY 但非当前窗口市场: {market.market_id[:16]} "
+                        f"(当前={current_market.market_id[:16] if current_market else 'None'})"
+                    )
+                continue  # 非当前窗口市场不入场
+            if sig.action != "BUY":
+                continue
+            if not vpin_ok:
+                logger.info(f"VPIN 拦截入场: {market.market_id[:20]}")
+                continue
+            if pos:
+                logger.info(f"已有持仓，不加仓: {market.market_id[:16]}")
+                continue
+            if self.pos_mgr.is_settled(market.market_id):
+                logger.info(f"已结算市场跳过: {market.market_id[:16]}")
+                continue
+
+            # 风控
+            order_size = sig.kelly_size_usdc if sig.kelly_size_usdc > 0 else self.config["execution"]["order_size_usdc"]
+            allowed, allowed_size, reason = self.risk_mgr.check_order(
+                market.market_id, order_size
+            )
+            if not allowed:
+                logger.info(f"风控拦截: {reason} | size=${order_size:.2f}")
+                continue
+
+            logger.info(
+                f">>> 执行入场: {sig.direction} 市场={market.market_id[:16]} "
+                f"size=${allowed_size:.2f} kelly=${sig.kelly_size_usdc:.2f} "
+                f"edge={sig.edge:.4f} conf={sig.combined_score:.2f}"
+            )
+            self.order_mgr.refresh_orders(sig, market, allowed_size)
+
+        # 更新 TUI
+        self.dashboard.update(self._balance, self._active_markets, self._signals)
+
+    # ------------------------------------------------------------------
+    # 键盘监听
+    # ------------------------------------------------------------------
+    async def run_keyboard_loop(self) -> None:
+        """
+        键盘监听循环：
+          S     → 启动实盘交易（需 Y 确认）
+          Q/ESC → 紧急停止
+          Ctrl+C → 退出
+        """
+        logger = logging.getLogger(__name__)
+
+        def _read_key_windows():
+            """Windows 非阻塞键盘读取。"""
+            import msvcrt
+            if msvcrt.kbhit():
+                return msvcrt.getch()
+            return None
+
+        def _make_unix_reader():
+            """Unix 非阻塞键盘读取器。"""
+            import termios, tty, select
+            fd = sys.stdin.fileno()
+            old = termios.tcgetattr(fd)
+            tty.setcbreak(fd)
+
+            def read():
+                if select.select([sys.stdin], [], [], 0)[0]:
+                    return sys.stdin.read(1).encode()
+                return None
+
+            def restore():
+                termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+            return read, restore
+
+        # 选择平台实现
+        try:
+            import msvcrt
+            read_key = _read_key_windows
+            cleanup = lambda: None
+        except ImportError:
+            read_key, cleanup = _make_unix_reader()
+
+        try:
+            while self._running:
+                ch = read_key()
+                if ch is None:
+                    await asyncio.sleep(0.1)
+                    continue
+
+                # ── 紧急停止 ──
+                if ch in (b'q', b'Q', b'\x1b'):
+                    if self._state in (STATE_TRADING, STATE_CONFIRMING):
+                        logger.warning(f"检测到紧急停止按键: {ch!r}")
+                        self.emergency_stop()
+                    elif self._state == STATE_STOPPED:
+                        # 已停止状态再按 Q = 回到观察
+                        self._state = STATE_OBSERVING
+                        self.dashboard.emergency_stopped = False
+                        self._sync_state_to_dashboard()
+
+                # ── 启动实盘 ──
+                elif ch in (b's', b'S'):
+                    if self.dry_run:
+                        continue  # 纸交易模式无需手动启动
+                    if self._state in (STATE_OBSERVING, STATE_STOPPED):
+                        self._state = STATE_CONFIRMING
+                        logger.info("用户按下 [S]，等待二次确认...")
+                        self._sync_state_to_dashboard()
+
+                # ── 二次确认 ──
+                elif ch in (b'y', b'Y'):
+                    if self._state == STATE_CONFIRMING:
+                        logger.info("用户确认 [Y]，启动实盘交易")
+                        self.start_trading()
+
+                elif ch in (b'n', b'N'):
+                    if self._state == STATE_CONFIRMING:
+                        logger.info("用户取消 [N]，回到观察模式")
+                        self._state = STATE_OBSERVING
+                        self._sync_state_to_dashboard()
+
+        finally:
+            cleanup()
+
+    async def run(self) -> None:
+        """主入口：并发运行所有循环（含键盘监听）。"""
+        await self.start()
+
+        try:
+            await asyncio.gather(
+                self.run_scan_loop(),
+                self.run_trading_loop(),
+                self.run_keyboard_loop(),
+            )
+        except asyncio.CancelledError:
+            pass
+        finally:
+            await self.stop()
+
+
+async def async_main(config_path: str) -> None:
+    config = load_config(config_path)
+    setup_logging(config["logging"].get("level", "INFO"))
+
+    engine = TradingEngine(config)
+
+    # 注册 Ctrl+C 信号处理
+    loop = asyncio.get_running_loop()
+
+    def _shutdown():
+        for task in asyncio.all_tasks(loop):
+            task.cancel()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, _shutdown)
+        except NotImplementedError:
+            pass
+
+    try:
+        await engine.run()
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        await engine.stop()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Polymarket BTC 量化交易系统")
+    parser.add_argument(
+        "--config",
+        default="config/config.yaml",
+        help="配置文件路径（默认: config/config.yaml）",
+    )
+    args = parser.parse_args()
+
+    try:
+        asyncio.run(async_main(args.config))
+    except KeyboardInterrupt:
+        print("\n已退出")
+        sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()
