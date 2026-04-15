@@ -657,7 +657,10 @@ class OrderManager:
         # v5.1 教训：GTC 双重记录导致 sell_shares 是实际余额的 2 倍
         # API 返回 "not enough balance" 后应立即用实际余额重试
         # 同时 OB 数据可能过时（WS 频繁重连），bid 不可靠
-        min_acceptable = max(position.avg_price * 0.30, 0.05)
+        # 止损类退出允许火速甩卖到极低价，目标价类退出维持正常底线
+        _stop_reasons = {"chainlink_stop", "bayesian_flip", "reversal_stop", "time_exit"}
+        is_stop_exit = signal.exit_reason in _stop_reasons
+        min_acceptable = 0.02 if is_stop_exit else max(position.avg_price * 0.30, 0.05)
         result = None
         actual_sell_price = sell_price
         sell_shares = shares
@@ -738,11 +741,30 @@ class OrderManager:
                             )
                             continue  # 用真实价格重试
                     # REST 也无 bid → 订单簿真的空了
-                    logger.info(
-                        f"SELL 放弃: REST 确认无 bid（订单簿空）→ 持仓到结算 "
-                        f"市场={market_id[:20]}"
-                    )
-                    break
+                    if is_stop_exit:
+                        # 止损场景：逐档火速甩卖，争取任意成交
+                        for fire_price in [0.10, 0.05, 0.02]:
+                            if fire_price < min_acceptable:
+                                break
+                            logger.info(
+                                f"SELL 火速甩卖: 无bid → 尝试 {fire_price:.2f} "
+                                f"市场={market_id[:20]}"
+                            )
+                            result = await self.client.place_limit_order(
+                                token_id=position.token_id,
+                                side="SELL",
+                                price=fire_price,
+                                size=sell_shares,
+                            )
+                            if result is not None:
+                                break
+                        break  # 无论是否成交，不再继续主循环
+                    else:
+                        logger.info(
+                            f"SELL 放弃: REST 确认无 bid（订单簿空）→ 持仓到结算 "
+                            f"市场={market_id[:20]}"
+                        )
+                        break
                 except Exception as e:
                     logger.warning(f"SELL REST 查询失败: {e}")
 

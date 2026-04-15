@@ -76,7 +76,7 @@ strategy:
   active_window_end_s: 30     # 窗口结束：最后 30s 不开新仓
   golden_zone_start_s: 240    # 黄金时段开始：剩余 4min（结构已现）
   golden_zone_end_s: 60       # 黄金时段结束：剩余 1min
-  golden_zone_edge_mult: 0.7  # 黄金时段 min_edge 乘数（更积极）
+  golden_zone_edge_mult: 0.85  # 黄金时段 min_edge 乘数（v6: 0.70→0.85 防止低edge入场）
   early_phase_edge_mult: 1.0  # 早期阶段 min_edge 乘数（降低门槛，让交易机会更多）
 
   # S9: 交易时段感知（Kropanchik 时段逻辑）
