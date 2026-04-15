@@ -113,6 +113,10 @@ execution:
   gtc_min_fill_pct: 0.3      # 部分成交 >= 30% 视为有效入场
   gtc_cancel_grace_s: 15    # 信号消失后宽限期（秒），防止信心抖动引发撤单循环
 
+  # Maker 退出（GTC SELL）
+  exit_gtc_fallback_time_s: 30   # 剩余时间 < 此值时回退 FAK（秒）
+  exit_gtc_reprice_drift: 0.02   # mid 漂移超过此值时撤单改价（USDC）
+
   # 提前退出参数（v3.1 — 混合策略：提前退出 + 持仓到结算）
   # 提前退出只在利润够大时触发（覆盖结算风险），否则持仓让结算决定
   exit_target_pct: 0.30   # 目标利润 30%（只有大幅领先才提前锁利）

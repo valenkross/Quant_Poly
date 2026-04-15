@@ -105,7 +105,11 @@ class OrderManager:
         self.gtc_reprice_threshold = config["execution"].get("gtc_reprice_threshold", 0.03)
         self.gtc_min_fill_pct = config["execution"].get("gtc_min_fill_pct", 0.3)
         self.gtc_cancel_grace_s = config["execution"].get("gtc_cancel_grace_s", 15)
-        self._gtc_orders: dict[str, GtcOrderState] = {}  # market_id → GtcOrderState
+        self._gtc_orders: dict[str, GtcOrderState] = {}  # market_id → GtcOrderState (入场)
+        # Maker 退出
+        self._exit_gtc: dict[str, GtcOrderState] = {}   # market_id → GtcOrderState (退出 SELL)
+        self.exit_gtc_fallback_time_s = config["execution"].get("exit_gtc_fallback_time_s", 30)
+        self.exit_gtc_reprice_drift = config["execution"].get("exit_gtc_reprice_drift", 0.02)
 
     def get_active_order(self, market_id: str) -> Optional[ActiveOrder]:
         return self._active_orders.get(market_id)
@@ -472,12 +476,160 @@ class OrderManager:
         position: Position,
     ) -> bool:
         """
-        执行提前退出：卖出持有的 token。
+        执行提前退出：优先用 GTC maker SELL 挂单，时间不足时回退到 FAK 市价单。
+        返回 True 表示本轮已完成卖出，False 表示 GTC 挂单等待中或失败。
+        """
+        market_id = signal.market_id
 
-        signal.target_price: 目标卖价（通常是 best_bid）
-        signal.exit_reason: 退出原因
+        # 已有退出 GTC → 管理其生命周期
+        if market_id in self._exit_gtc:
+            return await self._manage_exit_gtc(signal, market, position)
 
-        返回 True 表示成功。
+        # 时间充足且非 dry_run → GTC maker 退出
+        remaining = getattr(market, 'seconds_remaining', 0)
+        if not self.client.dry_run and remaining > self.exit_gtc_fallback_time_s:
+            status = await self._place_exit_gtc(signal, market, position)
+            if status == "filled":
+                return True   # 立即成交
+            if status == "live":
+                return False  # GTC 已挂，等成交
+
+        # 时间不足 / dry_run / GTC 挂单失败 → FAK
+        return await self._place_exit_fak(signal, market, position)
+
+    async def _place_exit_gtc(self, signal: Signal, market, position: Position) -> str:
+        """
+        挂 GTC SELL 单（maker 退出）。
+        返回: "filled"=立即成交, "live"=挂单等待, "failed"=失败
+        """
+        market_id = signal.market_id
+
+        # 先撤销该市场的入场单
+        await self._cancel_order(market_id)
+
+        if not self.ob_manager:
+            return "failed"
+        book = self.ob_manager.get_book(position.token_id)
+        if not book or not book.mid_price:
+            return "failed"
+
+        min_price = max(position.avg_price * 0.30, 0.05)
+        # 挂在 mid - 1 tick：低于 mid 吸引 taker，但仍是 maker 单
+        sell_price = round((book.mid_price - self.price_tick) / self.price_tick) * self.price_tick
+        sell_price = max(sell_price, min_price)
+
+        shares = int(round(position.shares))
+        if shares < 1:
+            return "failed"
+
+        result = await self.client.place_limit_order(
+            token_id=position.token_id,
+            side="SELL",
+            price=sell_price,
+            size=shares,
+            order_type=OrderType.GTC,
+        )
+        if result is None:
+            return "failed"
+
+        # slug 字段借用存退出原因（供成交后 record_sell 使用）
+        state = GtcOrderState(
+            order_id=result.order_id,
+            market_id=market_id,
+            token_id=position.token_id,
+            direction=position.direction,
+            price=sell_price,
+            size_shares=shares,
+            size_filled=result.size_matched,
+            created_at=_time.time(),
+            fair_value_at_create=signal.fair_value_up,
+            signal_score=0.0,
+            slug=signal.exit_reason,  # 借用存退出原因
+        )
+
+        # 立即全量成交（被 taker 扫单）
+        if result.size_matched >= shares:
+            real_price = result.avg_fill_price if result.avg_fill_price > 0 else sell_price
+            self.pos_mgr.record_sell(market_id, real_price, signal.exit_reason)
+            await self.cancel_market_orders(market_id)
+            logger.info(
+                f"退出 GTC 立即成交: {position.direction} {shares}份 @{real_price:.3f} "
+                f"原因={signal.exit_reason} 市场={market_id[:20]}"
+            )
+            return "filled"
+
+        state.status = "LIVE"
+        self._exit_gtc[market_id] = state
+        logger.info(
+            f"退出 GTC 挂单: SELL {shares}份 @{sell_price:.2f} "
+            f"mid={book.mid_price:.2f} 原因={signal.exit_reason} 市场={market_id[:20]}"
+        )
+        return "live"
+
+    async def _manage_exit_gtc(self, signal: Signal, market, position: Position) -> bool:
+        """
+        管理已挂退出 GTC 的生命周期。
+        返回 True 表示本轮完成卖出（成交或已回退 FAK），False 表示继续等待。
+        """
+        market_id = signal.market_id
+        state = self._exit_gtc.get(market_id)
+        if state is None:
+            return False
+
+        # 1. 查询成交
+        await self._poll_gtc_fill(state)
+
+        if state.size_filled >= state.size_shares:
+            real_price = state.avg_fill_price if state.avg_fill_price > 0 else state.price
+            exit_reason = state.slug or signal.exit_reason  # 从 slug 还原退出原因
+            self.pos_mgr.record_sell(market_id, real_price, exit_reason)
+            await self.cancel_market_orders(market_id)
+            self._exit_gtc.pop(market_id, None)
+            logger.info(
+                f"退出 GTC 成交: {state.direction} {state.size_shares}份 @{real_price:.3f} "
+                f"原因={exit_reason} 市场={market_id[:20]}"
+            )
+            return True
+
+        remaining = getattr(market, 'seconds_remaining', 0)
+
+        # 2. 时间不足 → 取消退出 GTC，立即 FAK
+        if remaining <= self.exit_gtc_fallback_time_s:
+            logger.info(
+                f"退出 GTC 超时回退 FAK: T={remaining:.0f}s 市场={market_id[:20]}"
+            )
+            await self.client.cancel_order(state.order_id)
+            self._exit_gtc.pop(market_id, None)
+            return await self._place_exit_fak(signal, market, position)
+
+        # 3. mid 漂移过大 → 撤单，下轮重新挂
+        if self.ob_manager:
+            book = self.ob_manager.get_book(position.token_id)
+            if book and book.mid_price:
+                new_target = round((book.mid_price - self.price_tick) / self.price_tick) * self.price_tick
+                if abs(new_target - state.price) >= self.exit_gtc_reprice_drift:
+                    logger.info(
+                        f"退出 GTC 改价: {state.price:.2f} → {new_target:.2f} "
+                        f"mid={book.mid_price:.2f} 市场={market_id[:20]}"
+                    )
+                    await self.client.cancel_order(state.order_id)
+                    self._exit_gtc.pop(market_id, None)
+                    return False  # 下轮 place_exit_order 会重新挂
+
+        logger.debug(
+            f"退出 GTC 等待: {state.size_filled}/{state.size_shares}份 "
+            f"@{state.price:.2f} age={state.age_s:.0f}s T={remaining:.0f}s"
+        )
+        return False
+
+    async def _place_exit_fak(
+        self,
+        signal: Signal,
+        market,
+        position: Position,
+    ) -> bool:
+        """
+        FAK 市价退出（原 place_exit_order 逻辑）。
         """
         market_id = signal.market_id
 
