@@ -211,6 +211,15 @@ class OrderManager:
                 logger.info(f"无 ask 价，跳过下单: token={token_id[:16]}")
                 return None
             if not self.client.dry_run:
+                # FAK 对齐: 优先使用信号计算时的 ask 价格（与 edge 计算一致）
+                # WS 频繁断线会导致 book.best_ask 陈旧，若实时 ask 比信号 ask 低超过 10c
+                # 则认为数据陈旧，改用信号时的 ask 避免低价出单无人接
+                signal_ask = signal.ask_up if signal.direction == "UP" else signal.ask_dn
+                if signal_ask > 0 and signal_ask > current_ask + 0.10:
+                    logger.debug(
+                        f"实时ask={current_ask:.2f} 疑似陈旧（信号ask={signal_ask:.2f}），使用信号ask"
+                    )
+                    current_ask = signal_ask
                 actual_buy_price = min(current_ask + 0.01, self.max_entry_price)
                 if actual_buy_price > self.max_entry_price:
                     logger.info(
