@@ -104,6 +104,8 @@ class SignalAggregator:
         self.exit_stop_pct = exec_cfg.get("exit_stop_loss_pct", 0.12)
         self.exit_min_edge = exec_cfg.get("exit_min_edge", 0.005)
         self.exit_time_s = exec_cfg.get("exit_time_s", 30)
+        # 贝叶斯翻转止损：对手方向 edge 超过此值 → 后验已翻转 → 退出
+        self.exit_bayesian_threshold = exec_cfg.get("exit_bayesian_flip_threshold", 0.05)
 
         # Kelly 参数
         risk_cfg = config["risk"]
@@ -949,6 +951,51 @@ class SignalAggregator:
                 market, position, sell_price, vol, time_remaining,
                 exit_reason="market_price_stop", edge=0.0
             )
+
+        # ====== 0.7 贝叶斯翻转止损 ======
+        # 当对手方向的 edge 超过阈值时，说明模型后验已翻转到对手侧。
+        # 此时继续持仓的期望值 < 当前 bid，应立即退出。
+        # 仅在 T > exit_time_s 时检查（最后 30s 交给时间退出逻辑）。
+        if current_btc and market.start_price > 0 and time_remaining > self.exit_time_s:
+            fv_up_now = self._calc_fair_value_up(current_btc, market.start_price, time_remaining, vol)
+            if position.direction == "UP":
+                # 持 UP → 检查 DOWN 是否出现正 edge
+                opp_book = ob_manager.get_book(market.token_id_down)
+                opp_ask = opp_book.best_ask if (opp_book and opp_book.best_ask) else None
+                if opp_ask is None:
+                    opp_ask = 1.0 - market_mid_up if market_mid_up else None
+                if opp_ask is not None:
+                    edge_opp = (1.0 - fv_up_now) - opp_ask  # DOWN 方向 edge
+                    if edge_opp > self.exit_bayesian_threshold and sell_price >= position.avg_price * 0.30:
+                        logger.info(
+                            f"贝叶斯翻转止损: 持 UP 但 DOWN edge={edge_opp:.3f} > {self.exit_bayesian_threshold} "
+                            f"fv_up={fv_up_now:.3f} opp_ask={opp_ask:.3f} "
+                            f"P&L={pnl_pct:.1%} sell@{sell_price:.3f} T={time_remaining:.0f}s "
+                            f"市场={market.market_id[:20]}"
+                        )
+                        return self._sell_signal(
+                            market, position, sell_price, vol, time_remaining,
+                            exit_reason="bayesian_flip", edge=0.0
+                        )
+            else:  # DOWN
+                # 持 DOWN → 检查 UP 是否出现正 edge
+                opp_book = ob_manager.get_book(market.token_id_up)
+                opp_ask = opp_book.best_ask if (opp_book and opp_book.best_ask) else None
+                if opp_ask is None:
+                    opp_ask = market_mid_up
+                if opp_ask is not None:
+                    edge_opp = fv_up_now - opp_ask  # UP 方向 edge
+                    if edge_opp > self.exit_bayesian_threshold and sell_price >= position.avg_price * 0.30:
+                        logger.info(
+                            f"贝叶斯翻转止损: 持 DOWN 但 UP edge={edge_opp:.3f} > {self.exit_bayesian_threshold} "
+                            f"fv_up={fv_up_now:.3f} opp_ask={opp_ask:.3f} "
+                            f"P&L={pnl_pct:.1%} sell@{sell_price:.3f} T={time_remaining:.0f}s "
+                            f"市场={market.market_id[:20]}"
+                        )
+                        return self._sell_signal(
+                            market, position, sell_price, vol, time_remaining,
+                            exit_reason="bayesian_flip", edge=0.0
+                        )
 
         # ====== 1. 目标利润（spread 已通过检查）======
         if pnl_pct >= self.exit_target_pct:
