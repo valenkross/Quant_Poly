@@ -618,15 +618,21 @@ class TradingEngine:
                 continue
 
             # ====== 入场下单：根据 entry_mode 分流 ======
-            if self.order_mgr.entry_mode == "gtc":
+            # 高 edge 场景：GTC 挂单追不上快速移动的市场，强制切换 FAK 主动吃单
+            force_fak = (
+                self.order_mgr.entry_mode == "gtc"
+                and sig.edge >= self.order_mgr.fak_edge_threshold
+            )
+            if self.order_mgr.entry_mode == "gtc" and not force_fak:
                 logger.info(
                     f">>> GTC 入场: {sig.direction} 市场={market.market_id[:16]} "
                     f"size=${allowed_size:.2f} edge={sig.edge:.4f} conf={sig.combined_score:.2f}"
                 )
                 await self.order_mgr.place_gtc_entry(sig, market, allowed_size)
             else:
+                mode_label = "FAK(高edge)" if force_fak else "FAK"
                 logger.info(
-                    f">>> 执行入场: {sig.direction} 市场={market.market_id[:16]} "
+                    f">>> {mode_label} 入场: {sig.direction} 市场={market.market_id[:16]} "
                     f"size=${allowed_size:.2f} kelly=${sig.kelly_size_usdc:.2f} "
                     f"edge={sig.edge:.4f} conf={sig.combined_score:.2f}"
                 )

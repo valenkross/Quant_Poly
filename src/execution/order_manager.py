@@ -100,6 +100,7 @@ class OrderManager:
         self._active_orders: dict[str, ActiveOrder] = {}
         # GTC Maker 入场
         self.entry_mode = config["execution"].get("entry_mode", "fak")
+        self.fak_edge_threshold = config["execution"].get("fak_edge_threshold", 0.15)  # 高 edge → 强制 FAK
         self.gtc_edge_buffer = config["execution"].get("gtc_edge_buffer", 0.03)
         self.gtc_max_age_s = config["execution"].get("gtc_max_age_s", 60)
         self.gtc_reprice_threshold = config["execution"].get("gtc_reprice_threshold", 0.03)

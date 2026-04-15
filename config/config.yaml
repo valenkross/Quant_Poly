@@ -64,7 +64,7 @@ strategy:
       microstructure: 0.25  # 微观结构
 
   # 模型校准（v3.1 — 结构性剥削 + 防逆市场交易）
-  vol_floor: 0.60               # FV 计算用 vol 下限（60%，略高于 BTC 典型实现 vol）
+  vol_floor: 0.20               # FV 计算用 vol 下限（v5: 从0.60降到0.20，匹配BTC 5min实现vol，与市场定价对齐）
   fv_min: 0.05                  # FV 下限
   fv_max: 0.95                  # FV 上限
   market_consensus_threshold: 0.58  # 市场一致性门槛：mid > 58% 时禁止逆向交易（更尊重市场定价）
@@ -107,6 +107,7 @@ execution:
 
   # GTC Maker 入场策略（方向 C）
   entry_mode: "gtc"          # "gtc"=被动挂单入场 "fak"=主动吃单入场（回退开关）
+  fak_edge_threshold: 0.15   # edge ≥ 此值时强制 FAK 吃单（快速大 edge 场景，GTC 追不上市场）
   gtc_edge_buffer: 0.03      # 挂单价 = fair_value - buffer（确保成交后仍有 edge）
   gtc_max_age_s: 60          # GTC 挂单最长存活（秒），超时撤销
   gtc_reprice_threshold: 0.03 # fair_value 变化超此值时改价（撤旧挂新）
