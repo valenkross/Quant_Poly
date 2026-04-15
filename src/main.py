@@ -368,9 +368,9 @@ class TradingEngine:
             return
         # Gamma 不可用 → 回退到旧的 Chainlink 判定
         logger.warning(f"Gamma 结算未就绪，回退 Chainlink: 市场={market_id[:20]}")
-        self._settle_expired_market(market_id, btc_now)
+        await self._settle_expired_market(market_id, btc_now)
 
-    def _settle_expired_market(self, market_id: str, btc_now: Optional[float]) -> None:
+    async def _settle_expired_market(self, market_id: str, btc_now: Optional[float]) -> None:
         """
         市场从扫描中消失 → 已结算。
         优先使用 Chainlink 喂价判定胜负（与 Polymarket 链上结算一致），
@@ -421,7 +421,7 @@ class TradingEngine:
 
         self.pos_mgr.record_settlement(market_id, won)
         # 结算后清理该市场的挂单，防止风控仍计数
-        self.order_mgr.cancel_market_orders(market_id)
+        await self.order_mgr.cancel_market_orders(market_id)
         # 结算亏损也计入日内亏损限制
         if not won:
             self.risk_mgr.record_loss()
