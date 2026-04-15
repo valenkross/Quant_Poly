@@ -936,21 +936,6 @@ class SignalAggregator:
         # P&L 计算（基于 bid，仅在 spread 合理时才有意义）
         pnl_pct = (sell_price - position.avg_price) / position.avg_price if position.avg_price > 0 else 0
 
-        # ====== 0.5 Polymarket 市价止损（不依赖 BTC 位移）======
-        # Polymarket 参与者定价远快于 BTC 位移。mid 大幅下跌 = 市场认为我们输了。
-        # 在 bid 还有流动性时止损，比持仓到结算被清零好。
-        # 条件: P&L < -20% 且 sell_price 能回收 ≥55% 成本（确保流动性尚存时及早止损）
-        if pnl_pct < -0.20 and sell_price >= position.avg_price * 0.30:
-            logger.info(
-                f"市价止损: {position.direction} P&L={pnl_pct:.1%} "
-                f"sell@{sell_price:.3f} avg={position.avg_price:.3f} "
-                f"spread={spread:.3f} T={time_remaining:.0f}s "
-                f"市场={market.market_id[:20]}"
-            )
-            return self._sell_signal(
-                market, position, sell_price, vol, time_remaining,
-                exit_reason="market_price_stop", edge=0.0
-            )
 
         # ====== 0.7 贝叶斯翻转止损 ======
         # 当对手方向的 edge 超过阈值时，说明模型后验已翻转到对手侧。
