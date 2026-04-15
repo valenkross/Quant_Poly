@@ -22,13 +22,13 @@ strategy:
     vol_ratio_long_s: 300           # 长期 vol 窗口
     drift_coefficient: 0.5          # 动量漂移修正系数（0=不修正, 1=全信任）
     sigmoid_steepness: 3.0          # 得分→概率映射的陡峭度
-    min_consensus: 2                # 最少 N 个特征方向一致才交易
+    min_consensus: 1                # 最少 N 个特征方向一致才交易（v5: 从2降到1，允许单特征信号）
     max_displacement_z: 3.0         # |z|超过此值不交易（结果已定）
     max_vol_ratio: 3.0              # vol 比超过此值不交易（极端波动）
     max_spread: 0.06                # Polymarket spread 超过此值不入场
     trending_vol_ratio: 1.5         # vol 比超过此值 → 趋势模式
     ranging_vol_ratio: 0.7          # vol 比低于此值 → 震荡模式
-    min_btc_move_pct: 0.03          # BTC 最近 30s 最小变动%（CL偏差$20-30≈0.03%，低于此噪音太大）
+    min_btc_move_pct: 0.02          # BTC 最近 30s 最小变动%（v5: 从0.03降到0.02，约$15，更早响应）
     momentum_confirm_weight: 0.3    # 动量确认权重（信心调整系数）
 
   # v4 多策略融合权重（Lognormal + Markov-MC + 多信号组合）
