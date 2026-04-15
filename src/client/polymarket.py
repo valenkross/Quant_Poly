@@ -25,6 +25,7 @@ from py_clob_client.clob_types import (
 from py_clob_client.headers.headers import create_level_2_headers
 from py_clob_client.utilities import order_to_json
 from py_clob_client.order_builder.constants import BUY, SELL
+from py_clob_client.exceptions import PolyApiException
 
 # Polymarket proxy wallet 使用 USDC.e (Polygon bridged USDC)
 USDC_E_ADDRESS = "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"
@@ -467,13 +468,31 @@ class PolymarketClient:
             body_dict = order_to_json(signed, self._client.creds.api_key, order_type)
             body = json.dumps(body_dict, separators=(",", ":"), ensure_ascii=False)
 
-            # 首次连接可能需要建立代理隧道+SSL握手，失败一次后重试（重建连接池）
-            try:
-                resp = await self._async_post("/order", body)
-            except (aiohttp.ClientConnectorError, asyncio.TimeoutError) as _conn_err:
-                logger.warning(f"下单连接失败，重试一次: {_conn_err}")
-                await self.close_session()  # 关闭旧连接池，强制重建
-                resp = await self._async_post("/order", body)
+            # 网络级错误重试（最多 2 次）：
+            #   - 连接失败 / SSL 握手 → 重建连接池再试
+            #   - PolyApiException(status_code=None) → 请求未到达服务器，可安全重试
+            #   - PolyApiException(status_code=4xx/5xx) → 业务拒绝，不重试
+            _MAX_RETRIES = 2
+            resp = None
+            for _attempt in range(_MAX_RETRIES):
+                try:
+                    resp = await self._async_post("/order", body)
+                    break  # 成功，退出重试循环
+                except (aiohttp.ClientConnectorError, asyncio.TimeoutError) as _conn_err:
+                    if _attempt < _MAX_RETRIES - 1:
+                        logger.warning(f"下单连接失败，1s后重试({_attempt+1}): {_conn_err}")
+                        await asyncio.sleep(1)
+                        await self.close_session()
+                    else:
+                        raise
+                except PolyApiException as _api_err:
+                    # status_code=None 表示请求未送达，可重试；有状态码为业务拒绝，不重试
+                    if _api_err.status_code is None and _attempt < _MAX_RETRIES - 1:
+                        logger.warning(f"下单网络异常，1s后重试({_attempt+1}): {_api_err}")
+                        await asyncio.sleep(1)
+                        await self.close_session()
+                    else:
+                        raise
             order_id = resp.get("orderID") or resp.get("id", "unknown")
             status = str(resp.get("status", "UNKNOWN")).upper()
 

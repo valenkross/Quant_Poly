@@ -946,6 +946,17 @@ class OrderManager:
 
         # 3. 信号消失（宽限期内保留挂单，防止短暂数据抖动引发无谓撤单）
         if signal and signal.direction == "NONE":
+            # 额外保护：若挂单价仍接近当前 ask（≤3c 差距），说明市场尚未完全离开，
+            # 有可能被成交，延长宽限至 gtc_max_age_s（超时由步骤5处理）
+            if self.ob_manager:
+                _book = self.ob_manager.get_book(state.token_id)
+                _cur_ask = _book.best_ask if (_book and _book.best_ask) else None
+                if _cur_ask is not None and state.price >= _cur_ask - 0.03:
+                    logger.debug(
+                        f"GTC 信号消失但价格仍具竞争力 "
+                        f"(price={state.price:.2f} ask={_cur_ask:.2f} diff={_cur_ask-state.price:.2f}c)，保留"
+                    )
+                    return state  # 价格竞争力强，跳过 signal_none 撤单，交给超时兜底
             if state.age_s >= self.gtc_cancel_grace_s:
                 await self._cancel_gtc(state, reason="signal_none")
                 return state
