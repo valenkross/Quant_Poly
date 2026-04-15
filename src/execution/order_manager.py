@@ -495,7 +495,7 @@ class OrderManager:
         # v5.1 教训：GTC 双重记录导致 sell_shares 是实际余额的 2 倍
         # API 返回 "not enough balance" 后应立即用实际余额重试
         # 同时 OB 数据可能过时（WS 频繁重连），bid 不可靠
-        min_acceptable = max(position.avg_price * 0.50, 0.05)
+        min_acceptable = max(position.avg_price * 0.30, 0.05)
         result = None
         actual_sell_price = sell_price
         sell_shares = shares

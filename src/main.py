@@ -561,6 +561,8 @@ class TradingEngine:
                     if sold:
                         if exit_sig.exit_reason in ("stop_loss", "chainlink_stop", "reversal_stop", "market_price_stop"):
                             self.risk_mgr.record_loss()
+                            # 止损后永久阻止同市场重入（防止止损后继续加仓扩大亏损）
+                            self.pos_mgr._settled_ids.add(market.market_id)
                         else:
                             self.risk_mgr.record_win()
                     continue  # 本轮不再对该市场做入场
