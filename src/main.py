@@ -85,6 +85,7 @@ class TradingEngine:
         self.ob_manager = OrderbookManager()
         self.scanner = MarketScanner(config)
         self.poly_client = PolymarketClient(config)
+        self.poly_client.set_ob_manager(self.ob_manager)  # dry-run 订单簿深度检查
         self.pos_mgr = PositionManager(config)
         self.order_mgr = OrderManager(config, self.poly_client, self.pos_mgr, self.ob_manager)
         self.risk_mgr = RiskManager(
@@ -200,7 +201,7 @@ class TradingEngine:
             self._state = STATE_OBSERVING
             self._sync_state_to_dashboard()
 
-    def emergency_stop(self) -> None:
+    async def emergency_stop(self) -> None:
         """
         紧急停止：立即撤销所有挂单，回到观察模式。
         按键触发：Q / ESC
@@ -216,7 +217,7 @@ class TradingEngine:
 
         # 立即撤销所有挂单（最重要的操作）
         try:
-            self.order_mgr.cancel_all()
+            await self.order_mgr.cancel_all()
             logger.info("紧急停止: 所有挂单已撤销")
         except Exception as e:
             logger.error(f"紧急停止: 撤单失败 {e}，请手动检查!")
@@ -237,13 +238,14 @@ class TradingEngine:
         logging.getLogger(__name__).info("正在优雅退出...")
 
         # 撤销所有挂单
-        self.order_mgr.cancel_all()
+        await self.order_mgr.cancel_all()
 
-        # 关闭数据源
+        # 关闭数据源 + aiohttp session
         await self.btc_feed.stop()
         await self.ob_manager.stop()
         await self.chainlink_feed.stop()
         await self.scanner.close()
+        await self.poly_client.close_session()
 
         # 关闭 TUI
         self.dashboard.stop()
@@ -321,7 +323,7 @@ class TradingEngine:
                 current_ids = {m.market_id for m in markets}
                 expired_ids = prev_market_ids - current_ids
                 for mid in expired_ids:
-                    self._settle_expired_market(mid, btc_now)
+                    await self._settle_expired_market_async(mid, btc_now)
                 prev_market_ids = current_ids
 
                 # 方式2：时间已过但 Gamma 仍返回的市场 → 强制结算
@@ -330,12 +332,43 @@ class TradingEngine:
                         pos = self.pos_mgr.get_position(m.market_id)
                         if pos is not None:
                             logger.info(f"强制结算(时间已过): {m.market_id[:20]}")
-                            self._settle_expired_market(m.market_id, btc_now)
+                            await self._settle_expired_market_async(m.market_id, btc_now)
 
             except Exception as e:
                 logger.warning(f"市场扫描异常: {e}")
 
             await asyncio.sleep(self.scan_interval)
+
+    async def _settle_expired_market_async(self, market_id: str, btc_now: Optional[float]) -> None:
+        """异步封装：先尝试 Gamma API 权威结算，失败再退回 Chainlink 判定。"""
+        logger = logging.getLogger(__name__)
+        pos = self.pos_mgr.get_position(market_id)
+        if pos is None:
+            return
+        # 优先查询 Gamma API 真实结算（可信来源，避免 Chainlink round 窗口误差）
+        try:
+            outcome = await self.scanner.fetch_resolved_outcome(market_id)
+        except Exception as e:
+            outcome = None
+            logger.warning(f"Gamma 结算查询异常: {e}")
+        if outcome in ("UP", "DOWN"):
+            if pos.direction.startswith("ARB"):
+                won = True
+            else:
+                won = (pos.direction == outcome)
+            self.pos_mgr.record_settlement(market_id, won)
+            self.order_mgr.cancel_market_orders(market_id)
+            if not won:
+                self.risk_mgr.record_loss()
+            logger.info(
+                f"自动结算(Gamma): 市场={market_id[:20]} 结果={outcome} wins | "
+                f"我方={pos.direction} {'✓ WIN' if won else '✗ LOSS'} "
+                f"P&L=${pos.market_value - pos.cost:+.2f}"
+            )
+            return
+        # Gamma 不可用 → 回退到旧的 Chainlink 判定
+        logger.warning(f"Gamma 结算未就绪，回退 Chainlink: 市场={market_id[:20]}")
+        self._settle_expired_market(market_id, btc_now)
 
     def _settle_expired_market(self, market_id: str, btc_now: Optional[float]) -> None:
         """
@@ -389,6 +422,9 @@ class TradingEngine:
         self.pos_mgr.record_settlement(market_id, won)
         # 结算后清理该市场的挂单，防止风控仍计数
         self.order_mgr.cancel_market_orders(market_id)
+        # 结算亏损也计入日内亏损限制
+        if not won:
+            self.risk_mgr.record_loss()
         logger.info(
             f"自动结算: 市场={market_id[:20]} "
             f"开盘价=${start_price:,.2f} 结算价=${settle_price:,.2f}({settle_source}) "
@@ -485,16 +521,18 @@ class TradingEngine:
             else:
                 logger.info("当前无活跃窗口市场")
 
-        # ====== 阶段 0：套利扫描（仅当前市场，无风险）======
-        if can_trade and current_market:
-            arb_opps = self.arb_detector.scan([current_market], self.ob_manager)
-            for opp in arb_opps:
-                order_size = opp.max_executable
-                allowed, allowed_size, reason = self.risk_mgr.check_order(
-                    opp.market_id, order_size
-                )
-                if allowed:
-                    self.order_mgr.execute_arbitrage(opp, current_market, allowed_size)
+        # ====== 阶段 0：套利扫描（已禁用）======
+        # 套利模块在快到期市场买入便宜 token 但结算归零，导致亏损
+        # 待修复：限制仅在 seconds_remaining > 120s 时执行
+        # if can_trade and current_market:
+        #     arb_opps = self.arb_detector.scan([current_market], self.ob_manager)
+        #     for opp in arb_opps:
+        #         order_size = opp.max_executable
+        #         allowed, allowed_size, reason = self.risk_mgr.check_order(
+        #             opp.market_id, order_size
+        #         )
+        #         if allowed:
+        #             self.order_mgr.execute_arbitrage(opp, current_market, allowed_size)
 
         # VPIN 检查
         all_token_ids = []
@@ -518,12 +556,13 @@ class TradingEngine:
                 )
                 self._signals[market.market_id] = exit_sig
                 if exit_sig.action == "SELL":
-                    self.order_mgr.place_exit_order(exit_sig, market, pos)
-                    # 退出后记录风控
-                    if exit_sig.exit_reason == "stop_loss":
-                        self.risk_mgr.record_loss()
-                    else:
-                        self.risk_mgr.record_win()
+                    sold = await self.order_mgr.place_exit_order(exit_sig, market, pos)
+                    # 仅在 SELL 成功时记录风控（失败时持仓仍在，等结算计数）
+                    if sold:
+                        if exit_sig.exit_reason in ("stop_loss", "chainlink_stop", "reversal_stop", "market_price_stop"):
+                            self.risk_mgr.record_loss()
+                        else:
+                            self.risk_mgr.record_win()
                     continue  # 本轮不再对该市场做入场
 
             # ====== 阶段 2：入场检查（仅当前时间窗口 + 无持仓）======
@@ -535,6 +574,13 @@ class TradingEngine:
                 continue
             self._signals[market.market_id] = sig
 
+            # ====== 阶段 2.5：GTC 生命周期管理（每轮检查已挂 GTC 单）======
+            if self.order_mgr.entry_mode == "gtc" and can_trade:
+                gtc_state = await self.order_mgr.manage_gtc_lifecycle(sig, market)
+                if gtc_state and gtc_state.status in ("FILLED", "PARTIAL"):
+                    logger.info(f"GTC 成交确认: {market.market_id[:16]}")
+                    continue  # 已成交，本轮不再入场
+
             if not can_trade:
                 continue
             if current_market is None or market.market_id != current_market.market_id:
@@ -545,6 +591,7 @@ class TradingEngine:
                     )
                 continue  # 非当前窗口市场不入场
             if sig.action != "BUY":
+                # GTC 模式：即使本轮无 BUY 信号，已挂的 GTC 由上方 lifecycle 管理
                 continue
             if not vpin_ok:
                 logger.info(f"VPIN 拦截入场: {market.market_id[:20]}")
@@ -554,6 +601,9 @@ class TradingEngine:
                 continue
             if self.pos_mgr.is_settled(market.market_id):
                 logger.info(f"已结算市场跳过: {market.market_id[:16]}")
+                continue
+            # GTC 模式：已有挂单则跳过（由 lifecycle 管理）
+            if self.order_mgr.entry_mode == "gtc" and self.order_mgr.get_gtc_order(market.market_id):
                 continue
 
             # 风控
@@ -565,12 +615,20 @@ class TradingEngine:
                 logger.info(f"风控拦截: {reason} | size=${order_size:.2f}")
                 continue
 
-            logger.info(
-                f">>> 执行入场: {sig.direction} 市场={market.market_id[:16]} "
-                f"size=${allowed_size:.2f} kelly=${sig.kelly_size_usdc:.2f} "
-                f"edge={sig.edge:.4f} conf={sig.combined_score:.2f}"
-            )
-            self.order_mgr.refresh_orders(sig, market, allowed_size)
+            # ====== 入场下单：根据 entry_mode 分流 ======
+            if self.order_mgr.entry_mode == "gtc":
+                logger.info(
+                    f">>> GTC 入场: {sig.direction} 市场={market.market_id[:16]} "
+                    f"size=${allowed_size:.2f} edge={sig.edge:.4f} conf={sig.combined_score:.2f}"
+                )
+                await self.order_mgr.place_gtc_entry(sig, market, allowed_size)
+            else:
+                logger.info(
+                    f">>> 执行入场: {sig.direction} 市场={market.market_id[:16]} "
+                    f"size=${allowed_size:.2f} kelly=${sig.kelly_size_usdc:.2f} "
+                    f"edge={sig.edge:.4f} conf={sig.combined_score:.2f}"
+                )
+                await self.order_mgr.refresh_orders(sig, market, allowed_size)
 
         # 更新 TUI
         self.dashboard.update(self._balance, self._active_markets, self._signals)
@@ -630,7 +688,7 @@ class TradingEngine:
                 if ch in (b'q', b'Q', b'\x1b'):
                     if self._state in (STATE_TRADING, STATE_CONFIRMING):
                         logger.warning(f"检测到紧急停止按键: {ch!r}")
-                        self.emergency_stop()
+                        await self.emergency_stop()
                     elif self._state == STATE_STOPPED:
                         # 已停止状态再按 Q = 回到观察
                         self._state = STATE_OBSERVING

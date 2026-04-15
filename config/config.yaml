@@ -5,7 +5,7 @@ network:
   proxy: "http://127.0.0.1:7890"   # Clash 本地 HTTP 代理（仅用于 CLOB 下单）
 
 strategy:
-  min_edge: 0.02          # 最小入场 edge（覆盖 2% 手续费）— 降低门槛增加交易频率
+  min_edge: 0.10          # 最小入场 edge（v4: 提高门槛，小 edge 在 CL 偏差面前无意义）
   fv_weight: 0.60         # Fallback: 对数正态信号权重
   obi_weight: 0.40        # Fallback: 订单簿失衡信号权重
   vol_window_min: 60      # 滚动波动率计算窗口（分钟）
@@ -28,7 +28,7 @@ strategy:
     max_spread: 0.06                # Polymarket spread 超过此值不入场
     trending_vol_ratio: 1.5         # vol 比超过此值 → 趋势模式
     ranging_vol_ratio: 0.7          # vol 比低于此值 → 震荡模式
-    min_btc_move_pct: 0.01          # BTC 最近 30s 最小变动%（低于此值 edge 可能是噪音）
+    min_btc_move_pct: 0.03          # BTC 最近 30s 最小变动%（CL偏差$20-30≈0.03%，低于此噪音太大）
     momentum_confirm_weight: 0.3    # 动量确认权重（信心调整系数）
 
   # v4 多策略融合权重（Lognormal + Markov-MC + 多信号组合）
@@ -99,11 +99,19 @@ execution:
   order_size_usdc: 10.0   # 单笔默认金额（USDC），Kelly 仓位优先
   price_tick: 0.01        # 最小价格步长
   refresh_threshold: 0.02 # 当公允价值偏移超过此值时刷新挂单
-  max_entry_price: 0.55   # 入场价上限（用 ask 价 — 限制在 ~1:1 赔率范围）
+  max_entry_price: 0.95   # 入场价上限（ask+tick 吃单式挂单，允许高概率市场入场）
   loop_interval_s: 3      # 主交易循环间隔（秒）
-  dry_run: true           # true = 纸交易验证（订单簿修正后重新验证信号质量）
+  dry_run: false          # 实盘模式
   min_order_usdc: 5.0     # Kelly 计算后的最低下单金额
   sell_cooldown_s: 15     # 卖出后冷却期（秒），防止振荡交易，冷却后允许同市场重入
+
+  # GTC Maker 入场策略（方向 C）
+  entry_mode: "gtc"          # "gtc"=被动挂单入场 "fak"=主动吃单入场（回退开关）
+  gtc_edge_buffer: 0.03      # 挂单价 = fair_value - buffer（确保成交后仍有 edge）
+  gtc_max_age_s: 60          # GTC 挂单最长存活（秒），超时撤销
+  gtc_reprice_threshold: 0.03 # fair_value 变化超此值时改价（撤旧挂新）
+  gtc_min_fill_pct: 0.3      # 部分成交 >= 30% 视为有效入场
+  gtc_cancel_grace_s: 15    # 信号消失后宽限期（秒），防止信心抖动引发撤单循环
 
   # 提前退出参数（v3.1 — 混合策略：提前退出 + 持仓到结算）
   # 提前退出只在利润够大时触发（覆盖结算风险），否则持仓让结算决定

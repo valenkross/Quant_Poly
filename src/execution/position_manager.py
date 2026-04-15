@@ -1,8 +1,14 @@
 """
 持仓管理器：追踪已持有的 token 仓位，计算 P&L。
+
+持仓持久化：
+  - 每次仓位变动后自动写入 logs/positions.json
+  - 进程重启时自动恢复未结算的仓位
+  - 避免重启导致仓位丢失（链上 token 仍在但系统不知道）
 """
 
 import csv
+import json
 import logging
 import os
 from dataclasses import dataclass, field
@@ -22,6 +28,8 @@ class Position:
     current_price: float = 0.0  # 最新市场价
     settled: bool = False
     settlement_price: float = 0.0  # 结算价（0 or 1）
+    entry_ts: float = 0.0         # 入场时间戳（time.time()）
+    slug: str = ""                # 市场 slug
 
     @property
     def cost(self) -> float:
@@ -49,12 +57,31 @@ class TradeRecord:
     timestamp: str
     market_id: str
     direction: str
-    action: str         # "BUY" or "SETTLE"
+    action: str         # "BUY" / "SELL" / "SETTLE"
     shares: float
     price: float
     amount_usdc: float
     pnl: float = 0.0
     outcome: str = ""   # "WIN" / "LOSS" / ""
+    slug: str = ""      # 市场 slug，如 "btc-updown-5m-1776064800"
+
+
+@dataclass
+class CompletedTrade:
+    """一个完整的 BUY→SELL/SETTLE 交易周期。"""
+    slug: str
+    direction: str
+    buy_time: str           # ISO 时间戳
+    buy_shares: float
+    buy_price: float
+    buy_amount: float       # shares × price
+    sell_time: str = ""     # SELL/SETTLE 时间戳
+    sell_action: str = ""   # "SELL" / "SETTLE"
+    sell_shares: float = 0.0
+    sell_price: float = 0.0
+    sell_amount: float = 0.0
+    pnl: float = 0.0
+    outcome: str = ""       # "WIN" / "LOSS" / ""
 
 
 class PositionManager:
@@ -70,18 +97,109 @@ class PositionManager:
         self._trade_count: int = 0
         self._win_count: int = 0
         self._trade_history: list[TradeRecord] = []
-        os.makedirs(os.path.dirname(self.trade_log_path), exist_ok=True)
+        # 持仓持久化文件路径
+        log_dir = os.path.dirname(self.trade_log_path)
+        self._positions_path = os.path.join(log_dir, "positions.json")
+        os.makedirs(log_dir, exist_ok=True)
         self._init_log()
+        self._load_positions()
+        self._load_trade_history()
+
+    LOG_FIELDS = ["timestamp", "market_id", "slug", "direction", "action",
+                   "shares", "price", "amount_usdc", "pnl", "outcome"]
 
     def _init_log(self) -> None:
         if not os.path.exists(self.trade_log_path):
             with open(self.trade_log_path, "w", newline="") as f:
-                writer = csv.DictWriter(
-                    f,
-                    fieldnames=["timestamp", "market_id", "direction", "action",
-                                "shares", "price", "amount_usdc", "pnl", "outcome"],
-                )
+                writer = csv.DictWriter(f, fieldnames=self.LOG_FIELDS)
                 writer.writeheader()
+
+    # ====== 持仓持久化 ======
+
+    def _save_positions(self) -> None:
+        """将当前持仓写入 JSON 文件，每次仓位变动后调用。"""
+        try:
+            data = {}
+            for mid, pos in self._positions.items():
+                data[mid] = {
+                    "market_id": pos.market_id,
+                    "token_id": pos.token_id,
+                    "direction": pos.direction,
+                    "shares": pos.shares,
+                    "avg_price": pos.avg_price,
+                    "current_price": pos.current_price,
+                    "slug": pos.slug,
+                }
+            with open(self._positions_path, "w") as f:
+                json.dump(data, f, indent=2)
+        except Exception as e:
+            logger.warning(f"持仓持久化写入失败: {e}")
+
+    def _load_positions(self) -> None:
+        """启动时从 JSON 文件恢复持仓。"""
+        if not os.path.exists(self._positions_path):
+            return
+        try:
+            with open(self._positions_path, "r") as f:
+                data = json.load(f)
+            if not data:
+                return
+            count = 0
+            for mid, info in data.items():
+                self._positions[mid] = Position(
+                    market_id=info["market_id"],
+                    token_id=info["token_id"],
+                    direction=info["direction"],
+                    shares=info["shares"],
+                    avg_price=info["avg_price"],
+                    current_price=info.get("current_price", 0.0),
+                    slug=info.get("slug", ""),
+                )
+                count += 1
+            if count > 0:
+                logger.warning(
+                    f"从磁盘恢复 {count} 个持仓: "
+                    + ", ".join(
+                        f"{p.direction} {p.shares:.2f}份@{p.avg_price:.3f} 市场={p.market_id[:16]}"
+                        for p in self._positions.values()
+                    )
+                )
+        except Exception as e:
+            logger.warning(f"持仓恢复失败: {e}")
+
+    def _load_trade_history(self) -> None:
+        """启动时从 trades.csv 重放历史交易到内存，供 TUI 交易记录面板显示。"""
+        if not os.path.exists(self.trade_log_path):
+            return
+        try:
+            with open(self.trade_log_path, "r", newline="") as f:
+                reader = csv.DictReader(f)
+                rows = list(reader)
+            if not rows:
+                return
+            for row in rows:
+                rec = TradeRecord(
+                    timestamp=row.get("timestamp", ""),
+                    market_id=row.get("market_id", ""),
+                    slug=row.get("slug", ""),
+                    direction=row.get("direction", ""),
+                    action=row.get("action", ""),
+                    shares=float(row.get("shares", 0)),
+                    price=float(row.get("price", 0)),
+                    amount_usdc=float(row.get("amount_usdc", 0)),
+                    pnl=float(row.get("pnl", 0)),
+                    outcome=row.get("outcome", ""),
+                )
+                self._trade_history.append(rec)
+                # 同步统计数据
+                if rec.action in ("SELL", "SETTLE") and rec.outcome:
+                    self._trade_count += 1
+                    self._total_pnl += rec.pnl
+                    if rec.outcome == "WIN":
+                        self._win_count += 1
+            logger.info(f"从 trades.csv 恢复 {len(rows)} 条历史交易记录")
+        except Exception as e:
+            logger.warning(f"交易历史恢复失败: {e}")
 
     def is_settled(self, market_id: str) -> bool:
         """该市场是否已结算（结算后永久阻止，卖出后冷却期内阻止）。"""
@@ -104,6 +222,7 @@ class PositionManager:
         direction: str,
         shares: float,
         fill_price: float,
+        slug: str = "",
     ) -> None:
         """记录成交，更新持仓。"""
         if market_id in self._settled_ids:
@@ -115,13 +234,18 @@ class PositionManager:
             total_cost = pos.cost + amount
             pos.shares += shares
             pos.avg_price = total_cost / pos.shares if pos.shares > 0 else fill_price
+            if slug and not pos.slug:
+                pos.slug = slug
         else:
+            import time as _time
             self._positions[market_id] = Position(
                 market_id=market_id,
                 token_id=token_id,
                 direction=direction,
                 shares=shares,
                 avg_price=fill_price,
+                entry_ts=_time.time(),
+                slug=slug,
             )
 
         record = TradeRecord(
@@ -132,9 +256,11 @@ class PositionManager:
             shares=shares,
             price=fill_price,
             amount_usdc=amount,
+            slug=slug,
         )
         self._trade_history.append(record)
         self._append_log(record)
+        self._save_positions()
         logger.info(f"成交记录: {direction} {shares:.2f}份 @{fill_price:.3f} 市场={market_id[:20]}")
 
     def record_sell(
@@ -168,6 +294,7 @@ class PositionManager:
             amount_usdc=sell_price * pos.shares,
             pnl=pnl,
             outcome=outcome,
+            slug=pos.slug,
         )
         self._trade_history.append(record)
         self._append_log(record)
@@ -182,6 +309,7 @@ class PositionManager:
         import time
         self._sell_cooldown[market_id] = time.time()
         del self._positions[market_id]
+        self._save_positions()
         return pnl
 
     def record_settlement(self, market_id: str, won: bool) -> None:
@@ -214,6 +342,7 @@ class PositionManager:
             amount_usdc=pos.market_value,
             pnl=pnl,
             outcome=outcome,
+            slug=pos.slug,
         )
         self._trade_history.append(record)
         self._append_log(record)
@@ -224,6 +353,7 @@ class PositionManager:
 
         self._settled_ids.add(market_id)
         del self._positions[market_id]
+        self._save_positions()
 
     def update_prices(self, token_id: str, current_price: float) -> None:
         """更新持仓的当前市价（用于未实现盈亏显示）。"""
@@ -262,17 +392,63 @@ class PositionManager:
     def recent_trades(self, n: int = 5) -> list[TradeRecord]:
         return self._trade_history[-n:]
 
+    def completed_trades(self, n: int = 8) -> list[CompletedTrade]:
+        """
+        将 BUY + SELL/SETTLE 配对为完整交易记录。
+        返回最近 n 笔完整交易（最新在前）。
+        """
+        # 按 market_id 收集 BUY 和对应的 SELL/SETTLE
+        buys: dict[str, TradeRecord] = {}  # market_id → 最近的 BUY
+        completed: list[CompletedTrade] = []
+
+        for rec in self._trade_history:
+            if rec.action == "BUY":
+                buys[rec.market_id] = rec
+            elif rec.action in ("SELL", "SETTLE"):
+                buy_rec = buys.pop(rec.market_id, None)
+                if buy_rec:
+                    slug = rec.slug or buy_rec.slug or rec.market_id[:10]
+                    ct = CompletedTrade(
+                        slug=slug,
+                        direction=buy_rec.direction,
+                        buy_time=buy_rec.timestamp,
+                        buy_shares=buy_rec.shares,
+                        buy_price=buy_rec.price,
+                        buy_amount=buy_rec.amount_usdc,
+                        sell_time=rec.timestamp,
+                        sell_action=rec.action,
+                        sell_shares=rec.shares,
+                        sell_price=rec.price,
+                        sell_amount=rec.amount_usdc,
+                        pnl=rec.pnl,
+                        outcome=rec.outcome,
+                    )
+                    completed.append(ct)
+
+        # 加上还未平仓的 BUY（无 SELL/SETTLE）
+        for mid, buy_rec in buys.items():
+            pos = self._positions.get(mid)
+            slug = buy_rec.slug or (pos.slug if pos else "") or mid[:10]
+            ct = CompletedTrade(
+                slug=slug,
+                direction=buy_rec.direction,
+                buy_time=buy_rec.timestamp,
+                buy_shares=buy_rec.shares,
+                buy_price=buy_rec.price,
+                buy_amount=buy_rec.amount_usdc,
+            )
+            completed.append(ct)
+
+        return list(reversed(completed))[:n]
+
     def _append_log(self, record: TradeRecord) -> None:
         try:
             with open(self.trade_log_path, "a", newline="") as f:
-                writer = csv.DictWriter(
-                    f,
-                    fieldnames=["timestamp", "market_id", "direction", "action",
-                                "shares", "price", "amount_usdc", "pnl", "outcome"],
-                )
+                writer = csv.DictWriter(f, fieldnames=self.LOG_FIELDS)
                 writer.writerow({
                     "timestamp": record.timestamp,
                     "market_id": record.market_id,
+                    "slug": record.slug,
                     "direction": record.direction,
                     "action": record.action,
                     "shares": f"{record.shares:.4f}",

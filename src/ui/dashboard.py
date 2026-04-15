@@ -16,7 +16,7 @@ from rich.text import Text
 from rich import box
 
 from src.data.btc_feed import BtcFeed
-from src.execution.position_manager import PositionManager, TradeRecord
+from src.execution.position_manager import PositionManager, TradeRecord, CompletedTrade
 from src.execution.order_manager import OrderManager
 from src.strategy.signal import Signal
 from src.discovery.market_scanner import Market
@@ -101,12 +101,15 @@ def build_markets_table(
         pos = pos_mgr.get_position(market.market_id)
         order = order_mgr.get_active_order(market.market_id)
 
-        # 剩余时间格式化
-        remaining = market.seconds_remaining
-        if remaining > 60:
-            time_str = f"{remaining/60:.1f}m"
+        # 剩余时间格式化 mm:ss
+        remaining = int(market.seconds_remaining)
+        mm, ss = divmod(max(remaining, 0), 60)
+        if remaining <= 30:
+            time_str = f"[bold red]{mm:02d}:{ss:02d}[/]"
+        elif remaining <= 60:
+            time_str = f"[yellow]{mm:02d}:{ss:02d}[/]"
         else:
-            time_str = f"[bold red]{remaining:.0f}s[/]"
+            time_str = f"{mm:02d}:{ss:02d}"
 
         # 信号列
         if sig:
@@ -173,37 +176,69 @@ def build_stats_panel(pos_mgr: PositionManager, order_mgr: OrderManager) -> Pane
     return Panel(stats, title="[bold]统计[/]", border_style="blue")
 
 
+def _window_label(slug: str) -> str:
+    """
+    将 slug 转为 Polymarket 风格时间标签（东部时间 ET）。
+    btc-updown-5m-1776137100 → "5m 11:25PM ET"（窗口开始时间）
+    """
+    if not slug:
+        return "?"
+    try:
+        from zoneinfo import ZoneInfo
+        ET = ZoneInfo("America/New_York")
+        parts = slug.split("-")
+        interval_str = parts[-2]   # "5m" / "15m"
+        ts_start = int(parts[-1])  # slug 时间戳 = 窗口开始（与 Polymarket 显示一致）
+        dt = datetime.fromtimestamp(ts_start, tz=ET)
+        return f"{interval_str} {dt.strftime('%I:%M%p ET').lstrip('0')}"
+    except Exception:
+        return slug[-10:] if len(slug) > 10 else slug
+
+
 def build_trades_panel(pos_mgr: PositionManager) -> Panel:
     table = Table(box=box.SIMPLE, show_header=True, header_style="bold", expand=True)
-    table.add_column("时间", style="dim", no_wrap=True)
-    table.add_column("方向")
-    table.add_column("操作")
-    table.add_column("金额", justify="right")
-    table.add_column("P&L", justify="right")
-    table.add_column("结果")
+    table.add_column("窗口",    style="cyan",  no_wrap=True, min_width=8)
+    table.add_column("方向",                   no_wrap=True, min_width=6)
+    table.add_column("买价×份", justify="right", no_wrap=True, min_width=10)
+    table.add_column("成本",    justify="right", no_wrap=True, min_width=6)
+    table.add_column("出场",    justify="right", no_wrap=True, min_width=14)
+    table.add_column("收益",    justify="right", no_wrap=True, min_width=6)
+    table.add_column("P&L",     justify="right", no_wrap=True, min_width=7)
+    table.add_column("结果",                   no_wrap=True, min_width=6)
 
-    for record in reversed(pos_mgr.recent_trades(8)):
-        ts = record.timestamp[11:19]  # HH:MM:SS
-        dir_text = _fmt_direction(record.direction)
-        pnl_text = _fmt_pnl(record.pnl) if record.action in ("SETTLE", "SELL") else Text("—", style="dim")
+    for ct in pos_mgr.completed_trades(8):
+        dir_text  = _fmt_direction(ct.direction)
+        label     = _window_label(ct.slug)
 
-        if record.outcome == "WIN":
-            outcome_text = Text("✓ WIN", style="bold green")
-        elif record.outcome == "LOSS":
+        buy_px    = f"{ct.buy_price:.2f}×{ct.buy_shares:.0f}"
+        buy_cost  = f"${ct.buy_amount:.2f}"
+
+        if ct.sell_time:
+            sell_ts   = ct.sell_time[11:16] if len(ct.sell_time) > 16 else ct.sell_time[-5:]
+            action    = ct.sell_action          # "SELL" / "SETTLE"
+            sell_str  = f"{sell_ts} {action} {ct.sell_price:.2f}×{ct.sell_shares:.0f}"
+            sell_amt  = f"${ct.sell_amount:.2f}"
+            pnl_text  = _fmt_pnl(ct.pnl)
+        else:
+            sell_str  = "[dim]持仓中[/]"
+            sell_amt  = "—"
+            pnl_text  = Text("—", style="dim")
+
+        if ct.outcome == "WIN":
+            outcome_text = Text("✓ WIN",  style="bold green")
+        elif ct.outcome == "LOSS":
             outcome_text = Text("✗ LOSS", style="bold red")
         else:
-            outcome_text = Text("…", style="dim")
+            outcome_text = Text("...",    style="dim")
 
         table.add_row(
-            ts,
-            dir_text,
-            record.action,
-            f"${record.amount_usdc:.2f}",
-            pnl_text,
-            outcome_text,
+            label, dir_text,
+            buy_px, buy_cost,
+            sell_str, sell_amt,
+            pnl_text, outcome_text,
         )
 
-    return Panel(table, title="[bold]最近交易[/]", border_style="blue")
+    return Panel(table, title="[bold]交易记录[/]", border_style="blue")
 
 
 def build_footer(state: str = "", dry_run: bool = True) -> Panel:
@@ -304,16 +339,18 @@ class Dashboard:
             Layout(
                 build_header(self.btc_feed, self._balance, self.dry_run, self.state),
                 size=3,
+                name="header",
             ),
             Layout(
                 build_markets_table(
                     self._markets, self._signals, self.pos_mgr, self.order_mgr
                 ),
-                ratio=2,
+                ratio=3,
+                name="markets",
             ),
-            Layout(build_stats_panel(self.pos_mgr, self.order_mgr), size=3),
-            Layout(build_trades_panel(self.pos_mgr), ratio=1),
-            Layout(build_footer(self.state, self.dry_run), size=3),
+            Layout(build_stats_panel(self.pos_mgr, self.order_mgr), size=3, name="stats"),
+            Layout(build_trades_panel(self.pos_mgr), ratio=4, name="trades"),
+            Layout(build_footer(self.state, self.dry_run), size=3, name="footer"),
         )
         return layout
 

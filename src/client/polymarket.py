@@ -3,6 +3,7 @@ Polymarket CLOB 客户端封装
 封装 py-clob-client，提供统一的认证初始化和常用方法。
 """
 
+import asyncio
 import os
 import json
 import logging
@@ -19,7 +20,10 @@ from py_clob_client.clob_types import (
     MarketOrderArgs,
     OpenOrderParams,
     OrderType,
+    RequestArgs,
 )
+from py_clob_client.headers.headers import create_level_2_headers
+from py_clob_client.utilities import order_to_json
 from py_clob_client.order_builder.constants import BUY, SELL
 
 # Polymarket proxy wallet 使用 USDC.e (Polygon bridged USDC)
@@ -39,6 +43,7 @@ class OrderResult:
     side: str
     token_id: str
     size_matched: float = 0.0  # 实际成交份额（FAK 部分成交时 < size）
+    avg_fill_price: float = 0.0  # 实际平均成交价 (takingAmount/makingAmount)；0 表示未知，调用方用 price 兜底
 
 
 class PolymarketClient:
@@ -54,6 +59,13 @@ class PolymarketClient:
         self.proxy = config["network"].get("proxy")
         self._client: Optional[ClobClient] = None
         self.dry_run: bool = config["execution"].get("dry_run", True)
+        self._ob_manager = None  # 注入后 dry-run 可检查订单簿深度
+        self.last_error_msg: str = ""  # 最近一次下单错误信息（供调用方解析）
+        self._session: Optional[aiohttp.ClientSession] = None  # aiohttp 连接池
+
+    def set_ob_manager(self, ob_manager) -> None:
+        """注入订单簿管理器（dry-run 模拟用）。"""
+        self._ob_manager = ob_manager
 
     def connect(self) -> None:
         """初始化客户端并派生 API 凭证（含重试）。"""
@@ -95,9 +107,13 @@ class PolymarketClient:
             funder = proxy_wallet
             logger.info(f"使用 proxy wallet: {proxy_wallet} (sig_type={sig_type})")
         else:
-            sig_type = 0  # EOA
-            funder = eoa
-            logger.info(f"使用 EOA 钱包: {eoa}")
+            # proxy wallet 查询失败 → 不允许静默降级到 EOA
+            # EOA 上没有 USDC/allowance，降级会导致所有下单 400 "balance: 0"
+            # 解决方法：在 .env 中设置 PROXY_WALLET=<地址>
+            raise RuntimeError(
+                f"无法获取 proxy wallet（EOA={eoa}）。"
+                "请在 .env 中添加 PROXY_WALLET=<proxy_wallet_地址> 作为兜底。"
+            )
 
         # 用正确的 funder 和 signature_type 初始化正式客户端
         self._client = ClobClient(
@@ -112,12 +128,103 @@ class PolymarketClient:
 
     @staticmethod
     def _inject_proxy(proxy_url: str) -> None:
-        """替换 py-clob-client 内部的 httpx 全局客户端，注入代理。"""
+        """替换 py-clob-client 内部的 httpx 全局客户端，注入代理（仅用于 connect/派生凭证）。"""
         import httpx
         from py_clob_client.http_helpers import helpers
 
-        helpers._http_client = httpx.Client(http2=True, proxy=proxy_url)
+        helpers._http_client = httpx.Client(http2=True, proxy=proxy_url, timeout=5.0)
         logger.info(f"CLOB 代理已设置: {proxy_url}")
+
+    # ------------------------------------------------------------------
+    # aiohttp 异步 HTTP 层（替代 py-clob-client 内部的同步 httpx）
+    # ------------------------------------------------------------------
+
+    async def _get_session(self) -> aiohttp.ClientSession:
+        """懒加载 aiohttp 连接池（8s 总超时，6s 连接超时，含代理 CONNECT+SSL 握手余量）。"""
+        if self._session is None or self._session.closed:
+            timeout = aiohttp.ClientTimeout(total=8.0, connect=6.0)
+            self._session = aiohttp.ClientSession(timeout=timeout)
+        return self._session
+
+    async def close_session(self) -> None:
+        """关闭 aiohttp 连接池。"""
+        if self._session and not self._session.closed:
+            await self._session.close()
+            self._session = None
+
+    def _build_headers(self, method: str, path: str, body: str = "") -> dict:
+        """构建 Level-2 认证头 + 标准 HTTP 头。"""
+        request_args = RequestArgs(
+            method=method,
+            request_path=path,
+            body=body if body else None,
+            serialized_body=body if body else None,
+        )
+        l2 = create_level_2_headers(self._client.signer, self._client.creds, request_args)
+        base = {
+            "User-Agent": "py_clob_client",
+            "Accept": "*/*",
+            "Connection": "keep-alive",
+            "Content-Type": "application/json",
+        }
+        if method == "GET":
+            base["Accept-Encoding"] = "gzip"
+        return {**base, **l2}
+
+    async def _async_post(self, path: str, body: str) -> dict:
+        session = await self._get_session()
+        headers = self._build_headers("POST", path, body)
+        url = f"{self.host}{path}"
+        async with session.post(url, data=body, headers=headers,
+                                proxy=self.proxy or None) as resp:
+            text = await resp.text()
+            if resp.status != 200:
+                raise aiohttp.ClientResponseError(
+                    resp.request_info, resp.history,
+                    status=resp.status, message=text[:200],
+                )
+            try:
+                return json.loads(text)
+            except json.JSONDecodeError:
+                return {"raw": text}
+
+    async def _async_delete(self, path: str, body: str = "") -> dict:
+        session = await self._get_session()
+        headers = self._build_headers("DELETE", path, body)
+        url = f"{self.host}{path}"
+        kwargs: dict = {"headers": headers}
+        if body:
+            kwargs["data"] = body
+        if self.proxy:
+            kwargs["proxy"] = self.proxy
+        async with session.delete(url, **kwargs) as resp:
+            text = await resp.text()
+            if resp.status != 200:
+                raise aiohttp.ClientResponseError(
+                    resp.request_info, resp.history,
+                    status=resp.status, message=text[:200],
+                )
+            try:
+                return json.loads(text)
+            except json.JSONDecodeError:
+                return {"raw": text}
+
+    async def _async_get(self, path: str) -> dict:
+        session = await self._get_session()
+        headers = self._build_headers("GET", path)
+        url = f"{self.host}{path}"
+        async with session.get(url, headers=headers,
+                               proxy=self.proxy or None) as resp:
+            text = await resp.text()
+            if resp.status != 200:
+                raise aiohttp.ClientResponseError(
+                    resp.request_info, resp.history,
+                    status=resp.status, message=text[:200],
+                )
+            try:
+                return json.loads(text)
+            except json.JSONDecodeError:
+                return {"raw": text}
 
     def get_ok(self) -> bool:
         """检查连通性。"""
@@ -129,29 +236,41 @@ class PolymarketClient:
             return False
 
     def _fetch_proxy_wallet(self, eoa: str) -> Optional[str]:
-        """通过 Gamma API 获取 proxy wallet 地址并缓存。"""
+        """通过 Gamma API 获取 proxy wallet 地址并缓存。优先读 env PROXY_WALLET。"""
         if hasattr(self, "_proxy_wallet"):
             return self._proxy_wallet
-        try:
-            import urllib.request
-            url = f"{GAMMA_HOST}/public-profile?address={eoa}"
-            # 如果配置了代理，通过代理请求 Gamma API
-            if self.proxy:
-                proxy_handler = urllib.request.ProxyHandler({
-                    "http": self.proxy,
-                    "https": self.proxy,
-                })
-                opener = urllib.request.build_opener(proxy_handler)
-            else:
-                opener = urllib.request.build_opener()
-            req = urllib.request.Request(url, headers={"User-Agent": "PolyBot/1.0"})
-            resp = opener.open(req, timeout=10)
-            data = json.loads(resp.read())
-            self._proxy_wallet = data.get("proxyWallet")
+        # 优先从 .env 读取，避免依赖 Gamma API
+        env_pw = os.getenv("PROXY_WALLET")
+        if env_pw:
+            self._proxy_wallet = env_pw
+            logger.info(f"proxy wallet 来自 env: {env_pw}")
             return self._proxy_wallet
-        except Exception as e:
-            logger.warning(f"获取 proxy wallet 失败: {e}")
-            return None
+        import urllib.request
+        import time as _t
+        url = f"{GAMMA_HOST}/public-profile?address={eoa}"
+        last_err = None
+        for attempt in range(1, 4):
+            try:
+                if self.proxy:
+                    proxy_handler = urllib.request.ProxyHandler({
+                        "http": self.proxy,
+                        "https": self.proxy,
+                    })
+                    opener = urllib.request.build_opener(proxy_handler)
+                else:
+                    opener = urllib.request.build_opener()
+                req = urllib.request.Request(url, headers={"User-Agent": "PolyBot/1.0"})
+                resp = opener.open(req, timeout=10)
+                data = json.loads(resp.read())
+                self._proxy_wallet = data.get("proxyWallet")
+                return self._proxy_wallet
+            except Exception as e:
+                last_err = e
+                logger.warning(f"获取 proxy wallet 第 {attempt} 次失败: {e}")
+                if attempt < 3:
+                    _t.sleep(2 * attempt)
+        logger.error(f"获取 proxy wallet 全部失败: {last_err}")
+        return None
 
     def get_proxy_wallet(self) -> Optional[str]:
         """返回已缓存的 proxy wallet 地址。"""
@@ -178,9 +297,14 @@ class PolymarketClient:
             "id": 1,
         })
         rpcs = [
+            "https://polygon-rpc.com",
+            "https://polygon.llamarpc.com",
+            "https://polygon-bor-rpc.publicnode.com",
+            "https://rpc.ankr.com/polygon",
             "https://polygon.gateway.tenderly.co",
             "https://rpc-mainnet.matic.quiknode.pro",
         ]
+        last_err: Optional[str] = None
         for rpc in rpcs:
             try:
                 import urllib.request
@@ -188,14 +312,48 @@ class PolymarketClient:
                     rpc, data=payload.encode(),
                     headers={"Content-Type": "application/json"},
                 )
-                resp = urllib.request.urlopen(req, timeout=10)
+                resp = urllib.request.urlopen(req, timeout=5)
                 result = json.loads(resp.read())
                 hex_val = result.get("result", "0x")
                 if hex_val and hex_val != "0x":
                     return int(hex_val, 16) / 1e6
-            except Exception:
+            except Exception as e:
+                last_err = f"{type(e).__name__}: {e}"
                 continue
-        logger.warning("链上余额查询失败")
+        # 所有 RPC 都失败 → 回退到 CLOB API（proxy wallet 对应的 collateral 余额）
+        logger.warning(f"链上余额查询失败（所有 RPC），回退 CLOB: {last_err}")
+        try:
+            params = BalanceAllowanceParams(asset_type=AssetType.COLLATERAL)
+            resp = self._client.get_balance_allowance(params)
+            bal_raw = resp.get("balance", 0)
+            # CLOB 返回 6 位精度 string
+            return float(bal_raw) / 1e6 if isinstance(bal_raw, str) else float(bal_raw)
+        except Exception as e:
+            logger.error(f"CLOB 余额回退也失败: {e}")
+            return -1.0  # 负值代表查询失败，由调用方区分"真·0 余额"和"查询失败"
+
+    async def get_trades_vwap(self, order_id: str) -> float:
+        """
+        查询指定订单的所有成交，计算 VWAP（成交金额加权平均价）。
+        失败返回 0.0（调用方用 limit price 兜底）。
+        """
+        try:
+            data = await self._async_get(f"/data/trades?id={order_id}&next_cursor=MA==")
+            trades = data if isinstance(data, list) else data.get("data", [])
+            if not trades:
+                return 0.0
+            total_usdc = 0.0
+            total_shares = 0.0
+            for t in trades:
+                tx_price = float(t.get("price", 0) or 0)
+                tx_size = float(t.get("size", 0) or 0)
+                if tx_price > 0 and tx_size > 0:
+                    total_usdc += tx_price * tx_size
+                    total_shares += tx_size
+            if total_shares > 0:
+                return total_usdc / total_shares
+        except Exception as e:
+            logger.warning(f"查询 trades VWAP 失败: {e}")
         return 0.0
 
     def get_order_book(self, token_id: str) -> dict:
@@ -216,7 +374,7 @@ class PolymarketClient:
         params = OpenOrderParams(market=market_id) if market_id else OpenOrderParams()
         return self._client.get_orders(params) or []
 
-    def place_limit_order(
+    async def place_limit_order(
         self,
         token_id: str,
         side: str,
@@ -232,16 +390,66 @@ class PolymarketClient:
         dry_run 模式下只打印不实际下单。
         """
         side_const = BUY if side.upper() == "BUY" else SELL
+        # CLOB 要求: maker_amount 最多 2 位小数
+        # BUY: shares 取整确保 int × price ≤ 2 位小数
+        # SELL: 保留 2 位小数（用实际持仓量，不能截断）
+        if side.upper() == "BUY":
+            rounded_size = max(1, int(size))
+        else:
+            rounded_size = round(size, 2)
         order_args = OrderArgs(
             price=round(price, 2),
-            size=round(size, 2),
+            size=rounded_size,
             side=side_const,
             token_id=token_id,
         )
 
         if self.dry_run:
+            # GTC dry-run: 不假定立即成交，返回 LIVE 状态
+            # 成交模拟由 OrderManager.manage_gtc_lifecycle() 基于订单簿判定
+            if order_type == OrderType.GTC:
+                import time as _dr_time
+                logger.info(
+                    f"[DRY RUN] GTC 挂单: {side} {size:.2f} @ {price:.2f} "
+                    f"token={token_id[:16]}..."
+                )
+                return OrderResult(
+                    order_id=f"dry_gtc_{int(_dr_time.time()*1000)}",
+                    status="LIVE",
+                    price=price,
+                    size=size,
+                    side=side,
+                    token_id=token_id,
+                    size_matched=0.0,
+                )
+
+            # FAK dry-run: 模拟真实成交率（检查订单簿深度）
+            matched = size  # 默认全量（无 ob_manager 时保持旧行为）
+            if hasattr(self, '_ob_manager') and self._ob_manager is not None:
+                book = self._ob_manager.get_book(token_id)
+                if book is None:
+                    logger.info(f"[DRY RUN] FAK 失败（无订单簿）: {side} {size:.2f} @ {price:.2f}")
+                    return None
+                if side_const == BUY:
+                    available = sum(
+                        lvl.size for lvl in book.asks
+                        if lvl.price <= price + 0.01
+                    ) if book.asks else 0
+                else:
+                    available = sum(
+                        lvl.size for lvl in book.bids
+                        if lvl.price >= price - 0.01
+                    ) if book.bids else 0
+                if available < 1:
+                    logger.info(
+                        f"[DRY RUN] FAK 失败（深度不足）: {side} {size:.2f} @ {price:.2f} "
+                        f"available={available:.1f}"
+                    )
+                    return None
+                matched = min(size, available)
+
             logger.info(
-                f"[DRY RUN] 限价单: {side} {size:.2f} @ {price:.2f} token={token_id[:16]}..."
+                f"[DRY RUN] 限价单: {side} {matched:.2f}/{size:.2f} @ {price:.2f} token={token_id[:16]}..."
             )
             return OrderResult(
                 order_id="dry_run",
@@ -250,12 +458,22 @@ class PolymarketClient:
                 size=size,
                 side=side,
                 token_id=token_id,
-                size_matched=size,  # dry_run 假定全量成交
+                size_matched=matched,
             )
 
         try:
+            # create_order 是纯 CPU 签名，无网络调用，保持同步
             signed = self._client.create_order(order_args)
-            resp = self._client.post_order(signed, order_type)
+            body_dict = order_to_json(signed, self._client.creds.api_key, order_type)
+            body = json.dumps(body_dict, separators=(",", ":"), ensure_ascii=False)
+
+            # 首次连接可能需要建立代理隧道+SSL握手，失败一次后重试（重建连接池）
+            try:
+                resp = await self._async_post("/order", body)
+            except (aiohttp.ClientConnectorError, asyncio.TimeoutError) as _conn_err:
+                logger.warning(f"下单连接失败，重试一次: {_conn_err}")
+                await self.close_session()  # 关闭旧连接池，强制重建
+                resp = await self._async_post("/order", body)
             order_id = resp.get("orderID") or resp.get("id", "unknown")
             status = str(resp.get("status", "UNKNOWN")).upper()
 
@@ -271,71 +489,124 @@ class PolymarketClient:
                         f"FAK 未成交: {side} {size:.2f} @ {price:.2f} status={status}"
                     )
                     return None
+                # FAK: 查询实际成交量
+                size_matched = await self._query_size_matched(order_id, size)
+                if size_matched <= 0:
+                    logger.warning(f"成交量为 0，视为未成交: {order_id}")
+                    return None
+                avg_fill = self._parse_avg_fill_price(resp, size_matched, price, side)
+                logger.info(
+                    f"成交确认: {side} {size_matched:.2f}/{size:.2f}份 "
+                    f"limit={price:.3f} 实际成交价={avg_fill:.3f} id={order_id}"
+                )
+                return OrderResult(
+                    order_id=order_id, status=status, price=price,
+                    size=size, side=side, token_id=token_id,
+                    size_matched=size_matched, avg_fill_price=avg_fill,
+                )
 
-            # 查询实际成交量
-            size_matched = self._query_size_matched(order_id, size)
-
-            if size_matched <= 0:
-                logger.warning(f"成交量为 0，视为未成交: {order_id}")
-                return None
-
+            # GTC: 下单成功即返回（status=LIVE），成交由调用方轮询
+            size_matched = 0.0
+            avg_fill = 0.0
+            if status in ("MATCHED", "FILLED"):
+                size_matched = await self._query_size_matched(order_id, size)
+                avg_fill = self._parse_avg_fill_price(resp, size_matched, price, side)
             logger.info(
-                f"成交确认: {side} {size_matched:.2f}/{size:.2f}份 @ {price:.2f} "
-                f"id={order_id}"
+                f"GTC 下单成功: {side} {size:.2f} @ {price:.2f} "
+                f"id={order_id} status={status} matched={size_matched:.0f} avg_fill={avg_fill:.3f}"
             )
             return OrderResult(
-                order_id=order_id,
-                status=status,
-                price=price,
-                size=size,
-                side=side,
-                token_id=token_id,
-                size_matched=size_matched,
+                order_id=order_id, status=status, price=price,
+                size=size, side=side, token_id=token_id,
+                size_matched=size_matched, avg_fill_price=avg_fill,
             )
         except Exception as e:
+            self.last_error_msg = str(e)
             logger.error(f"下单失败: {e}")
             return None
 
-    def _query_size_matched(self, order_id: str, fallback_size: float) -> float:
+    def _parse_avg_fill_price(
+        self, resp: dict, size_matched: float, limit_price: float, side: str = "BUY"
+    ) -> float:
+        """
+        从 Polymarket 下单响应中计算实际平均成交价（VWAP）。
+        Polymarket CLOB 字段语义（文档确认）：
+          BUY:  makingAmount=USDC花费, takingAmount=份额收到 → VWAP = making / taking
+          SELL: makingAmount=份额给出, takingAmount=USDC收到 → VWAP = taking / making
+        兜底返回 limit_price。
+        """
+        try:
+            taking = float(resp.get("takingAmount", 0) or 0)
+            making = float(resp.get("makingAmount", 0) or 0)
+            if size_matched <= 0 or taking <= 0 or making <= 0:
+                return limit_price
+            if side.upper() == "BUY":
+                # making=USDC, taking=shares
+                usdc_amount = making
+                share_amount = taking
+            else:
+                # making=shares, taking=USDC
+                usdc_amount = taking
+                share_amount = making
+            if share_amount <= 0:
+                return limit_price
+            vwap = usdc_amount / share_amount
+            # 合理性检查：VWAP 应在 [0.01, 0.99] 之间
+            if 0.01 <= vwap <= 0.99:
+                return vwap
+            return limit_price
+        except Exception:
+            return limit_price
+
+    async def _query_size_matched(self, order_id: str, fallback_size: float) -> float:
         """查询订单实际成交量。失败时用请求量作为 fallback（matched 状态大概率全量成交）。"""
-        import time
+        path = f"/data/order/{order_id}"
         for attempt in range(3):
             try:
-                order_data = self._client.get_order(order_id)
+                order_data = await self._async_get(path)
                 sm = order_data.get("size_matched") or order_data.get("sizeMatched", "0")
                 matched = float(sm)
                 if matched > 0:
                     return matched
-                # CLOB 可能有短暂延迟，等一下再查
                 if attempt < 2:
-                    time.sleep(0.5)
+                    await asyncio.sleep(0.5)
             except Exception as e:
                 logger.warning(f"查询成交量失败 (attempt {attempt+1}): {e}")
                 if attempt < 2:
-                    time.sleep(0.5)
-        # 3 次查询都没拿到 → matched 状态下用请求量兜底
+                    await asyncio.sleep(0.5)
         logger.warning(f"无法查询成交量，使用请求量 {fallback_size:.2f} 作为 fallback")
         return fallback_size
 
-    def cancel_order(self, order_id: str) -> bool:
+    async def get_order_status(self, order_id: str) -> Optional[dict]:
+        """查询 GTC 订单当前状态（实盘用，dry-run 由 OrderManager 模拟）。"""
+        if self.dry_run:
+            return None
+        try:
+            return await self._async_get(f"/data/order/{order_id}")
+        except Exception as e:
+            logger.warning(f"查询订单状态失败 {order_id}: {e}")
+            return None
+
+    async def cancel_order(self, order_id: str) -> bool:
         """撤销单个订单。"""
         if self.dry_run:
             logger.info(f"[DRY RUN] 撤单: {order_id}")
             return True
         try:
-            self._client.cancel(order_id)
+            body = json.dumps({"orderID": order_id}, separators=(",", ":"))
+            await self._async_delete("/order", body)
             return True
         except Exception as e:
             logger.error(f"撤单失败 {order_id}: {e}")
             return False
 
-    def cancel_all(self) -> bool:
+    async def cancel_all(self) -> bool:
         """撤销所有挂单。"""
         if self.dry_run:
             logger.info("[DRY RUN] 撤销所有挂单")
             return True
         try:
-            self._client.cancel_all()
+            await self._async_delete("/cancel-all")
             return True
         except Exception as e:
             logger.error(f"撤销所有挂单失败: {e}")

@@ -353,5 +353,44 @@ class MarketScanner:
     def get_market(self, market_id: str) -> Optional[Market]:
         return self._markets.get(market_id)
 
+    async def fetch_resolved_outcome(self, market_id: str) -> Optional[str]:
+        """
+        查询 Gamma API 获取市场的实际结算结果（真实可信，无 round 时间窗口误差）。
+        返回 "UP" / "DOWN" / None（未结算 or 查询失败）。
+
+        Polymarket 市场结算后 outcomePrices=["1","0"] (UP wins) 或 ["0","1"] (DOWN wins)。
+        outcomes[0]="Up" 对应第一个 outcomePrices。
+        """
+        import json
+
+        try:
+            session = await self._get_session()
+            url = f"{self.gamma_host}/markets/{market_id}"
+            async with session.get(url, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+                if resp.status != 200:
+                    return None
+                item = await resp.json()
+            # 必须已结算
+            if not item.get("closed", False):
+                return None
+            raw_prices = item.get("outcomePrices")
+            if isinstance(raw_prices, str):
+                try:
+                    raw_prices = json.loads(raw_prices)
+                except Exception:
+                    return None
+            if not raw_prices or len(raw_prices) < 2:
+                return None
+            # outcomes[0] = "Up"，outcomePrices[0] = 1 表示 UP 赢
+            p_up = float(raw_prices[0])
+            p_down = float(raw_prices[1])
+            if p_up > 0.5 and p_down < 0.5:
+                return "UP"
+            if p_down > 0.5 and p_up < 0.5:
+                return "DOWN"
+            return None
+        except Exception:
+            return None
+
     def all_active_markets(self) -> list[Market]:
         return [m for m in self._markets.values() if m.active]

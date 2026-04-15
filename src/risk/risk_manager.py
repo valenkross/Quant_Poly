@@ -196,7 +196,11 @@ class RiskManager:
         # Layer 3: USDC 余额硬限制 — 最后防线
         if self._get_balance is not None:
             balance = self._get_balance()
-            if balance < self.min_balance_usdc:
+            # balance < 0 表示查询失败（RPC + CLOB 均不可达），放行不做硬拦截
+            # 避免 RPC 瞬断导致所有交易被误拦截
+            if balance < 0:
+                pass  # 查询失败，跳过此层检查
+            elif balance < self.min_balance_usdc:
                 return False, 0.0, f"USDC 余额不足: ${balance:.2f} < ${self.min_balance_usdc:.2f}"
 
         # 1. 市场数量限制（实时计算，新市场才检查）

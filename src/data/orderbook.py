@@ -6,6 +6,7 @@ Polymarket 订单簿管理器（WebSocket 实时订阅）
 import asyncio
 import json
 import logging
+import time as _t
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -27,6 +28,7 @@ class OrderBook:
     token_id: str
     bids: list[Level] = field(default_factory=list)  # 排序后降序: [best_bid, ..., 0.01]
     asks: list[Level] = field(default_factory=list)  # 排序后升序: [best_ask, ..., 0.99]
+    last_update: float = 0.0  # 最近一次收到 WS 数据的时间戳
 
     @property
     def best_bid(self) -> Optional[float]:
@@ -82,7 +84,7 @@ class OrderbookManager:
         self._subscribed: set[str] = set()          # 期望订阅的 token 集合
         self._ws_subscribed: set[str] = set()        # WS 上实际已订阅的 token
         self._invalid_tokens: dict[str, float] = {}  # WS 拒绝的 token → 标记时间戳
-        self._invalid_retry_s = 120.0                 # INVALID token 重试间隔（秒）
+        self._invalid_retry_s = 30.0                  # INVALID token 重试间隔（秒）— 5min市场需要尽快重试
         self._running = False
         self._ws_task: Optional[asyncio.Task] = None
         self._ws: Optional[websockets.WebSocketClientProtocol] = None
@@ -323,6 +325,7 @@ class OrderbookManager:
             book.asks = self._parse_levels(msg.get("asks", []))
             book.bids.sort(key=lambda l: -l.price)
             book.asks.sort(key=lambda l: l.price)
+            book.last_update = _t.time()
             logger.debug(
                 f"订单簿快照: asset={asset_id[:20]}... "
                 f"bids={len(book.bids)} asks={len(book.asks)} "
@@ -336,6 +339,7 @@ class OrderbookManager:
                 price = float(update.get("price", 0))
                 size = float(update.get("size", 0))
                 self._apply_update(book, side, price, size)
+            book.last_update = _t.time()
 
     def _process_price_changes(self, changes: list) -> None:
         """处理无顶层 asset_id 的 price_change 消息。"""

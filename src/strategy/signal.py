@@ -62,6 +62,8 @@ class Signal:
     strategy: str = ""               # "lag", "mean_reversion", "fallback"
     time_phase: str = ""
     confidence: float = 1.0          # 信心系数 [0, 1]
+    ask_up: float = 0.0              # UP token 实时 ask 价（用于 GTC 定价）
+    ask_dn: float = 0.0              # DOWN token 实时 ask 价（用于 GTC 定价）
 
 
 class SignalAggregator:
@@ -400,7 +402,7 @@ class SignalAggregator:
             return "blocked"
         total_s = interval_min * 60
         elapsed_s = total_s - remaining_s
-        early_threshold_s = max(30, total_s * 0.1)  # 5min市场: 30s (was 60s)
+        early_threshold_s = max(15, total_s * 0.05)  # 5min市场: 15s
         if elapsed_s < early_threshold_s:
             return "early"
         if self.golden_end_s < remaining_s <= self.golden_start_s:
@@ -529,9 +531,19 @@ class SignalAggregator:
           3. 微结构指标作为信心过滤器（非信号源）
           4. Kelly 仓位随 edge 缩放
         """
-        current_price = btc_feed.get_price()
-        if current_price is None:
+        exchange_price = btc_feed.get_price()
+        if exchange_price is None:
             return None
+
+        # ====== 关键修正：用 Chainlink 价格做方向判断 ======
+        # Polymarket 结算源是 Chainlink，不是交易所。交易所和 CL 可能偏差 $15-30。
+        # 如果用交易所价格判断方向，结算时 CL 可能给出相反结果。
+        # 策略：CL 可用时优先用 CL（对齐结算），不可用时 fallback 交易所。
+        current_price = exchange_price
+        if self._chainlink_feed is not None:
+            cl_price = self._chainlink_feed.get_price()
+            if cl_price is not None:
+                current_price = cl_price  # 用 Chainlink 做方向判断
 
         vol = btc_feed.get_volatility()
         time_remaining = market.seconds_remaining
@@ -565,8 +577,32 @@ class SignalAggregator:
             return None
 
         # ask 价格 = 实际买入成本（mid 只是参考，不是执行价）
+        # DOWN token 订阅失败时 last_update=0 或数据超过 20s 未更新 → 使用补集 fallback
+        _now = __import__("time").time()
+        _DOWN_STALE_S = 20.0
         ask_up = book_up.best_ask if (book_up and book_up.best_ask) else market_mid_up
-        ask_down = book_down.best_ask if (book_down and book_down.best_ask) else (1.0 - market_mid_up)
+        # UP token ask 偏离 mid 过大 → ask 陈旧（大涨后卖单被撤，WS 没推送删除事件）
+        # 阈值 8c：正常 bid-ask spread 远小于此，超过则认为 ask 不可信
+        _UP_ASK_MAX_DISCOUNT = 0.08
+        if ask_up < market_mid_up - _UP_ASK_MAX_DISCOUNT:
+            _stale_ask_up = ask_up
+            ask_up = round((market_mid_up + 0.01) / 0.01) * 0.01
+            logger.debug(
+                f"ask_up 陈旧(偏离mid过大): ask={_stale_ask_up:.3f} mid={market_mid_up:.3f} "
+                f"→ 修正为 {ask_up:.3f}"
+            )
+        _down_fresh = (
+            book_down is not None
+            and book_down.best_ask is not None
+            and book_down.last_update > 0
+            and (_now - book_down.last_update) < _DOWN_STALE_S
+        )
+        ask_down = book_down.best_ask if _down_fresh else (1.0 - market_mid_up)
+        if not _down_fresh and book_down is not None and book_down.best_ask is not None:
+            logger.debug(
+                f"ask_down 数据陈旧 ({_now - book_down.last_update:.0f}s)，"
+                f"使用补集 {1.0 - market_mid_up:.3f} 替代 {book_down.best_ask:.3f}"
+            )
 
         # ====== 公允价值（多策略融合）======
         start_price = market.start_price if market.start_price > 0 else current_price
@@ -575,13 +611,7 @@ class SignalAggregator:
         # --- S1: Lognormal FV（原有策略）---
         fv_lognormal = self._calc_fair_value_up(current_price, start_price, time_remaining, vol)
 
-        # 平盘区过滤（渐进缩放，不再硬切 0.50）
-        if btc_displacement_pct < 0.003:
-            fv_lognormal = 0.50  # 真正平盘（< $2 移动）
-        elif btc_displacement_pct < 0.01:
-            # 灰色地带：0.003%-0.01% 线性混合
-            blend = (btc_displacement_pct - 0.003) / (0.01 - 0.003)
-            fv_lognormal = 0.50 + blend * (fv_lognormal - 0.50)
+        # 平盘区过滤移至融合后（见下方 post-fusion flat zone）
 
         # --- S3: Markov-MC（新策略）---
         fv_markov = None
@@ -607,6 +637,15 @@ class SignalAggregator:
 
         # --- 融合：加权平均（缺失策略自动降权）---
         fv_up = self._fuse_estimates(fv_lognormal, fv_markov, markov_conf, fv_combiner, combiner_conf)
+
+        # Post-fusion 平盘区过滤（v5 — 对所有策略生效，不只是 lognormal）
+        # CL 典型偏差 $15-30 = 0.02-0.04%，位移低于此时所有模型的方向判断都不可靠
+        if btc_displacement_pct < 0.02:
+            fv_up = 0.50  # CL 偏差区内，强制中性
+        elif btc_displacement_pct < 0.05:
+            blend = (btc_displacement_pct - 0.02) / (0.05 - 0.02)
+            fv_up = 0.50 + blend * (fv_up - 0.50)
+
         fv_down = 1.0 - fv_up
 
         # ====== 错价检测（核心改进：edge 用 ask 而非 mid）======
@@ -615,6 +654,14 @@ class SignalAggregator:
         # 这自然扣除了 spread 成本
         edge_up = fv_up - ask_up      # 买 UP 的 edge
         edge_down = fv_down - ask_down  # 买 DOWN 的 edge
+
+        # Flat zone 时 edge 强制归零（v5.1 修复）
+        # fv=0.50 是被平盘区过滤器强制设定的中性态，不是交易信号
+        # 此时 edge = 0.50 - ask 是虚假 edge（来自市场 ask 偏低，不是我们有方向判断）
+        # 例: fv=0.50, ask_down=0.30 → edge=0.20 是假象，实际无方向信号
+        if btc_displacement_pct < 0.02:
+            edge_up = 0.0
+            edge_down = 0.0
 
         # OBI 辅助修正
         obi_raw = self.obi_signal.compute(
@@ -665,7 +712,7 @@ class SignalAggregator:
                 f"edge_up={edge_up:.4f} edge_dn={edge_down:.4f} abs={abs_edge:.4f} "
                 f"min_edge={effective_min_edge:.4f} "
                 f"disp={btc_displacement_pct:.4f}% start=${start_price:,.2f} "
-                f"BTC=${current_price:,.2f} vol={vol}"
+                f"BTC=${current_price:,.2f}({'CL' if current_price != exchange_price else 'EX'}) vol={vol}"
             )
 
         if abs_edge < effective_min_edge:
@@ -726,6 +773,17 @@ class SignalAggregator:
             else:
                 confidence *= cl_conf_mult
 
+        # ====== 最低置信度过滤 ======
+        # v4: conf < 0.60 的信号在 CL 偏差面前不可靠（实盘 conf=0.51 导致亏损）
+        min_confidence = 0.60
+        if action == "BUY" and confidence < min_confidence:
+            logger.info(
+                f"置信度不足: {direction} conf={confidence:.2f} < {min_confidence} "
+                f"edge={abs_edge:.4f} disp={btc_displacement_pct:.3f}% 市场={market.market_id[:16]}"
+            )
+            action = "NONE"
+            direction = "NONE"
+
         # ====== Kelly 仓位 ======
         kelly_size = 0.0
         target_price = 0.0
@@ -782,6 +840,8 @@ class SignalAggregator:
             strategy=strategy,
             time_phase=phase,
             confidence=confidence,
+            ask_up=ask_up,
+            ask_dn=ask_down,
         )
 
     # ------------------------------------------------------------------
@@ -809,9 +869,16 @@ class SignalAggregator:
           - 持仓到结算是 5min 二元期权的最优策略（结算支付 $1 或 $0）
           - 只在 spread 窄且有利润时才提前卖出
         """
-        current_btc = btc_feed.get_price()
+        exchange_btc = btc_feed.get_price()
         vol = btc_feed.get_volatility() or self.vol_fallback
         time_remaining = market.seconds_remaining
+
+        # 退出判断也用 Chainlink 价格（对齐结算源）
+        current_btc = exchange_btc
+        if self._chainlink_feed is not None:
+            cl_px = self._chainlink_feed.get_price()
+            if cl_px is not None:
+                current_btc = cl_px
 
         # 获取持仓 token 的订单簿
         if position.direction == "UP":
@@ -840,8 +907,8 @@ class SignalAggregator:
                 cl_says_up = (cl_price >= market.start_price)
                 cl_disp_pct = abs(cl_price - market.start_price) / market.start_price * 100
 
-                # Chainlink 在对面方向偏移 > 0.05%（~$36）→ 结算大概率反方向
-                if cl_says_up != pos_wants_up and cl_disp_pct > 0.05:
+                # Chainlink 在对面方向偏移 > 0.03%（~$22）→ 结算大概率反方向
+                if cl_says_up != pos_wants_up and cl_disp_pct > 0.03:
                     logger.info(
                         f"Chainlink 止损: {position.direction} 但 CL={'UP' if cl_says_up else 'DOWN'} "
                         f"CL偏移={cl_disp_pct:.3f}% CL=${cl_price:,.2f} "
@@ -866,6 +933,22 @@ class SignalAggregator:
 
         # P&L 计算（基于 bid，仅在 spread 合理时才有意义）
         pnl_pct = (sell_price - position.avg_price) / position.avg_price if position.avg_price > 0 else 0
+
+        # ====== 0.5 Polymarket 市价止损（不依赖 BTC 位移）======
+        # Polymarket 参与者定价远快于 BTC 位移。mid 大幅下跌 = 市场认为我们输了。
+        # 在 bid 还有流动性时止损，比持仓到结算被清零好。
+        # 条件: P&L < -20% 且 sell_price 能回收 ≥55% 成本（确保流动性尚存时及早止损）
+        if pnl_pct < -0.20 and sell_price >= position.avg_price * 0.55:
+            logger.info(
+                f"市价止损: {position.direction} P&L={pnl_pct:.1%} "
+                f"sell@{sell_price:.3f} avg={position.avg_price:.3f} "
+                f"spread={spread:.3f} T={time_remaining:.0f}s "
+                f"市场={market.market_id[:20]}"
+            )
+            return self._sell_signal(
+                market, position, sell_price, vol, time_remaining,
+                exit_reason="market_price_stop", edge=0.0
+            )
 
         # ====== 1. 目标利润（spread 已通过检查）======
         if pnl_pct >= self.exit_target_pct:
@@ -898,8 +981,8 @@ class SignalAggregator:
             # 此时卖出损失 = (avg_price - sell_price)，远小于赌输的全亏风险
             if current_btc and market.start_price > 0:
                 btc_disp_pct = abs(current_btc - market.start_price) / market.start_price * 100
-                # 偏移 < 0.03%（~$21 for $72k BTC）→ 结果不确定
-                if btc_disp_pct < 0.03 and sell_price > 0:
+                # 偏移 < 0.05%（~$35 for $71k BTC）→ CL 偏差可能翻转结果
+                if btc_disp_pct < 0.05 and sell_price > 0:
                     # 卖出损失 vs 赌输损失：即使只有 45% 概率赌赢，提前走也更优
                     expected_loss_sell = max(0, position.avg_price - sell_price) * position.shares
                     expected_loss_hold = position.cost * 0.50  # 约 50% 概率全亏
@@ -918,21 +1001,36 @@ class SignalAggregator:
         # ====== 2c. 方向逐渐回归（T<90s 且 displacement 收窄）→ 提前离场 ======
         # 即使不在最后 30s，如果剩余不到 90s 且 BTC 正在回归到开盘价附近，
         # 说明方向不再明确，应提前离场避免结算在边界
+        #
+        # v3.3 改进：bid 太低时不卖，持仓赌结算更优。
+        # 例: 买@0.49, bid=0.06 → 卖出回收 $0.72，亏 $5.14
+        #     持仓赌结算 → 50% 赢 $6.09, 50% 亏 $5.86 → 期望 +$0.12
+        # 只有 bid > avg_price × 0.40 时卖出才有意义（回收至少 40% 成本）
         if time_remaining <= 90 and current_btc and market.start_price > 0 and sell_price > 0:
             btc_disp_pct = abs(current_btc - market.start_price) / market.start_price * 100
             pos_direction = 1 if position.direction == "UP" else -1
             btc_direction = 1 if current_btc > market.start_price else -1
-            # 方向反转（BTC 不再支持我们）+ displacement 小 → 提前走
-            if btc_direction != pos_direction and btc_disp_pct < 0.02:
-                logger.info(
-                    f"方向回归退出: {position.direction} BTC偏移={btc_disp_pct:.4f}% "
-                    f"方向反转 sell@{sell_price:.3f} T={time_remaining:.0f}s "
-                    f"市场={market.market_id[:20]}"
-                )
-                return self._sell_signal(
-                    market, position, sell_price, vol, time_remaining,
-                    exit_reason="revert_exit", edge=0.0
-                )
+            # 方向反转（BTC 不再支持我们）+ displacement 小 → 考虑提前走
+            # 阈值 0.10%（≈$74）：低于此视为 BTC 回归开盘价，方向信号无效
+            if btc_direction != pos_direction and btc_disp_pct < 0.10:
+                min_sell = position.avg_price * 0.40
+                if sell_price >= min_sell:
+                    logger.info(
+                        f"方向回归退出: {position.direction} BTC偏移={btc_disp_pct:.4f}% "
+                        f"方向反转 sell@{sell_price:.3f} T={time_remaining:.0f}s "
+                        f"市场={market.market_id[:20]}"
+                    )
+                    return self._sell_signal(
+                        market, position, sell_price, vol, time_remaining,
+                        exit_reason="revert_exit", edge=0.0
+                    )
+                else:
+                    logger.info(
+                        f"方向回归但 bid 太低: {position.direction} "
+                        f"sell@{sell_price:.3f} < 底线{min_sell:.3f} "
+                        f"→ 持仓赌结算 T={time_remaining:.0f}s "
+                        f"市场={market.market_id[:20]}"
+                    )
 
         # ====== 3. 方向逆转止损（v3.2）======
         # 如果 BTC 走势已明确反转到对手方向，且 bid > 0 + spread 合理，提前止损

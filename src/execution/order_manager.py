@@ -10,8 +10,11 @@
 """
 
 import logging
+import time as _time
 from dataclasses import dataclass, field
 from typing import Optional
+
+from py_clob_client.clob_types import OrderType
 
 from src.client.polymarket import PolymarketClient, OrderResult
 from src.data.orderbook import OrderbookManager
@@ -37,11 +40,43 @@ class ActiveOrder:
     size: float         # token 份额数（shares），非 USDC
     direction: str      # "UP" or "DOWN"
     signal_score: float
+    slug: str = ""      # 市场 slug
 
     @property
     def cost_usdc(self) -> float:
         """该订单占用的 USDC 金额。"""
         return self.price * self.size
+
+
+@dataclass
+class GtcOrderState:
+    """GTC 挂单完整生命周期状态。"""
+    order_id: str
+    market_id: str
+    token_id: str
+    direction: str          # "UP" or "DOWN"
+    price: float            # 挂单价
+    size_shares: int        # 请求份额
+    size_filled: float      # 已成交份额
+    created_at: float       # time.time() 创建时间
+    fair_value_at_create: float  # 创建时的 fair_value
+    signal_score: float
+    status: str = "LIVE"    # "LIVE" | "FILLED" | "PARTIAL" | "CANCELLED"
+    slug: str = ""          # 市场 slug
+    avg_fill_price: float = 0.0  # 轮询查到的实际平均成交价（0=未知，调用方用 price 兜底）
+
+    @property
+    def age_s(self) -> float:
+        return _time.time() - self.created_at
+
+    @property
+    def fill_pct(self) -> float:
+        return self.size_filled / self.size_shares if self.size_shares > 0 else 0.0
+
+    @property
+    def cost_usdc(self) -> float:
+        effective_price = self.avg_fill_price if self.avg_fill_price > 0 else self.price
+        return effective_price * self.size_filled
 
 
 class OrderManager:
@@ -63,11 +98,19 @@ class OrderManager:
         self.max_entry_price = config["execution"].get("max_entry_price", 0.55)
         # market_id → ActiveOrder
         self._active_orders: dict[str, ActiveOrder] = {}
+        # GTC Maker 入场
+        self.entry_mode = config["execution"].get("entry_mode", "fak")
+        self.gtc_edge_buffer = config["execution"].get("gtc_edge_buffer", 0.03)
+        self.gtc_max_age_s = config["execution"].get("gtc_max_age_s", 60)
+        self.gtc_reprice_threshold = config["execution"].get("gtc_reprice_threshold", 0.03)
+        self.gtc_min_fill_pct = config["execution"].get("gtc_min_fill_pct", 0.3)
+        self.gtc_cancel_grace_s = config["execution"].get("gtc_cancel_grace_s", 15)
+        self._gtc_orders: dict[str, GtcOrderState] = {}  # market_id → GtcOrderState
 
     def get_active_order(self, market_id: str) -> Optional[ActiveOrder]:
         return self._active_orders.get(market_id)
 
-    def refresh_orders(
+    async def refresh_orders(
         self,
         signal: Signal,
         market,
@@ -87,46 +130,36 @@ class OrderManager:
         # 已结算市场不下单
         if self.pos_mgr.is_settled(market_id):
             if existing:
-                self._cancel_order(market_id)
+                await self._cancel_order(market_id)
             return None
 
         # 信号为 NONE → 撤销所有挂单
         if signal.direction == "NONE":
             if existing:
-                self._cancel_order(market_id)
+                await self._cancel_order(market_id)
             return None
 
-        # 确定目标 token 和价格
-        # v3.1: 使用 signal.target_price（= ask 价格，实际执行价）
-        # 而非 fair_value（理论价，可能远高于 ask → 被 max_entry_price 误拦）
         if signal.direction == "UP":
             token_id = market.token_id_up
         else:
             token_id = market.token_id_down
 
         if signal.target_price > 0:
-            target_price = signal.target_price  # ask 价格（更准确）
+            target_price = signal.target_price
         elif signal.direction == "UP":
             target_price = self._calc_limit_price(signal.fair_value_up, signal.direction)
         else:
             target_price = self._calc_limit_price(1.0 - signal.fair_value_up, signal.direction)
 
-        # ====== 入场价格上限 — 确保赔率平衡 ======
-        # token > max_entry_price 时不入场（赔率太差）
-        # 例: 买入 @0.70 → 赢 $3, 输 $7 → 需 70%+ 胜率
-        # 限制 @0.55 → 赢 $4.5, 输 $5.5 → 只需 55% 胜率
         if target_price > self.max_entry_price:
             if existing:
-                self._cancel_order(market_id)
-            logger.debug(
+                await self._cancel_order(market_id)
+            logger.info(
                 f"入场价 {target_price:.2f} > 上限 {self.max_entry_price:.2f}，"
                 f"赔率不足，跳过 市场={market_id[:20]}"
             )
             return None
 
-        # ====== 方向翻转保护 ======
-        # 如果 pos_mgr 中已有该市场的持仓且方向不同，禁止翻转
-        # 否则会出现 UP@51c + DOWN@50c = $1.01 保亏
         existing_pos = self.pos_mgr.get_position(market_id)
         if existing_pos and existing_pos.direction != signal.direction:
             logger.info(
@@ -134,10 +167,9 @@ class OrderManager:
                 f"已持仓={existing_pos.direction} 新信号={signal.direction} → 保持持仓等待结算"
             )
             if existing:
-                self._cancel_order(market_id)
+                await self._cancel_order(market_id)
             return None
 
-        # 检查是否需要刷新
         if existing:
             price_drift = abs(existing.price - target_price)
             direction_changed = existing.direction != signal.direction
@@ -146,12 +178,10 @@ class OrderManager:
                     f"刷新挂单 市场={market_id[:20]} "
                     f"方向变化={direction_changed} 价格漂移={price_drift:.3f}"
                 )
-                self._cancel_order(market_id)
+                await self._cancel_order(market_id)
             else:
-                # 现有挂单仍然有效，不需要重挂
                 return existing
 
-        # ====== USDC → shares 转换（优先使用 Kelly 仓位）======
         kelly_usdc = getattr(signal, 'kelly_size_usdc', 0.0)
         if kelly_usdc > 0:
             size_usdc = min(kelly_usdc, allowed_size_usdc)
@@ -161,27 +191,36 @@ class OrderManager:
             logger.debug(f"风控限制，允许金额 {allowed_size_usdc:.2f} < {MIN_ORDER_USDC} USDC，跳过下单")
             return None
 
-        shares = round(size_usdc / target_price, 2)
+        shares = int(size_usdc / target_price)
         if shares < MIN_SHARES:
             logger.debug(f"计算份额 {shares:.2f} < {MIN_SHARES}，跳过下单")
             return None
 
-        # ====== 订单簿深度检查（FAK 前置校验）======
-        # 确认目标价位有对手盘，避免无意义的 API 调用
-        if self.ob_manager and not self.client.dry_run:
+        if self.ob_manager:
             book = self.ob_manager.get_book(token_id)
             if book is None or not book.asks:
                 logger.info(f"订单簿为空，跳过下单: token={token_id[:16]}")
                 return None
             current_ask = book.best_ask
-            if current_ask is None or target_price < current_ask - 0.02:
-                # 目标价远低于当前 ask，不可能成交
-                logger.info(
-                    f"目标价 {target_price:.2f} < 当前ask {current_ask} - 2c，"
-                    f"无对手盘，跳过下单"
-                )
+            if current_ask is None:
+                logger.info(f"无 ask 价，跳过下单: token={token_id[:16]}")
                 return None
-            # 检查 ask 侧在目标价位的可用深度
+            if not self.client.dry_run:
+                actual_buy_price = min(current_ask + 0.01, self.max_entry_price)
+                if actual_buy_price > self.max_entry_price:
+                    logger.info(
+                        f"实时ask {current_ask:.2f} + 1c > 上限 {self.max_entry_price:.2f}，跳过"
+                    )
+                    return None
+                shares = int(size_usdc / actual_buy_price)
+                if shares < MIN_SHARES:
+                    logger.debug(f"实时价重算份额 {shares} < {MIN_SHARES}，跳过")
+                    return None
+                logger.info(
+                    f"FAK 对齐: 信号价={target_price:.2f} → 实时ask={current_ask:.2f} "
+                    f"→ 出价={actual_buy_price:.2f} shares={shares}"
+                )
+                target_price = actual_buy_price
             available = sum(
                 lvl.size for lvl in book.asks
                 if lvl.price <= target_price + 0.01
@@ -192,13 +231,8 @@ class OrderManager:
                     f"available={available:.1f} < {MIN_SHARES}，跳过下单"
                 )
                 return None
-            logger.debug(
-                f"订单簿确认: ask={current_ask} 深度={available:.1f} "
-                f"目标价={target_price:.2f} shares={shares:.2f}"
-            )
 
-        # 下单（size 参数 = shares，非 USDC）
-        result = self.client.place_limit_order(
+        result = await self.client.place_limit_order(
             token_id=token_id,
             side="BUY",
             price=target_price,
@@ -206,29 +240,31 @@ class OrderManager:
         )
 
         if result:
-            # FAK 部分成交: 用实际成交量，不用请求量
             filled_shares = result.size_matched if result.size_matched > 0 else shares
-
+            actual_fill_price = (
+                result.avg_fill_price if result.avg_fill_price > 0 else target_price
+            )
+            market_slug = getattr(market, 'slug', '') or ''
             order = ActiveOrder(
                 order_id=result.order_id,
                 market_id=market_id,
                 token_id=token_id,
                 side="BUY",
-                price=target_price,
+                price=actual_fill_price,
                 size=filled_shares,
                 direction=signal.direction,
                 signal_score=signal.combined_score,
+                slug=market_slug,
             )
             self._active_orders[market_id] = order
-
-            # 仅首次建仓时记录成交（刷新挂单不重复记录）
             if not existing_pos:
                 self.pos_mgr.record_fill(
                     market_id=market_id,
                     token_id=token_id,
                     direction=signal.direction,
                     shares=filled_shares,
-                    fill_price=target_price,
+                    fill_price=actual_fill_price,
+                    slug=market_slug,
                 )
             else:
                 logger.debug(
@@ -239,9 +275,10 @@ class OrderManager:
 
         return None
 
-    def cancel_market_orders(self, market_id: str) -> None:
-        """撤销指定市场的所有挂单（包括套利订单）。"""
-        # 收集所有包含该 market_id 的 key（普通订单 + 套利订单）
+    async def cancel_market_orders(self, market_id: str) -> None:
+        """撤销指定市场的所有挂单（包括套利订单和 GTC）。"""
+        if market_id in self._gtc_orders:
+            await self._cancel_gtc(self._gtc_orders[market_id], reason="market_cancel")
         keys_to_remove = [
             k for k, o in self._active_orders.items()
             if k == market_id or k.startswith(f"{market_id}_") or o.market_id == market_id
@@ -249,17 +286,20 @@ class OrderManager:
         for k in keys_to_remove:
             order = self._active_orders.pop(k, None)
             if order and order.order_id != "dry_run":
-                self.client.cancel_order(order.order_id)
+                await self.client.cancel_order(order.order_id)
 
-    def cancel_all(self) -> None:
-        """退出时撤销所有挂单。"""
-        self.client.cancel_all()
+    async def cancel_all(self) -> None:
+        """退出时撤销所有挂单（包括 GTC）。"""
+        for state in list(self._gtc_orders.values()):
+            await self._cancel_gtc(state, reason="cancel_all")
+        self._gtc_orders.clear()
+        await self.client.cancel_all()
         self._active_orders.clear()
 
-    def _cancel_order(self, market_id: str) -> None:
+    async def _cancel_order(self, market_id: str) -> None:
         order = self._active_orders.pop(market_id, None)
         if order and order.order_id != "dry_run":
-            self.client.cancel_order(order.order_id)
+            await self.client.cancel_order(order.order_id)
 
     def _calc_limit_price(self, fair_value: float, direction: str) -> float:
         """
@@ -277,7 +317,7 @@ class OrderManager:
     # ------------------------------------------------------------------
     # 套利下单（含单腿保护 + 等量份额）
     # ------------------------------------------------------------------
-    def execute_arbitrage(
+    async def execute_arbitrage(
         self,
         opp: ArbitrageOpportunity,
         market,
@@ -314,7 +354,7 @@ class OrderManager:
             logger.warning(f"[ARB] 无套利空间: ask_up + ask_down = {total_price:.3f} >= 1.00")
             return False
 
-        shares = round(exec_usdc / total_price, 2)
+        shares = int(exec_usdc / total_price)
         if shares < MIN_SHARES:
             return False
 
@@ -338,7 +378,7 @@ class OrderManager:
             first_label, second_label = "Down", "Up"
 
         # === 第一腿（shares 份额，非 USDC）===
-        result_first = self.client.place_limit_order(
+        result_first = await self.client.place_limit_order(
             token_id=first_token, side="BUY", price=first_price, size=shares,
         )
         if result_first is None:
@@ -346,14 +386,14 @@ class OrderManager:
             return False
 
         # === 第二腿（相同 shares 份额）===
-        result_second = self.client.place_limit_order(
+        result_second = await self.client.place_limit_order(
             token_id=second_token, side="BUY", price=second_price, size=shares,
         )
         if result_second is None:
             logger.warning(
                 f"[ARB] {second_label}侧下单失败! 立即撤销{first_label}侧 {result_first.order_id}"
             )
-            cancel_ok = self.client.cancel_order(result_first.order_id)
+            cancel_ok = await self.client.cancel_order(result_first.order_id)
             if cancel_ok:
                 logger.info(f"[ARB] {first_label}侧已撤销，套利中止（零损失）")
             else:
@@ -425,7 +465,7 @@ class OrderManager:
     # ------------------------------------------------------------------
     # 主动卖出（提前退出）
     # ------------------------------------------------------------------
-    def place_exit_order(
+    async def place_exit_order(
         self,
         signal: Signal,
         market,
@@ -442,7 +482,7 @@ class OrderManager:
         market_id = signal.market_id
 
         # 先撤销该市场的所有买单
-        self._cancel_order(market_id)
+        await self._cancel_order(market_id)
 
         sell_price = signal.target_price
         shares = position.shares
@@ -451,45 +491,484 @@ class OrderManager:
             logger.warning(f"退出失败: shares={shares:.2f} sell_price={sell_price:.3f}")
             return False
 
-        # 订单簿检查: 确认 bid 侧有买家
-        if self.ob_manager and not self.client.dry_run:
-            book = self.ob_manager.get_book(position.token_id)
-            if book is None or not book.bids:
-                logger.info(f"退出跳过: 订单簿无 bid，持仓到结算 市场={market_id[:20]}")
-                return False
-            current_bid = book.best_bid
-            if current_bid is None or sell_price > current_bid + 0.02:
-                logger.info(
-                    f"退出跳过: 目标卖价 {sell_price:.2f} > 当前bid {current_bid} + 2c，"
-                    f"无买家，持仓到结算"
-                )
-                return False
+        # ====== 多轮递减价格 SELL（v5.2 — 余额感知 + 激进退出）======
+        # v5.1 教训：GTC 双重记录导致 sell_shares 是实际余额的 2 倍
+        # API 返回 "not enough balance" 后应立即用实际余额重试
+        # 同时 OB 数据可能过时（WS 频繁重连），bid 不可靠
+        min_acceptable = max(position.avg_price * 0.50, 0.05)
+        result = None
+        actual_sell_price = sell_price
+        sell_shares = shares
+        balance_adjusted = False  # 是否已根据链上余额调整
 
-        # 下 SELL 限价单
-        result = self.client.place_limit_order(
-            token_id=position.token_id,
-            side="SELL",
-            price=sell_price,
-            size=shares,
-        )
+        for attempt in range(8):  # 增加到 8 轮（留余量给余额调整后重试）
+            # 每轮都刷新订单簿获取最新 bid（包括首次）
+            if self.ob_manager and not self.client.dry_run:
+                book = self.ob_manager.get_book(position.token_id)
+                if book and book.best_bid:
+                    fresh_bid = book.best_bid
+                    undercut = fresh_bid - 0.01 * (attempt + 1)
+                    actual_sell_price = max(undercut, min_acceptable)
+                    if attempt == 0:
+                        logger.info(
+                            f"SELL 实时定价: bid={fresh_bid:.2f} → 卖价={actual_sell_price:.2f} "
+                            f"份额={sell_shares:.2f} 市场={market_id[:20]}"
+                        )
+                else:
+                    actual_sell_price = max(sell_price - 0.03 * (attempt + 1), min_acceptable)
+            elif attempt > 0:
+                actual_sell_price = max(actual_sell_price - 0.02, min_acceptable)
+
+            if actual_sell_price < min_acceptable:
+                logger.info(
+                    f"SELL 价格 {actual_sell_price:.2f} < 底线 {min_acceptable:.2f}，"
+                    f"持仓到结算 市场={market_id[:20]}"
+                )
+                break
+
+            result = await self.client.place_limit_order(
+                token_id=position.token_id,
+                side="SELL",
+                price=actual_sell_price,
+                size=sell_shares,
+            )
+            if result is not None:
+                break
+
+            # ★ v5.2 核心修复：检查是否余额不足，提取实际余额
+            last_err = self.client.last_error_msg or ""
+            if "not enough balance" in last_err and not balance_adjusted:
+                actual_bal = self._parse_balance_from_error(last_err)
+                if actual_bal and actual_bal > 0:
+                    old_shares = sell_shares
+                    sell_shares = round(actual_bal * 0.99, 2)  # 留 1% 裕量
+                    balance_adjusted = True
+                    logger.warning(
+                        f"SELL 余额修正: 记录={old_shares:.2f} 实际={actual_bal:.4f} "
+                        f"→ 调整为 {sell_shares:.2f}份 市场={market_id[:20]}"
+                    )
+                    # 修正 position_manager 中的份额记录
+                    if position.shares > actual_bal * 1.5:
+                        position.shares = actual_bal
+                        logger.warning(
+                            f"持仓份额修正: {old_shares:.2f} → {actual_bal:.4f} "
+                            f"(检测到双重记录) 市场={market_id[:20]}"
+                        )
+                    continue  # 用修正后的份额立即重试，不降价
+
+            # ★ v5.3: FAK "no orders found" → 用 REST API 获取实时 OB
+            if "no orders found to match" in last_err:
+                try:
+                    rest_book = self.client.get_order_book(position.token_id)
+                    # py-clob-client 返回 OrderBookSummary dataclass，bids 是 OrderSummary 列表
+                    rest_bids = getattr(rest_book, "bids", None) or []
+                    if rest_bids:
+                        # 不假设排序方向，取所有 bid 中的最高价
+                        real_bid = max(
+                            (float(getattr(b, "price", 0) or 0) for b in rest_bids),
+                            default=0.0,
+                        )
+                        if real_bid > min_acceptable:
+                            actual_sell_price = max(real_bid - 0.01, min_acceptable)
+                            logger.info(
+                                f"SELL REST 刷新: 实际bid={real_bid:.3f} → 卖价={actual_sell_price:.2f} "
+                                f"市场={market_id[:20]}"
+                            )
+                            continue  # 用真实价格重试
+                    # REST 也无 bid → 订单簿真的空了
+                    logger.info(
+                        f"SELL 放弃: REST 确认无 bid（订单簿空）→ 持仓到结算 "
+                        f"市场={market_id[:20]}"
+                    )
+                    break
+                except Exception as e:
+                    logger.warning(f"SELL REST 查询失败: {e}")
+
+            # 减量重试（链上余额可能被手续费扣减）
+            sell_shares = round(sell_shares * 0.95, 2)
+            if sell_shares < 1:
+                break
+            logger.info(
+                f"SELL 重试: {sell_shares:.2f}份 @{actual_sell_price:.2f} "
+                f"(attempt {attempt+2}) 市场={market_id[:20]}"
+            )
 
         if result:
-            # FOK 成交确认后才记录卖出
+            # 实际成交价优先用 avg_fill_price（CLOB 价格改善），否则用 limit 兜底
+            real_sell_price = (
+                result.avg_fill_price if result.avg_fill_price > 0 else actual_sell_price
+            )
             self.pos_mgr.record_sell(
                 market_id=market_id,
-                sell_price=sell_price,
+                sell_price=real_sell_price,
                 exit_reason=signal.exit_reason,
             )
-            # 清理该市场所有挂单（含套利双腿）
-            self.cancel_market_orders(market_id)
+            await self.cancel_market_orders(market_id)
             logger.info(
-                f"退出执行: {position.direction} {shares:.2f}份 @{sell_price:.3f} "
+                f"退出执行: {position.direction} {shares:.2f}份 "
+                f"limit={actual_sell_price:.3f} 实际={real_sell_price:.3f} "
                 f"原因={signal.exit_reason} status={result.status} 市场={market_id[:20]}"
             )
             return True
 
-        logger.error(f"退出下单失败（FOK 未成交）: 市场={market_id[:20]}")
+        logger.error(f"退出下单失败（8轮重试）: 市场={market_id[:20]}")
         return False
+
+    @staticmethod
+    def _parse_balance_from_error(err_msg: str) -> Optional[float]:
+        """
+        从 Polymarket API 的 'not enough balance' 错误中提取实际链上余额。
+        错误格式: "...balance: 8992221, order amount: 17980000"
+        余额单位: 6 位小数（与 USDC 相同）
+        """
+        import re
+        m = re.search(r'balance:\s*(\d+)', err_msg)
+        if m:
+            raw = int(m.group(1))
+            return raw / 1_000_000  # 6 decimal places → float shares
+        return None
 
     def all_active_orders(self) -> list[ActiveOrder]:
         return list(self._active_orders.values())
+
+    # ==================================================================
+    # GTC Maker 入场（方向 C）
+    # ==================================================================
+
+    def _calc_gtc_price(self, signal: Signal, token_id: str) -> Optional[float]:
+        """
+        GTC 挂单价 = ask + 1 tick（吃单式挂单，确保能成交）。
+        ask 来自 Signal 携带的实时数据（已做陈旧度检测）。
+        """
+        if signal.direction == "UP":
+            ask_price = signal.ask_up
+            fair_value = signal.fair_value_up
+        else:
+            ask_price = signal.ask_dn
+            fair_value = 1.0 - signal.fair_value_up
+
+        if ask_price <= 0:
+            logger.debug(f"GTC ask_price=0，跳过: direction={signal.direction}")
+            return None
+
+        # 挂在 ask + 1 tick，确保能成交（taker-style maker）
+        price = round((ask_price + self.price_tick) / self.price_tick) * self.price_tick
+        price = max(0.01, min(price, self.max_entry_price))
+
+        # 挂单价必须 < fair_value（否则无 edge）
+        if price >= fair_value:
+            logger.debug(f"GTC 价格 {price:.2f} >= FV {fair_value:.3f}，跳过")
+            return None
+
+        return price
+
+    async def place_gtc_entry(
+        self,
+        signal: Signal,
+        market,
+        allowed_size_usdc: float,
+    ) -> Optional[GtcOrderState]:
+        """以 GTC 限价单入场。不追价，挂单等成交。"""
+        market_id = signal.market_id
+
+        if self.pos_mgr.is_settled(market_id):
+            return None
+        if signal.direction == "NONE":
+            return None
+
+        # 方向翻转保护
+        existing_pos = self.pos_mgr.get_position(market_id)
+        if existing_pos and existing_pos.direction != signal.direction:
+            logger.info(f"GTC 方向翻转保护: {market_id[:20]}")
+            return None
+
+        # 已有 GTC 挂单 → 由 manage_gtc_lifecycle 处理
+        if market_id in self._gtc_orders:
+            return self._gtc_orders[market_id]
+
+        # 已有持仓 → 不重复入场
+        if existing_pos:
+            return None
+
+        # 确定 token
+        token_id = market.token_id_up if signal.direction == "UP" else market.token_id_down
+
+        # 计算挂单价
+        gtc_price = self._calc_gtc_price(signal, token_id)
+        if gtc_price is None:
+            return None
+
+        if gtc_price > self.max_entry_price:
+            logger.info(f"GTC 价格 {gtc_price:.2f} > 上限 {self.max_entry_price:.2f}，跳过")
+            return None
+
+        # USDC → shares
+        kelly_usdc = getattr(signal, 'kelly_size_usdc', 0.0)
+        size_usdc = min(kelly_usdc if kelly_usdc > 0 else self.order_size_usdc, allowed_size_usdc)
+        if size_usdc < MIN_ORDER_USDC:
+            return None
+        shares = int(size_usdc / gtc_price)
+        if shares < MIN_SHARES:
+            return None
+
+        # 下 GTC 单
+        result = await self.client.place_limit_order(
+            token_id=token_id,
+            side="BUY",
+            price=gtc_price,
+            size=shares,
+            order_type=OrderType.GTC,
+        )
+        if result is None:
+            return None
+
+        fv = signal.fair_value_up if signal.direction == "UP" else 1.0 - signal.fair_value_up
+        market_slug = getattr(market, 'slug', '') or ''
+        state = GtcOrderState(
+            order_id=result.order_id,
+            market_id=market_id,
+            token_id=token_id,
+            direction=signal.direction,
+            price=gtc_price,
+            size_shares=shares,
+            size_filled=result.size_matched,
+            created_at=_time.time(),
+            fair_value_at_create=fv,
+            signal_score=signal.combined_score,
+            slug=market_slug,
+        )
+
+        # GTC 立即全量成交（罕见）
+        if result.size_matched >= shares:
+            state.status = "FILLED"
+            await self._on_gtc_filled(state)
+        else:
+            state.status = "LIVE"
+
+        self._gtc_orders[market_id] = state
+        logger.info(
+            f"GTC 挂单: {signal.direction} {shares}份 @{gtc_price:.2f} "
+            f"FV={fv:.3f} edge={fv - gtc_price:.3f} "
+            f"市场={market_id[:20]} id={result.order_id[:20]}"
+        )
+        return state
+
+    async def manage_gtc_lifecycle(self, signal: Signal, market) -> Optional[GtcOrderState]:
+        """
+        管理已挂 GTC 订单的生命周期。每个交易循环调用一次。
+        决策：成交检测 → 部分成交 → 信号消失/翻转 → 超时 → 结算临近 → FV 漂移改价。
+        """
+        market_id = signal.market_id if signal else market.market_id
+        state = self._gtc_orders.get(market_id)
+        if state is None:
+            return None
+        if state.status in ("FILLED", "PARTIAL", "CANCELLED"):
+            # 已完成的 GTC 从映射中移除，防止每轮重复触发
+            self._gtc_orders.pop(market_id, None)
+            return state
+
+        # 1. 查询成交状态
+        await self._poll_gtc_fill(state)
+
+        if state.size_filled >= state.size_shares:
+            state.status = "FILLED"
+            await self._on_gtc_filled(state)
+            self._gtc_orders.pop(market_id, None)
+            logger.info(
+                f"GTC 全量成交: {state.direction} {state.size_shares}份 @{state.price:.2f} "
+                f"市场={market_id[:20]}"
+            )
+            return state
+
+        # 2. 部分成交足够多 → 接受
+        if state.size_filled > 0 and state.fill_pct >= self.gtc_min_fill_pct:
+            await self._cancel_gtc(state, reason="partial_fill_ok")
+            state.status = "PARTIAL"
+            await self._on_gtc_filled(state)
+            logger.info(
+                f"GTC 部分成交接受: {state.size_filled:.0f}/{state.size_shares}份 "
+                f"({state.fill_pct:.0%}) @{state.price:.2f}"
+            )
+            return state
+
+        # 3. 信号消失（宽限期内保留挂单，防止短暂数据抖动引发无谓撤单）
+        if signal and signal.direction == "NONE":
+            if state.age_s >= self.gtc_cancel_grace_s:
+                await self._cancel_gtc(state, reason="signal_none")
+                return state
+            # 宽限期内：暂不撤单，下轮继续观察
+            logger.debug(f"GTC 信号消失但在宽限期内 ({state.age_s:.0f}s < {self.gtc_cancel_grace_s}s)，保留挂单")
+
+        # 4. 方向翻转
+        if signal and signal.direction != state.direction:
+            await self._cancel_gtc(state, reason="direction_flip")
+            return state
+
+        # 5. 超时
+        if state.age_s > self.gtc_max_age_s:
+            if state.size_filled > 0:
+                state.status = "PARTIAL"
+                await self._cancel_gtc(state, reason="timeout_partial")
+                await self._on_gtc_filled(state)
+            else:
+                await self._cancel_gtc(state, reason="timeout")
+            return state
+
+        # 6. 市场即将结算
+        remaining = getattr(market, 'seconds_remaining', 999)
+        if remaining < 30:
+            if state.size_filled > 0:
+                state.status = "PARTIAL"
+                await self._on_gtc_filled(state)
+            await self._cancel_gtc(state, reason="near_settlement")
+            return state
+
+        # 7. FV 漂移 → 改价（撤旧，下轮自动挂新）
+        if signal:
+            current_fv = signal.fair_value_up if state.direction == "UP" else 1.0 - signal.fair_value_up
+            fv_drift = abs(current_fv - state.fair_value_at_create)
+            if fv_drift >= self.gtc_reprice_threshold:
+                logger.info(
+                    f"GTC 改价: FV漂移 {fv_drift:.3f} >= {self.gtc_reprice_threshold} "
+                    f"市场={market_id[:20]}"
+                )
+                await self._cancel_gtc(state, reason="reprice")
+                return None  # 下轮 place_gtc_entry 会重新挂
+
+        return state
+
+    async def _poll_gtc_fill(self, state: GtcOrderState) -> float:
+        """查询 GTC 成交量。Dry-run 基于订单簿模拟，实盘查 API。"""
+        if self.client.dry_run:
+            return self._simulate_gtc_fill(state)
+
+        order_data = await self.client.get_order_status(state.order_id)
+        if order_data is None:
+            return 0.0
+
+        new_filled = float(order_data.get("size_matched") or order_data.get("sizeMatched", 0))
+        delta = new_filled - state.size_filled
+        if delta > 0:
+            state.size_filled = new_filled
+            logger.info(
+                f"GTC 成交更新: +{delta:.0f}份 (总{new_filled:.0f}/{state.size_shares}) "
+                f"limit={state.price:.3f}"
+            )
+        return delta
+
+    def _simulate_gtc_fill(self, state: GtcOrderState) -> float:
+        """
+        Dry-run GTC 成交模拟。
+        如果当前 best_ask <= 挂单价，视为有人愿意以更低价卖 → 成交。
+        """
+        if self.ob_manager is None:
+            return 0.0
+        book = self.ob_manager.get_book(state.token_id)
+        if book is None or not book.asks:
+            return 0.0
+
+        if book.best_ask is not None and book.best_ask <= state.price:
+            available = sum(lvl.size for lvl in book.asks if lvl.price <= state.price)
+            can_fill = min(available, state.size_shares - state.size_filled)
+            if can_fill > 0:
+                state.size_filled += can_fill
+                logger.info(
+                    f"[DRY] GTC 模拟成交: {can_fill:.0f}份 @{state.price:.2f} "
+                    f"(ask={book.best_ask:.2f} <= 挂单价)"
+                )
+                return can_fill
+        return 0.0
+
+    async def _cancel_gtc(self, state: GtcOrderState, reason: str) -> None:
+        """撤销 GTC 挂单。撤单前先查成交，防止丢失已成交的份额。"""
+        if state.status == "LIVE":
+            if state.order_id and not state.order_id.startswith("dry"):
+                await self._poll_gtc_fill(state)  # 更新 size_filled
+                await self.client.cancel_order(state.order_id)
+            state.status = "CANCELLED"
+
+        # 如果撤单时已有部分成交，必须记录到持仓（否则成为幽灵持仓）
+        # 注意：若持仓已被 record_sell 删除（在 sell_cooldown 中），不再重复补录
+        if state.size_filled > 0:
+            existing_pos = self.pos_mgr.get_position(state.market_id)
+            recently_exited = state.market_id in self.pos_mgr._sell_cooldown
+            if not existing_pos and not recently_exited:
+                logger.warning(
+                    f"GTC 撤单前有成交未记录: {state.size_filled:.0f}份 @{state.price:.2f} "
+                    f"→ 补录持仓"
+                )
+                await self._on_gtc_filled(state)
+
+        self._gtc_orders.pop(state.market_id, None)
+        logger.info(
+            f"GTC 撤单: 原因={reason} 市场={state.market_id[:20]} "
+            f"已成交={state.size_filled:.0f}份"
+        )
+
+    async def _on_gtc_filled(self, state: GtcOrderState) -> None:
+        """GTC 成交后记录持仓。防止重复调用导致份额翻倍。"""
+        filled = state.size_filled
+        if filled <= 0:
+            return
+        existing = self.pos_mgr.get_position(state.market_id)
+        if existing and existing.shares >= filled * 0.99:
+            logger.info(
+                f"GTC 成交已记录（{existing.shares:.2f}份），跳过重复 "
+                f"市场={state.market_id[:20]}"
+            )
+            return
+
+        # 先用 limit price 记账，再异步获取 VWAP 覆盖
+        record_price = state.price
+        self.pos_mgr.record_fill(
+            market_id=state.market_id,
+            token_id=state.token_id,
+            direction=state.direction,
+            shares=filled,
+            fill_price=record_price,
+            slug=state.slug,
+        )
+        self._active_orders[state.market_id] = ActiveOrder(
+            order_id=state.order_id,
+            market_id=state.market_id,
+            token_id=state.token_id,
+            side="BUY",
+            price=state.price,
+            size=filled,
+            direction=state.direction,
+            signal_score=state.signal_score,
+            slug=state.slug,
+        )
+        logger.info(
+            f"GTC 入场记录: {state.direction} {filled:.0f}份 "
+            f"limit={state.price:.3f} 记账={record_price:.3f} "
+            f"成本=${filled * record_price:.2f}（VWAP 补录中）"
+        )
+
+        # 异步获取 VWAP，完成后更新持仓均价
+        if not self.client.dry_run and state.order_id and not state.order_id.startswith("dry"):
+            order_id = state.order_id
+            market_id = state.market_id
+            pos_mgr = self.pos_mgr
+            client = self.client
+
+            async def _update_vwap():
+                vwap = await client.get_trades_vwap(order_id)
+                if vwap > 0:
+                    pos = pos_mgr.get_position(market_id)
+                    if pos is not None and pos.shares > 0:
+                        pos.avg_price = vwap
+                        logger.info(
+                            f"GTC VWAP 更新: 市场={market_id[:20]} "
+                            f"limit={record_price:.3f} → VWAP={vwap:.3f}"
+                        )
+
+            import asyncio as _asyncio
+            try:
+                loop = _asyncio.get_running_loop()
+                loop.create_task(_update_vwap())
+            except RuntimeError:
+                pass
+
+    def get_gtc_order(self, market_id: str) -> Optional[GtcOrderState]:
+        return self._gtc_orders.get(market_id)
