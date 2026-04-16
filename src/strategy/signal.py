@@ -127,6 +127,13 @@ class SignalAggregator:
         # 最低置信度（v7: 从0.60降到0.35 — 实测conf 0.30-0.40段胜率64.3%，正期望）
         self.min_confidence = strat.get("min_confidence", 0.35)
 
+        # v8: 趋势感知过滤（防止逆势入场）
+        trend_cfg = strat.get("trend_filter", {})
+        self.trend_filter_enabled = trend_cfg.get("enabled", True)
+        self.trend_lookback_s: list[float] = trend_cfg.get("lookback_s", [300, 600])
+        self.trend_min_pct = trend_cfg.get("min_trend_pct", 0.05)
+        self.counter_trend_edge_mult = trend_cfg.get("counter_trend_edge_mult", 1.8)
+
         # ====== v4 新增策略 ======
         # S3: Markov-MC 路径模拟器
         self.markov_estimator = MarkovMCEstimator(config)
@@ -810,6 +817,33 @@ class SignalAggregator:
                     )
                     action = "NONE"
                     direction = "NONE"
+
+        # ====== v8: 趋势感知过滤（防逆势入场）======
+        # 若 BTC 在过去多个时间窗口持续单向运动，逆势信号需要更高 edge 才放行。
+        # 动机：持续下跌时的短期反弹会触发 UP 信号，但大概率是假弹。
+        if action == "BUY" and self.trend_filter_enabled:
+            chg_list = [btc_feed.price_change_pct(s) for s in self.trend_lookback_s]
+            chg_valid = [c for c in chg_list if c is not None]
+            if len(chg_valid) >= 2:
+                trending_down = all(c < -self.trend_min_pct for c in chg_valid)
+                trending_up = all(c > self.trend_min_pct for c in chg_valid)
+                counter_trend = (direction == "UP" and trending_down) or (direction == "DOWN" and trending_up)
+                if counter_trend:
+                    required_edge = effective_min_edge * self.counter_trend_edge_mult
+                    trend_dir = "DOWN" if trending_down else "UP"
+                    chg_str = " ".join(f"{s:.0f}s:{c:+.3f}%" for s, c in zip(self.trend_lookback_s, chg_valid))
+                    if abs_edge < required_edge:
+                        logger.info(
+                            f"趋势感知拦截(逆{trend_dir}势): {direction} {chg_str} "
+                            f"edge={abs_edge:.4f} < 需要={required_edge:.4f} 市场={market.market_id[:16]}"
+                        )
+                        action = "NONE"
+                        direction = "NONE"
+                    else:
+                        logger.info(
+                            f"趋势感知(逆{trend_dir}势高edge放行): {direction} {chg_str} "
+                            f"edge={abs_edge:.4f} >= 门槛={required_edge:.4f} 市场={market.market_id[:16]}"
+                        )
 
         # ====== Kelly 仓位 ======
         kelly_size = 0.0
