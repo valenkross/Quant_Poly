@@ -68,7 +68,11 @@ strategy:
   fv_min: 0.05                  # FV 下限
   fv_max: 0.95                  # FV 上限
   market_consensus_threshold: 0.58  # 市场一致性门槛：mid > 58% 时禁止逆向交易（更尊重市场定价）
-  min_confidence: 0.35              # 最低置信度（v7: 从0.60降到0.35 — 实测conf 0.30-0.40段胜率64.3%，正期望）
+  min_confidence: 0.70              # 最低置信度（v9: 0.35→0.70 — 实测conf<0.40段准确率60%，conf>0.70段69-78%）
+
+  # v9: 窗口内 mid 漂移封锁（防止全错窗口连续入场同方向错误信号）
+  # 根因：BTC短暂位移触发信号，Polymarket mid随后纠偏，但模型仍持续同方向出信号
+  mid_drift_threshold: 0.12         # mid_up 从首次信号时漂移超过此值且方向相反 → 封锁本窗口后续信号
 
   # v8: 趋势感知过滤（防止逆势入场 — 根因：持续单向行情中短期反弹触发错误信号）
   trend_filter:

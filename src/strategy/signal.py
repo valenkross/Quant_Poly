@@ -124,8 +124,12 @@ class SignalAggregator:
         self.fv_max = strat.get("fv_max", 0.95)           # FV 上限
         # 市场一致性门槛：mid > 此值视为市场强方向信号
         self.market_consensus_threshold = strat.get("market_consensus_threshold", 0.65)
-        # 最低置信度（v7: 从0.60降到0.35 — 实测conf 0.30-0.40段胜率64.3%，正期望）
-        self.min_confidence = strat.get("min_confidence", 0.35)
+        # 最低置信度（v9: 0.35→0.70 — conf<0.40段准确率60%，conf>0.70段69-78%）
+        self.min_confidence = strat.get("min_confidence", 0.70)
+
+        # v9: 窗口内 mid 漂移封锁
+        self.mid_drift_threshold = strat.get("mid_drift_threshold", 0.12)
+        self._window_mid_anchor: dict[str, float] = {}  # market_id → 首次信号时的 mid_up
 
         # v8: 趋势感知过滤（防止逆势入场）
         trend_cfg = strat.get("trend_filter", {})
@@ -785,7 +789,7 @@ class SignalAggregator:
                 confidence *= cl_conf_mult
 
         # ====== 最低置信度过滤 ======
-        # v7: 降至 0.35（conf 0.30-0.40 段实测胜率 64.3%，正期望）
+        # v9: 0.35→0.70（conf<0.40段实测准确率60%，conf>0.70段69-78%）
         min_confidence = self.min_confidence
         if action == "BUY" and confidence < min_confidence:
             logger.info(
@@ -794,6 +798,28 @@ class SignalAggregator:
             )
             action = "NONE"
             direction = "NONE"
+
+        # ====== v9: 窗口内 mid 漂移封锁 ======
+        # 根因：BTC短暂位移触发信号后，市场 mid 已向反方向纠偏，
+        # 说明市场正在修正，但模型仍持续出同方向错误信号（全错窗口场景）。
+        if action == "BUY":
+            anchor = self._window_mid_anchor.get(market.market_id)
+            if anchor is None:
+                # 本窗口首次信号 → 记录 mid 锚点，放行
+                self._window_mid_anchor[market.market_id] = market_mid_up
+            else:
+                drift = market_mid_up - anchor
+                against_up   = direction == "UP"   and drift < -self.mid_drift_threshold
+                against_down = direction == "DOWN"  and drift >  self.mid_drift_threshold
+                if against_up or against_down:
+                    drift_desc = "下行纠偏" if against_up else "上行纠偏"
+                    logger.info(
+                        f"mid漂移封锁({drift_desc}): {direction} "
+                        f"锚点={anchor:.3f} 当前={market_mid_up:.3f} 漂移={drift:+.3f} "
+                        f"阈值=±{self.mid_drift_threshold} 市场={market.market_id[:16]}"
+                    )
+                    action = "NONE"
+                    direction = "NONE"
 
         # ====== 市场共识过滤 ======
         # 实盘统计（13笔）：信号方向与 Polymarket mid 相反时：
