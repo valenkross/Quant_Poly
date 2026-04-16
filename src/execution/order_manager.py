@@ -101,6 +101,7 @@ class OrderManager:
         # GTC Maker 入场
         self.entry_mode = config["execution"].get("entry_mode", "fak")
         self.fak_edge_threshold = config["execution"].get("fak_edge_threshold", 0.15)  # 高 edge → 强制 FAK
+        self.fak_retry_slippage = config["execution"].get("fak_retry_slippage", 0.08)  # FAK空书重试最大追价
         self.gtc_edge_buffer = config["execution"].get("gtc_edge_buffer", 0.03)
         self.gtc_max_age_s = config["execution"].get("gtc_max_age_s", 60)
         self.gtc_reprice_threshold = config["execution"].get("gtc_reprice_threshold", 0.03)
@@ -287,19 +288,71 @@ class OrderManager:
                 )
             return order
 
-        # FAK 失败 → 降级 GTC（书单侧清空时挂单等待做市商回流）
-        # 典型场景: BTC 急涨时 Polymarket ask 侧被做市商全量撤走，FAK 无法撮合
+        # FAK 失败 → 放宽价格重试 FAK（不降级 GTC）
+        # 根因：GTC 在 FV-0.03 处成交，价格过高 edge 极小，且成交时机滞后（可能已逆转）。
+        # 新策略：以信号 ask + fak_retry_slippage 重试 FAK，同时确保仍有足够 edge。
         if not self.client.dry_run and not self.pos_mgr.is_settled(market_id) and not existing_pos:
             fv = signal.fair_value_up if signal.direction == "UP" else (1.0 - signal.fair_value_up)
-            # 挂在 fv - gtc_edge_buffer（比 ask+1tick 更激进，能在做市商回流时成交）
-            fb_price = round((fv - self.gtc_edge_buffer) / self.price_tick) * self.price_tick
-            fb_price = max(0.01, min(fb_price, self.max_entry_price))
-            if fb_price < fv and fb_price >= 0.01 and market_id not in self._gtc_orders:
+            signal_ask = signal.ask_up if signal.direction == "UP" else signal.ask_dn
+            # 重试价 = 信号ask + 最大追价幅度，但不超过 FV - 10c（保留有意义的 edge）
+            retry_price = signal_ask + self.fak_retry_slippage
+            retry_price = min(retry_price, fv - 0.10, self.max_entry_price)
+            retry_price = round(retry_price / self.price_tick) * self.price_tick
+            if retry_price > signal_ask and retry_price >= 0.01:
+                token_id = market.token_id_up if signal.direction == "UP" else market.token_id_down
+                retry_shares = int(size_usdc / retry_price)
+                if retry_shares >= MIN_SHARES:
+                    logger.info(
+                        f"FAK空书→放宽重试: {signal.direction} 信号ask={signal_ask:.2f} "
+                        f"→ 重试@{retry_price:.2f} FV={fv:.3f} edge={fv - retry_price:.3f} "
+                        f"市场={market_id[:20]}"
+                    )
+                    result2 = await self.client.place_limit_order(
+                        token_id=token_id,
+                        side="BUY",
+                        price=retry_price,
+                        size=retry_shares,
+                    )
+                    if result2:
+                        filled_shares = result2.size_matched if result2.size_matched > 0 else retry_shares
+                        actual_fill = result2.avg_fill_price if result2.avg_fill_price > 0 else retry_price
+                        market_slug = getattr(market, 'slug', '') or ''
+                        order = ActiveOrder(
+                            order_id=result2.order_id,
+                            market_id=market_id,
+                            token_id=token_id,
+                            side="BUY",
+                            price=actual_fill,
+                            size=filled_shares,
+                            direction=signal.direction,
+                            signal_score=signal.combined_score,
+                            slug=market_slug,
+                        )
+                        self._active_orders[market_id] = order
+                        self.pos_mgr.record_fill(
+                            market_id=market_id,
+                            token_id=token_id,
+                            direction=signal.direction,
+                            shares=filled_shares,
+                            fill_price=actual_fill,
+                            slug=market_slug,
+                        )
+                        return order
+                    else:
+                        logger.info(
+                            f"FAK重试也失败，放弃入场: {signal.direction} @{retry_price:.2f} "
+                            f"市场={market_id[:20]}"
+                        )
+                else:
+                    logger.info(
+                        f"FAK重试价格过高份额不足，放弃: retry={retry_price:.2f} shares={retry_shares} "
+                        f"市场={market_id[:20]}"
+                    )
+            else:
                 logger.info(
-                    f"FAK空书→GTC降级: {signal.direction} @{fb_price:.2f} FV={fv:.3f} "
+                    f"FAK重试价格无效（ask={signal_ask:.2f} FV={fv:.3f}），放弃入场 "
                     f"市场={market_id[:20]}"
                 )
-                await self.place_gtc_entry(signal, market, size_usdc, price_override=fb_price)
 
         return None
 
