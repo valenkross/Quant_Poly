@@ -786,6 +786,29 @@ class SignalAggregator:
             action = "NONE"
             direction = "NONE"
 
+        # ====== 市场共识过滤 ======
+        # 实盘统计（13笔）：信号方向与 Polymarket mid 相反时：
+        #   lag 反向: 0胜/3负 (0%) → 直接拦截
+        #   mean_reversion 反向低edge: 0胜/1负 → 拦截
+        #   mean_reversion 反向高edge(>2.5×): 1胜/0负 → 放行（市场定价错误时高确信反向有效）
+        if action == "BUY":
+            _btc_chg_30s = btc_feed.price_change_pct(30) or 0.0
+            _is_lag_signal = abs(_btc_chg_30s) > 0.02
+            _mid_opposes = (
+                (direction == "UP" and market_mid_up < 0.50) or
+                (direction == "DOWN" and market_mid_up > 0.50)
+            )
+            if _mid_opposes:
+                _consensus_edge_threshold = float("inf") if _is_lag_signal else effective_min_edge * 2.5
+                if abs_edge < _consensus_edge_threshold:
+                    logger.info(
+                        f"共识过滤({'lag反向拦截' if _is_lag_signal else 'mr反向低edge'}): "
+                        f"{direction} mid={market_mid_up:.3f} edge={abs_edge:.4f} "
+                        f"阈值={_consensus_edge_threshold:.4f} 市场={market.market_id[:16]}"
+                    )
+                    action = "NONE"
+                    direction = "NONE"
+
         # ====== Kelly 仓位 ======
         kelly_size = 0.0
         target_price = 0.0
@@ -803,8 +826,8 @@ class SignalAggregator:
                 # Kelly 建议金额过小 → 使用最低下单金额（信号已通过所有过滤）
                 kelly_size = self.min_order_usdc
 
-            # 判断策略类型
-            btc_chg = btc_feed.price_change_pct(30) or 0.0
+            # 判断策略类型（复用已计算的 btc_chg）
+            btc_chg = _btc_chg_30s if action == "BUY" else (btc_feed.price_change_pct(30) or 0.0)
             if abs(btc_chg) > 0.02:
                 strategy = "lag"  # BTC 大幅波动 → 延迟套利
             else:
