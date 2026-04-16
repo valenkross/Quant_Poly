@@ -113,7 +113,7 @@ execution:
   refresh_threshold: 0.02 # 当公允价值偏移超过此值时刷新挂单
   max_entry_price: 0.95   # 入场价上限（ask+tick 吃单式挂单，允许高概率市场入场）
   loop_interval_s: 3      # 主交易循环间隔（秒）
-  dry_run: false          # 实盘模式
+  dry_run: true           # Dry-run 验证模式
   min_order_usdc: 5.0     # Kelly 计算后的最低下单金额
   sell_cooldown_s: 15     # 卖出后冷却期（秒），防止振荡交易，冷却后允许同市场重入
 
@@ -163,4 +163,51 @@ markets:
 
 logging:
   trade_log: "logs/trades.csv"
+  model_performance: "logs/model_performance.jsonl"
   level: "INFO"
+
+# 信号模型框架（多模型并行架构）
+signal_models:
+  ensemble_min_agree: 1      # 至少 N 个模型方向一致才出信号
+
+  # M0: 微结构模型（现有逻辑，由 strategy.microstructure.enabled 控制）
+  microstructure:
+    weight: 1.0              # 当前唯一主模型，全权重
+
+  # M1: Chainlink 结算价预测（晚窗口专用）
+  chainlink:
+    enabled: false           # Sprint 2 完成验证后开启
+    weight: 1.2              # 高权重：机制性信号，可信度高
+    active_window_s: 90      # 仅最后 90s 激活
+    min_cl_delta: 100.0      # Chainlink 与开盘价差 > $100 才信任
+    min_cl_age_s: 15.0       # Chainlink > 15s 未更新（等待下次更新）
+    cl_delta_scale: 500.0    # edge 映射满分对应 $500 滞后
+    min_edge: 0.05           # 最小有效 edge
+
+  # M2: OBI 强信号跟随（Sprint 3）
+  obi:
+    enabled: false
+    weight: 0.8
+    min_obi_strength: 0.65
+
+  # M3: 实时 vol 校准对数正态（Sprint 4）
+  vol_stat:
+    enabled: false
+    weight: 0.6
+    vol_window_s: 300
+
+  # M4: 位移锁定（Sprint 5）
+  displacement:
+    enabled: false
+    weight: 0.5
+    active_window_s: 90
+
+  # M5: 跨市场相对价值（Sprint 6）
+  cross_market:
+    enabled: false
+    weight: 0.4
+
+  # M6: 贝叶斯序列更新（Sprint 6）
+  bayesian:
+    enabled: false
+    weight: 0.3
