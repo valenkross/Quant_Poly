@@ -124,6 +124,8 @@ class SignalAggregator:
         self.fv_max = strat.get("fv_max", 0.95)           # FV 上限
         # 市场一致性门槛：mid > 此值视为市场强方向信号
         self.market_consensus_threshold = strat.get("market_consensus_threshold", 0.65)
+        # 最低置信度（v7: 从0.60降到0.35 — 实测conf 0.30-0.40段胜率64.3%，正期望）
+        self.min_confidence = strat.get("min_confidence", 0.35)
 
         # ====== v4 新增策略 ======
         # S3: Markov-MC 路径模拟器
@@ -776,8 +778,8 @@ class SignalAggregator:
                 confidence *= cl_conf_mult
 
         # ====== 最低置信度过滤 ======
-        # v4: conf < 0.60 的信号在 CL 偏差面前不可靠（实盘 conf=0.51 导致亏损）
-        min_confidence = 0.60
+        # v7: 降至 0.35（conf 0.30-0.40 段实测胜率 64.3%，正期望）
+        min_confidence = self.min_confidence
         if action == "BUY" and confidence < min_confidence:
             logger.info(
                 f"置信度不足: {direction} conf={confidence:.2f} < {min_confidence} "
