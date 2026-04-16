@@ -68,6 +68,8 @@ STATE_CONFIRMING = "CONFIRMING"   # 等待二次确认
 STATE_TRADING = "TRADING"         # 实盘交易中
 STATE_STOPPED = "STOPPED"         # 紧急停止后（可恢复）
 
+ACTIVE_WINDOW_CL = 90  # Chainlink 模型激活窗口（秒）
+
 
 class TradingEngine:
     """
@@ -97,11 +99,17 @@ class TradingEngine:
         self.signal_agg = SignalAggregator(config)
         self.arb_detector = ArbitrageDetector(config)
 
-        # Chainlink 链上喂价（狙击防御）
+        # Chainlink 链上喂价（狙击防御 + 信号模型）
         defense_cfg = config.get("strategy", {}).get("sniper_defense", {})
         cl_poll = defense_cfg.get("chainlink_poll_interval_s", 10)
         self.chainlink_feed = ChainlinkFeed(config, poll_interval_s=cl_poll)
         self.signal_agg.set_chainlink_feed(self.chainlink_feed)
+
+        # 模型注册中心（多模型并行架构）
+        from src.strategy.model_registry import ModelRegistry
+        self.model_registry = ModelRegistry(config)
+        self.model_registry.set_chainlink_feed(self.chainlink_feed)
+
         self.dashboard = Dashboard(
             self.btc_feed, self.pos_mgr, self.order_mgr, self.dry_run
         )
@@ -575,6 +583,52 @@ class TradingEngine:
             if sig is None:
                 continue
             self._signals[market.market_id] = sig
+
+            # ====== Chainlink 模型信号（晚窗口覆盖）======
+            time_remaining = market.seconds_remaining
+            if time_remaining <= ACTIVE_WINDOW_CL:
+                book_up = self.ob_manager.get_book(market.token_id_up)
+                mid_up = book_up.mid_price if (book_up and book_up.mid_price) else 0.5
+                # 构建模型所需的轻量市场视图
+                from types import SimpleNamespace
+                market_view = SimpleNamespace(
+                    market_id=market.market_id,
+                    start_price=market.start_price,
+                    time_remaining_s=time_remaining,
+                    mid_up=mid_up,
+                )
+                cl_signals = self.model_registry.compute_all(market_view, self.btc_feed, self.ob_manager)
+                cl_sig = cl_signals.get("chainlink")
+                if cl_sig and cl_sig.is_active:
+                    self.model_registry.record_signal(cl_sig, market.market_id)
+                    logger.info(
+                        f"[ChainlinkModel] {cl_sig.direction} edge={cl_sig.edge:.4f} "
+                        f"conf={cl_sig.confidence:.2f} T={time_remaining:.0f}s 市场={market.market_id}"
+                    )
+                    # Chainlink 信号与主信号方向一致或主信号无效时：采用 Chainlink 方向
+                    if sig.action != "BUY" or sig.direction != cl_sig.direction:
+                        if sig.action != "BUY":
+                            # 主信号无入场，Chainlink 补充
+                            sig.action = "BUY"
+                            sig.direction = cl_sig.direction
+                            sig.edge = cl_sig.edge
+                            sig.fair_value_up = cl_sig.fair_value_up
+                            sig.strategy = "chainlink"
+                            logger.info(
+                                f"[ChainlinkModel] 补充入场信号 {cl_sig.direction} "
+                                f"edge={cl_sig.edge:.4f} 市场={market.market_id}"
+                            )
+                        else:
+                            # 方向冲突：Chainlink 优先（更高 alpha），记录冲突
+                            logger.warning(
+                                f"[ChainlinkModel] 方向冲突: 主信号={sig.direction} "
+                                f"CL={cl_sig.direction} → 采用 CL 方向 市场={market.market_id}"
+                            )
+                            sig.direction = cl_sig.direction
+                            sig.edge = cl_sig.edge
+                            sig.fair_value_up = cl_sig.fair_value_up
+                            sig.strategy = "chainlink_override"
+                    self._signals[market.market_id] = sig
 
             # ====== 阶段 2.5：GTC 生命周期管理（每轮检查已挂 GTC 单）======
             if self.order_mgr.entry_mode == "gtc" and can_trade:

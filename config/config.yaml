@@ -176,12 +176,12 @@ signal_models:
 
   # M1: Chainlink 结算价预测（晚窗口专用）
   chainlink:
-    enabled: false           # Sprint 2 完成验证后开启
+    enabled: true            # 验证准确率 96%，+44.4pp alpha
     weight: 1.2              # 高权重：机制性信号，可信度高
     active_window_s: 90      # 仅最后 90s 激活
-    min_cl_delta: 100.0      # Chainlink 与开盘价差 > $100 才信任
-    min_cl_age_s: 15.0       # Chainlink > 15s 未更新（等待下次更新）
-    cl_delta_scale: 500.0    # edge 映射满分对应 $500 滞后
+    min_cl_disp: 50.0        # CL 相对开盘价位移 > $50 才信任（layer1）
+    cl_disp_scale: 300.0     # edge 映射满分对应 $300 位移
+    min_cl_age_s: 15.0       # CL > 15s 未更新时 layer2 置信度高
     min_edge: 0.05           # 最小有效 edge
 
   # M2: OBI 强信号跟随（Sprint 3）
