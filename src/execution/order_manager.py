@@ -287,6 +287,20 @@ class OrderManager:
                 )
             return order
 
+        # FAK 失败 → 降级 GTC（书单侧清空时挂单等待做市商回流）
+        # 典型场景: BTC 急涨时 Polymarket ask 侧被做市商全量撤走，FAK 无法撮合
+        if not self.client.dry_run and not self.pos_mgr.is_settled(market_id) and not existing_pos:
+            fv = signal.fair_value_up if signal.direction == "UP" else (1.0 - signal.fair_value_up)
+            # 挂在 fv - gtc_edge_buffer（比 ask+1tick 更激进，能在做市商回流时成交）
+            fb_price = round((fv - self.gtc_edge_buffer) / self.price_tick) * self.price_tick
+            fb_price = max(0.01, min(fb_price, self.max_entry_price))
+            if fb_price < fv and fb_price >= 0.01 and market_id not in self._gtc_orders:
+                logger.info(
+                    f"FAK空书→GTC降级: {signal.direction} @{fb_price:.2f} FV={fv:.3f} "
+                    f"市场={market_id[:20]}"
+                )
+                await self.place_gtc_entry(signal, market, size_usdc, price_override=fb_price)
+
         return None
 
     async def cancel_market_orders(self, market_id: str) -> None:
@@ -851,8 +865,11 @@ class OrderManager:
         signal: Signal,
         market,
         allowed_size_usdc: float,
+        price_override: Optional[float] = None,
     ) -> Optional[GtcOrderState]:
-        """以 GTC 限价单入场。不追价，挂单等成交。"""
+        """以 GTC 限价单入场。不追价，挂单等成交。
+        price_override: 若指定，直接使用此价格（FAK 降级场景用 fv-buffer 替代 ask+1tick）。
+        """
         market_id = signal.market_id
 
         if self.pos_mgr.is_settled(market_id):
@@ -877,8 +894,12 @@ class OrderManager:
         # 确定 token
         token_id = market.token_id_up if signal.direction == "UP" else market.token_id_down
 
-        # 计算挂单价
-        gtc_price = self._calc_gtc_price(signal, token_id)
+        # 计算挂单价（price_override 优先，用于 FAK 降级场景）
+        if price_override is not None:
+            gtc_price = round(price_override / self.price_tick) * self.price_tick
+            gtc_price = max(0.01, min(gtc_price, self.max_entry_price))
+        else:
+            gtc_price = self._calc_gtc_price(signal, token_id)
         if gtc_price is None:
             return None
 
