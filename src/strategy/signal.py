@@ -726,6 +726,7 @@ class SignalAggregator:
                 f"ask_up={ask_up:.3f} ask_dn={ask_down:.3f} "
                 f"edge_up={edge_up:.4f} edge_dn={edge_down:.4f} abs={abs_edge:.4f} "
                 f"min_edge={effective_min_edge:.4f} "
+                f"obi={obi_raw:.3f} "
                 f"disp={btc_displacement_pct:.4f}% start=${start_price:,.2f} "
                 f"BTC=${current_price:,.2f}({'CL' if current_price != exchange_price else 'EX'}) vol={vol}"
             )

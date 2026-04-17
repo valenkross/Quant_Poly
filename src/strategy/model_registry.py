@@ -43,10 +43,12 @@ class ModelRegistry:
         """按配置加载所有模型"""
         from src.strategy.models.microstructure_model import MicrostructureModel
         from src.strategy.models.chainlink_model import ChainlinkModel
+        from src.strategy.models.obi_model import OBIModel
 
         candidates = {
             "microstructure": MicrostructureModel,
             "chainlink": ChainlinkModel,
+            "obi": OBIModel,
         }
 
         for name, cls in candidates.items():

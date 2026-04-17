@@ -584,21 +584,37 @@ class TradingEngine:
                 continue
             self._signals[market.market_id] = sig
 
-            # ====== Chainlink 模型信号（晚窗口覆盖）======
+            # ====== 模型信号层（Chainlink 晚窗口 + OBI 早中窗口）======
             time_remaining = market.seconds_remaining
+            book_up = self.ob_manager.get_book(market.token_id_up)
+            mid_up = book_up.mid_price if (book_up and book_up.mid_price) else 0.5
+            from types import SimpleNamespace
+            market_view = SimpleNamespace(
+                market_id=market.market_id,
+                start_price=market.start_price,
+                time_remaining_s=time_remaining,
+                mid_up=mid_up,
+                token_id_up=market.token_id_up,
+                token_id_dn=market.token_id_down,
+                seconds_remaining=time_remaining,
+            )
+            model_signals = self.model_registry.compute_all(market_view, self.btc_feed, self.ob_manager)
+
+            # OBI 模型（早/中窗口：T>90s）
+            obi_sig = model_signals.get("obi")
+            if obi_sig and obi_sig.is_active and time_remaining > ACTIVE_WINDOW_CL:
+                self.model_registry.record_signal(obi_sig, market.market_id)
+                if sig.action != "BUY":
+                    sig.action = "BUY"
+                    sig.direction = obi_sig.direction
+                    sig.edge = obi_sig.edge
+                    sig.fair_value_up = obi_sig.fair_value_up
+                    sig.strategy = "obi"
+                    self._signals[market.market_id] = sig
+
+            # Chainlink 模型（晚窗口：T<=90s）
             if time_remaining <= ACTIVE_WINDOW_CL:
-                book_up = self.ob_manager.get_book(market.token_id_up)
-                mid_up = book_up.mid_price if (book_up and book_up.mid_price) else 0.5
-                # 构建模型所需的轻量市场视图
-                from types import SimpleNamespace
-                market_view = SimpleNamespace(
-                    market_id=market.market_id,
-                    start_price=market.start_price,
-                    time_remaining_s=time_remaining,
-                    mid_up=mid_up,
-                )
-                cl_signals = self.model_registry.compute_all(market_view, self.btc_feed, self.ob_manager)
-                cl_sig = cl_signals.get("chainlink")
+                cl_sig = model_signals.get("chainlink")
                 if cl_sig and cl_sig.is_active:
                     self.model_registry.record_signal(cl_sig, market.market_id)
                     logger.info(
