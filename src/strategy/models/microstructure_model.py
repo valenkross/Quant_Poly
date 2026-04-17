@@ -35,35 +35,44 @@ class MicrostructureModel(BaseSignalModel):
         if not self.is_ready(market, btc_feed, orderbook):
             return self.none_signal("disabled or no btc_feed")
 
-        # 获取 OBI
+        current_price = btc_feed.get_price()
+        if not current_price:
+            return self.none_signal("no btc price")
+
+        mid_up = getattr(market, "mid_up", 0.5)
+        time_remaining = getattr(market, "time_remaining_s", getattr(market, "seconds_remaining", 60))
+
+        # 微结构引擎计算，返回 (fair_value_up, edge, features)
+        fv_up, edge, features = self.engine.compute_signal(
+            current_price=current_price,
+            start_price=market.start_price,
+            time_remaining_s=time_remaining,
+            btc_feed=btc_feed,
+            market_mid_up=mid_up,
+        )
+
+        # edge=0 表示数据不足或特征不一致
+        if abs(edge) < 1e-6:
+            return self.none_signal(f"consensus={features.consensus}")
+
+        direction = "UP" if edge > 0 else "DOWN"
+
+        # OBI 辅助权重调整（不改变方向，只影响 edge 幅度）
         obi_raw = 0.0
         if orderbook:
             up_id = getattr(market, "token_id_up", None)
             dn_id = getattr(market, "token_id_dn", getattr(market, "token_id_down", None))
             if up_id and dn_id:
                 obi_raw = self.obi_signal.compute(up_id, dn_id, orderbook)
-
-        # 微结构引擎计算
-        result = self.engine.compute(
-            btc_feed=btc_feed,
-            start_price=market.start_price,
-            market_mid_up=market.mid_up if hasattr(market, "mid_up") else 0.5,
-            obi_raw=obi_raw,
-        )
-        if result is None:
-            return self.none_signal("engine returned None")
-
-        p_up, edge, direction, features = result
-
-        if direction == "NONE":
-            return self.none_signal(f"consensus={features.consensus}")
+        obi_aligned = obi_raw if direction == "UP" else -obi_raw
+        combined_edge = abs(edge) * self.micro_weight + abs(obi_aligned) * 0.1 * self.obi_weight
 
         return ModelSignal(
             model_name=self.name,
             direction=direction,
-            edge=abs(edge),
-            confidence=features.consensus / 6.0,  # 6个特征归一化
-            fair_value_up=p_up,
+            edge=combined_edge,
+            confidence=min(features.consensus / 6.0, 1.0),
+            fair_value_up=fv_up,
             metadata={
                 "momentum": features.momentum,
                 "vol_ratio": features.vol_ratio,
