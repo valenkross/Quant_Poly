@@ -187,7 +187,8 @@ class ModelRegistry:
         # 追加到 JSON Lines 格式
         try:
             os.makedirs(os.path.dirname(self._perf_path), exist_ok=True)
-            with open(self._perf_path.replace(".json", ".jsonl"), "a", encoding="utf-8") as f:
+            perf_path = self._perf_path if self._perf_path.endswith(".jsonl") else self._perf_path.replace(".json", ".jsonl")
+            with open(perf_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(record) + "\n")
         except Exception as e:
             logger.debug(f"[ModelRegistry] 记录性能数据失败: {e}")
@@ -213,7 +214,7 @@ class ModelRegistry:
             market_id: 市场 ID
             outcome:   "UP" / "DOWN"（真实结算方向）
         """
-        perf_path = self._perf_path.replace(".json", ".jsonl")
+        perf_path = self._perf_path if self._perf_path.endswith(".jsonl") else self._perf_path.replace(".json", ".jsonl")
         if not os.path.exists(perf_path):
             return
         try:
