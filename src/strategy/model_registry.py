@@ -46,6 +46,8 @@ class ModelRegistry:
         from src.strategy.models.obi_model import OBIModel
         from src.strategy.models.vol_stat_model import VolStatModel
         from src.strategy.models.displacement_model import DisplacementModel
+        from src.strategy.models.cross_market_model import CrossMarketModel
+        from src.strategy.models.bayesian_model import BayesianModel
 
         candidates = {
             "microstructure": MicrostructureModel,
@@ -53,6 +55,8 @@ class ModelRegistry:
             "obi": OBIModel,
             "vol_stat": VolStatModel,
             "displacement": DisplacementModel,
+            "cross_market": CrossMarketModel,
+            "bayesian": BayesianModel,
         }
 
         for name, cls in candidates.items():

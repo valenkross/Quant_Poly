@@ -16,6 +16,7 @@ Polymarket 使用 Chainlink BTC/USD 喂价进行结算，
 import asyncio
 import logging
 import time
+from collections import deque
 from typing import Optional
 
 logger = logging.getLogger(__name__)
@@ -69,6 +70,7 @@ class ChainlinkFeed:
         self._current_price: Optional[float] = None
         self._last_updated: float = 0.0     # 链上更新时间戳
         self._last_fetched: float = 0.0     # 本地拉取时间
+        self._price_history: deque = deque(maxlen=20)  # 最近 20 次价格（供 BayesianModel 使用）
         self._running = False
         self._task: Optional[asyncio.Task] = None
         self._w3 = None
@@ -156,6 +158,7 @@ class ChainlinkFeed:
                     self._current_price = price
                     self._last_updated = updated_at
                     self._last_fetched = time.time()
+                    self._price_history.append(price)
                     logger.debug(
                         f"Chainlink BTC/USD: ${price:,.2f} "
                         f"(链上更新: {int(time.time() - updated_at)}s 前)"

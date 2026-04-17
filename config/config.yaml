@@ -215,10 +215,22 @@ signal_models:
 
   # M5: 跨市场相对价值（Sprint 6）
   cross_market:
-    enabled: false
+    enabled: false            # 需要同时订阅 5min + 15min 市场才有效，开启前先在 markets 中启用 btc_15min
     weight: 0.4
+    min_divergence: 0.08      # current_mid 与 sibling_mid 偏离 > 8c 才出信号
+    correction_factor: 0.6   # 假设 60% 的偏离会纠偏
+    min_edge: 0.04
+    max_active_window_s: 240  # 最后 4min 内激活（更早 sibling_mid 不稳定）
+    min_active_window_s: 30   # 最后 30s 让 Chainlink 负责
+    min_sibling_remaining_s: 120  # sibling 市场自身剩余时间 > 120s 才可信
 
   # M6: 贝叶斯序列更新（Sprint 6）
   bayesian:
-    enabled: false
-    weight: 0.3
+    enabled: false            # 需要 ChainlinkFeed 积累足够历史（运行 30min+ 后可开启）
+    weight: 0.5               # 序列更新比单点信号更稳健，权重略高
+    min_cl_updates: 2         # 至少 2 次有效 CL 价格更新
+    max_cl_history: 8         # 最多回溯 8 次更新（~4min）
+    min_posterior: 0.72       # 后验 P(UP or DOWN) > 72% 才出信号
+    min_edge: 0.05
+    max_active_window_s: 240
+    min_active_window_s: 15

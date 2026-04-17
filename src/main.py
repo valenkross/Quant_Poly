@@ -598,6 +598,25 @@ class TradingEngine:
                 token_id_dn=market.token_id_down,
                 seconds_remaining=time_remaining,
             )
+            # 注入跨市场兄弟市场数据（M5 CrossMarketModel 需要）
+            sibling_mid_up = None
+            sibling_remaining_s = None
+            sibling_interval = None
+            for m2 in self._active_markets:
+                if m2.market_id == market.market_id:
+                    continue
+                # 兄弟市场：同类 BTC 市场但 interval 不同
+                if m2.interval_minutes != market.interval_minutes:
+                    book_s = self.ob_manager.get_book(m2.token_id_up)
+                    if book_s and book_s.mid_price:
+                        sibling_mid_up = book_s.mid_price
+                        sibling_remaining_s = m2.seconds_remaining
+                        sibling_interval = m2.interval_minutes
+                        break
+            market_view.sibling_mid_up = sibling_mid_up
+            market_view.sibling_remaining_s = sibling_remaining_s
+            market_view.sibling_interval = sibling_interval
+
             model_signals = self.model_registry.compute_all(market_view, self.btc_feed, self.ob_manager)
 
             # OBI 模型（早/中窗口：T>90s）
@@ -612,17 +631,23 @@ class TradingEngine:
                     sig.strategy = "obi"
                     self._signals[market.market_id] = sig
 
-            # Displacement 模型（全时段补充：主信号和 OBI 均无信号时启用）
+            # Displacement / CrossMarket / Bayesian（全时段补充，按优先级尝试）
             if sig.action != "BUY":
-                disp_sig = model_signals.get("displacement")
-                if disp_sig and disp_sig.is_active:
-                    self.model_registry.record_signal(disp_sig, market.market_id)
-                    sig.action = "BUY"
-                    sig.direction = disp_sig.direction
-                    sig.edge = disp_sig.edge
-                    sig.fair_value_up = disp_sig.fair_value_up
-                    sig.strategy = "displacement"
-                    self._signals[market.market_id] = sig
+                for model_key, strategy_label in [
+                    ("displacement", "displacement"),
+                    ("cross_market", "cross_market"),
+                    ("bayesian", "bayesian"),
+                ]:
+                    m_sig = model_signals.get(model_key)
+                    if m_sig and m_sig.is_active:
+                        self.model_registry.record_signal(m_sig, market.market_id)
+                        sig.action = "BUY"
+                        sig.direction = m_sig.direction
+                        sig.edge = m_sig.edge
+                        sig.fair_value_up = m_sig.fair_value_up
+                        sig.strategy = strategy_label
+                        self._signals[market.market_id] = sig
+                        break  # 第一个有信号的模型获胜
 
             # Chainlink 模型（晚窗口：T<=90s，最高优先级）
             if time_remaining <= ACTIVE_WINDOW_CL:
