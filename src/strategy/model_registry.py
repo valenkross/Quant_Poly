@@ -202,6 +202,49 @@ class ModelRegistry:
                 pass
         return {}
 
+    def record_outcome(self, market_id: str, outcome: str) -> None:
+        """
+        结算后回填胜负结果到 model_performance.jsonl。
+
+        每次市场结算时由主循环调用：
+          self.model_registry.record_outcome(market_id, "UP" or "DOWN")
+
+        Args:
+            market_id: 市场 ID
+            outcome:   "UP" / "DOWN"（真实结算方向）
+        """
+        perf_path = self._perf_path.replace(".json", ".jsonl")
+        if not os.path.exists(perf_path):
+            return
+        try:
+            updated = []
+            changed = 0
+            with open(perf_path, encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        record = json.loads(line)
+                    except json.JSONDecodeError:
+                        updated.append(line)
+                        continue
+                    if record.get("market_id") == market_id and record.get("correct") is None:
+                        record["settled"] = outcome
+                        record["correct"] = record["direction"] == outcome
+                        changed += 1
+                    updated.append(json.dumps(record))
+
+            if changed > 0:
+                with open(perf_path, "w", encoding="utf-8") as f:
+                    f.write("\n".join(updated) + "\n")
+                logger.info(
+                    f"[ModelRegistry] 结算回填: 市场={market_id[:20]} "
+                    f"outcome={outcome} 更新={changed}条"
+                )
+        except Exception as e:
+            logger.debug(f"[ModelRegistry] 结算回填失败: {e}")
+
     def set_chainlink_feed(self, feed) -> None:
         """向支持的模型注入 ChainlinkFeed（Chainlink + Displacement 均需要）"""
         for entry in self.models.values():

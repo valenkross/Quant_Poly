@@ -368,6 +368,8 @@ class TradingEngine:
             self.order_mgr.cancel_market_orders(market_id)
             if not won:
                 self.risk_mgr.record_loss()
+            # 回填模型性能记录
+            self.model_registry.record_outcome(market_id, outcome)
             logger.info(
                 f"自动结算(Gamma): 市场={market_id[:20]} 结果={outcome} wins | "
                 f"我方={pos.direction} {'✓ WIN' if won else '✗ LOSS'} "
