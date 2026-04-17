@@ -195,11 +195,15 @@ signal_models:
     max_active_window_s: 270 # T<270s 才激活（窗口早期无稳定 OBI）
     min_active_window_s: 30  # 最后 30s 让 Chainlink 负责
 
-  # M3: 实时 vol 校准对数正态（Sprint 4）
+  # M3: 实时 vol 校准对数正态（Sprint 4 — 待验证后开启）
   vol_stat:
-    enabled: false
+    enabled: false           # 验证后开启
     weight: 0.6
-    vol_window_s: 300
+    vol_window_s: 300        # 5min 实现 vol
+    vol_floor: 0.10          # vol 下限
+    vol_cap: 3.0             # vol 上限
+    min_edge: 0.06           # 纯统计模型，要求更高 edge
+    min_displacement_pct: 0.02  # BTC 至少移动 0.02%
 
   # M4: 位移锁定（Sprint 5）
   displacement:
