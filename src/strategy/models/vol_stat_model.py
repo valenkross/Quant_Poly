@@ -70,7 +70,7 @@ class VolStatModel(BaseSignalModel):
 
         t = getattr(market, "time_remaining_s", getattr(market, "seconds_remaining", 0))
         start_price = market.start_price
-        current_price = btc_feed.current_price
+        current_price = btc_feed.get_price()
         mid_up = getattr(market, "mid_up", 0.5)
 
         if not current_price or current_price <= 0:

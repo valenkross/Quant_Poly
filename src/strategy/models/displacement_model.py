@@ -95,7 +95,7 @@ class DisplacementModel(BaseSignalModel):
             cl_price = None
 
         # Fallback: 用 btc_feed 当前价格
-        current_price = cl_price or (btc_feed.current_price if btc_feed else None)
+        current_price = cl_price or (btc_feed.get_price() if btc_feed else None)
         if not current_price or current_price <= 0:
             return self.none_signal("no price data")
 

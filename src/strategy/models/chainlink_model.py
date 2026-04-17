@@ -90,7 +90,7 @@ class ChainlinkModel(BaseSignalModel):
         direction = "UP" if settlement_disp > 0 else "DOWN"
 
         # Layer 2: CL vs spot 滞后（置信度调节）
-        spot = btc_feed.current_price if btc_feed else None
+        spot = btc_feed.get_price() if btc_feed else None
         cl_age = (time.time() - cl_last_updated) if cl_last_updated else 0.0
         lag_boost = 1.0
         if spot and spot > 0:
