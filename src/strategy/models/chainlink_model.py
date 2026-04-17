@@ -112,7 +112,7 @@ class ChainlinkModel(BaseSignalModel):
             edge = (1.0 - p_up) - (1.0 - mid_up)
 
         edge = abs(edge)
-        confidence = min(disp_norm * lag_boost, 2.0)
+        confidence = min(disp_norm * lag_boost, 1.0)
 
         if edge < self.min_edge:
             return self.none_signal(f"edge too small: {edge:.4f}")
@@ -129,7 +129,7 @@ class ChainlinkModel(BaseSignalModel):
         }
 
         logger.info(
-            f"[ChainlinkModel] {direction} cl_delta={cl_delta:+.0f} "
+            f"[ChainlinkModel] {direction} settlement_disp={settlement_disp:+.0f} "
             f"cl_age={cl_age:.0f}s edge={edge:.4f} conf={confidence:.2f} "
             f"T={market.time_remaining_s:.0f}s 市场={market.market_id}"
         )

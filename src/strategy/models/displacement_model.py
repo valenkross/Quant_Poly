@@ -124,7 +124,7 @@ class DisplacementModel(BaseSignalModel):
             return self.none_signal(f"edge too small: {edge:.4f}")
 
         # 置信度：历史准确率越高 + 位移越大 = 越自信
-        confidence = (hist_acc - 0.5) * 2 * min(disp_pct / 0.15, 1.5)
+        confidence = min((hist_acc - 0.5) * 2 * min(disp_pct / 0.15, 1.5), 1.0)
 
         logger.info(
             f"[DisplacementModel] {direction} disp={disp_pct:.4f}% "

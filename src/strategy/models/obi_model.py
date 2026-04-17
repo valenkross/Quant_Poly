@@ -94,7 +94,7 @@ class OBIModel(BaseSignalModel):
         if edge < self.min_edge:
             return self.none_signal(f"edge too small: {edge:.4f}")
 
-        confidence = min(abs(obi_raw) / self.min_obi_strength, 2.0)
+        confidence = min(abs(obi_raw) / self.min_obi_strength, 1.0)
 
         t = market.time_remaining_s if hasattr(market, "time_remaining_s") else getattr(market, "seconds_remaining", 0)
         logger.info(
