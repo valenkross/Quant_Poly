@@ -38,12 +38,10 @@ class MicrostructureModel(BaseSignalModel):
         # 获取 OBI
         obi_raw = 0.0
         if orderbook:
-            up_id = market.token_id_up
-            dn_id = market.token_id_dn
-            ob_up = orderbook.get_book(up_id)
-            ob_dn = orderbook.get_book(dn_id)
-            if ob_up and ob_dn:
-                obi_raw = self.obi_signal.compute(ob_up, ob_dn)
+            up_id = getattr(market, "token_id_up", None)
+            dn_id = getattr(market, "token_id_dn", getattr(market, "token_id_down", None))
+            if up_id and dn_id:
+                obi_raw = self.obi_signal.compute(up_id, dn_id, orderbook)
 
         # 微结构引擎计算
         result = self.engine.compute(
