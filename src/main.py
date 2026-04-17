@@ -612,7 +612,19 @@ class TradingEngine:
                     sig.strategy = "obi"
                     self._signals[market.market_id] = sig
 
-            # Chainlink 模型（晚窗口：T<=90s）
+            # Displacement 模型（全时段补充：主信号和 OBI 均无信号时启用）
+            if sig.action != "BUY":
+                disp_sig = model_signals.get("displacement")
+                if disp_sig and disp_sig.is_active:
+                    self.model_registry.record_signal(disp_sig, market.market_id)
+                    sig.action = "BUY"
+                    sig.direction = disp_sig.direction
+                    sig.edge = disp_sig.edge
+                    sig.fair_value_up = disp_sig.fair_value_up
+                    sig.strategy = "displacement"
+                    self._signals[market.market_id] = sig
+
+            # Chainlink 模型（晚窗口：T<=90s，最高优先级）
             if time_remaining <= ACTIVE_WINDOW_CL:
                 cl_sig = model_signals.get("chainlink")
                 if cl_sig and cl_sig.is_active:

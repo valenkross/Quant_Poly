@@ -45,12 +45,14 @@ class ModelRegistry:
         from src.strategy.models.chainlink_model import ChainlinkModel
         from src.strategy.models.obi_model import OBIModel
         from src.strategy.models.vol_stat_model import VolStatModel
+        from src.strategy.models.displacement_model import DisplacementModel
 
         candidates = {
             "microstructure": MicrostructureModel,
             "chainlink": ChainlinkModel,
             "obi": OBIModel,
             "vol_stat": VolStatModel,
+            "displacement": DisplacementModel,
         }
 
         for name, cls in candidates.items():
@@ -197,7 +199,7 @@ class ModelRegistry:
         return {}
 
     def set_chainlink_feed(self, feed) -> None:
-        """向支持的模型注入 ChainlinkFeed"""
+        """向支持的模型注入 ChainlinkFeed（Chainlink + Displacement 均需要）"""
         for entry in self.models.values():
             model = entry["model"]
             if hasattr(model, "set_chainlink_feed"):

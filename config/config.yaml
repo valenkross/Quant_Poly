@@ -205,11 +205,13 @@ signal_models:
     min_edge: 0.06           # 纯统计模型，要求更高 edge
     min_displacement_pct: 0.02  # BTC 至少移动 0.02%
 
-  # M4: 位移锁定（Sprint 5）
+  # M4: 位移锁定（Sprint 5 — 数据驱动分层阈值）
   displacement:
-    enabled: false
-    weight: 0.5
-    active_window_s: 90
+    enabled: true            # 基于历史实测数据，直接启用
+    weight: 0.9              # 权重仅低于 Chainlink（同样基于机械信号）
+    min_hist_accuracy: 0.82  # 历史准确率下限（T>180s+disp>0.15% 的最低档）
+    min_edge: 0.04
+    max_active_window_s: 300 # 最早 5min 前激活（更早位移不稳定）
 
   # M5: 跨市场相对价值（Sprint 6）
   cross_market:
