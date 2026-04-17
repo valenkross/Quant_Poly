@@ -621,10 +621,14 @@ class TradingEngine:
 
             model_signals = self.model_registry.compute_all(market_view, self.btc_feed, self.ob_manager)
 
+            # 所有活性模型信号统一记录（与是否采用为最终信号无关，用于事后胜率统计）
+            for _name, _msig in model_signals.items():
+                if _msig and _msig.is_active:
+                    self.model_registry.record_signal(_msig, market.market_id)
+
             # OBI 模型（早/中窗口：T>90s）
             obi_sig = model_signals.get("obi")
             if obi_sig and obi_sig.is_active and time_remaining > ACTIVE_WINDOW_CL:
-                self.model_registry.record_signal(obi_sig, market.market_id)
                 if sig.action != "BUY":
                     sig.action = "BUY"
                     sig.direction = obi_sig.direction
@@ -642,7 +646,6 @@ class TradingEngine:
                 ]:
                     m_sig = model_signals.get(model_key)
                     if m_sig and m_sig.is_active:
-                        self.model_registry.record_signal(m_sig, market.market_id)
                         sig.action = "BUY"
                         sig.direction = m_sig.direction
                         sig.edge = m_sig.edge
@@ -655,7 +658,6 @@ class TradingEngine:
             if time_remaining <= ACTIVE_WINDOW_CL:
                 cl_sig = model_signals.get("chainlink")
                 if cl_sig and cl_sig.is_active:
-                    self.model_registry.record_signal(cl_sig, market.market_id)
                     logger.info(
                         f"[ChainlinkModel] {cl_sig.direction} edge={cl_sig.edge:.4f} "
                         f"conf={cl_sig.confidence:.2f} T={time_remaining:.0f}s 市场={market.market_id}"

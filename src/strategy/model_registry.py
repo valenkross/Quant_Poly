@@ -37,6 +37,9 @@ class ModelRegistry:
             "model_performance", "logs/model_performance.json"
         )
         self._perf: dict = self._load_perf()
+        # 去重：记录每个 (market_id, model_name) 最后记录时间，60s 内不重复写入
+        self._last_recorded: dict = {}
+        self._record_interval_s: float = 60.0
         self._load_models()
 
     def _load_models(self):
@@ -174,6 +177,12 @@ class ModelRegistry:
         if not model_signal or not model_signal.is_active:
             return
         ts = time.time()
+        # 去重：同一市场同一模型 60s 内只记录一次
+        dedup_key = (market_id, model_signal.model_name)
+        last_ts = self._last_recorded.get(dedup_key, 0)
+        if ts - last_ts < self._record_interval_s:
+            return
+        self._last_recorded[dedup_key] = ts
         record = {
             "ts": ts,
             "market_id": market_id,
