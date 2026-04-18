@@ -13,7 +13,7 @@ strategy:
 
   # 微结构信号模型（v2 — BTC tick 数据驱动）
   microstructure:
-    enabled: true
+    enabled: false  # 关闭：49.6% 胜率低于随机，无 alpha
     micro_weight: 0.80          # 微结构模型权重（80%）
     obi_weight: 0.20            # Polymarket OBI 辅助权重（20%）
     momentum_windows: [5, 15, 60]   # 动量多窗口（秒）
