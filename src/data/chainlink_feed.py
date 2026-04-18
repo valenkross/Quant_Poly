@@ -41,8 +41,9 @@ AGGREGATOR_ABI = [
     }
 ]
 
-# 公共 Polygon RPC 端点（按优先级排列）
+# Polygon RPC 端点（按优先级排列，私有节点优先）
 DEFAULT_RPC_ENDPOINTS = [
+    "https://polygon-mainnet.g.alchemy.com/v2/HZruYY5y5lgFDNPg0VGK8",  # 私有 Alchemy 节点（最低延迟）
     "https://polygon-rpc.com",
     "https://rpc-mainnet.matic.quiknode.pro",
     "https://polygon-mainnet.public.blastapi.io",
