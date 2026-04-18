@@ -158,7 +158,7 @@ arbitrage:
 
 markets:
   btc_5min: true
-  btc_15min: false         # 先只启用 5min
+  btc_15min: true          # 启用 15min 市场（M5 跨市场模型需要）
   scan_interval_s: 30      # 市场扫描间隔（秒）
 
 logging:
@@ -215,7 +215,7 @@ signal_models:
 
   # M5: 跨市场相对价值（Sprint 6）
   cross_market:
-    enabled: false            # 需要同时订阅 5min + 15min 市场才有效，开启前先在 markets 中启用 btc_15min
+    enabled: true             # 启用 M5 跨市场相对价值（已订阅 15min 市场）
     weight: 0.4
     min_divergence: 0.08      # current_mid 与 sibling_mid 偏离 > 8c 才出信号
     correction_factor: 0.6   # 假设 60% 的偏离会纠偏
