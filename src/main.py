@@ -142,6 +142,22 @@ class TradingEngine:
         self._balance = self.poly_client.get_balance()
         logging.getLogger(__name__).info(f"USDC 余额: ${self._balance:.2f}")
 
+        # 启动时孤儿订单清理：positions 已重置，Polymarket 上残留的挂单全部撤销
+        # 防止上次崩溃/重启留下的未知订单被意外成交成无记录持仓
+        if not self.dry_run:
+            try:
+                open_orders = self.poly_client.get_open_orders()
+                if open_orders:
+                    logging.getLogger(__name__).warning(
+                        f"发现 {len(open_orders)} 个孤儿挂单，启动清理..."
+                    )
+                    await self.poly_client.cancel_all()
+                    logging.getLogger(__name__).info("孤儿挂单已全部撤销")
+                else:
+                    logging.getLogger(__name__).info("启动检查：无孤儿挂单")
+            except Exception as e:
+                logging.getLogger(__name__).warning(f"孤儿订单清理失败（不影响启动）: {e}")
+
         # 启动数据源
         await self.btc_feed.start()
         await self.ob_manager.start()
