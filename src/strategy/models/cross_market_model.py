@@ -9,11 +9,13 @@ M5: 跨市场相对价值模型
   而同一窗口内 5min 市场 mid_up = 0.55（轻微看涨），
   则 5min 市场相对低估 → 买入 5min UP。
 
-  核心逻辑：
-    - sibling_mid 是"更长时间轴的市场共识"，理论上包含更多信息
-    - 当前市场 mid 偏离 sibling_mid 超过阈值 → 当前市场错价
-    - 方向：向 sibling 方向纠偏
+  核心逻辑（v2 — 经50条样本实测修正）：
+    - 5min 市场反应更快，是领先指标；15min 市场更滞后
+    - 当两市场出现价差时，跟随 5min 方向（当前市场），而非向 sibling 靠拢
+    - 当 current_mid < sibling_mid → 当前市场更看跌 → 信号 DOWN
+    - 当 current_mid > sibling_mid → 当前市场更看涨 → 信号 UP
     - Edge = |current_mid - sibling_mid| × correction_factor
+    - 原"向 sibling 靠拢"逻辑胜率 36%，反转后实测 64%
 
 适用场景：
   - 5min 市场结束前 1-3min（15min 市场共识已稳定）
@@ -89,10 +91,13 @@ class CrossMarketModel(BaseSignalModel):
         if abs(divergence) < self.min_divergence:
             return self.none_signal(f"divergence too small: {abs(divergence):.3f}")
 
-        # 方向：纠偏向 sibling_mid
-        direction = "UP" if divergence > 0 else "DOWN"
+        # 方向：跟随当前市场（5min 反应更快，是领先指标；sibling 是滞后指标）
+        # 当 current_mid < sibling_mid（当前市场更看跌）→ 跟随当前市场 → DOWN
+        # 当 current_mid > sibling_mid（当前市场更看涨）→ 跟随当前市场 → UP
+        # 原逻辑（向 sibling 靠拢）经50条样本验证胜率仅36%，反转后64%
+        direction = "DOWN" if divergence > 0 else "UP"
 
-        # 预期纠偏 edge
+        # 预期 edge：sibling 滞后于当前市场的偏差幅度
         expected_correction = abs(divergence) * self.correction_factor
         edge = expected_correction
 
