@@ -226,7 +226,7 @@ signal_models:
 
   # M6: 贝叶斯序列更新（Sprint 6）
   bayesian:
-    enabled: false            # 需要 ChainlinkFeed 积累足够历史（运行 30min+ 后可开启）
+    enabled: true             # 启用 M6 贝叶斯序列更新
     weight: 0.5               # 序列更新比单点信号更稳健，权重略高
     min_cl_updates: 2         # 至少 2 次有效 CL 价格更新
     max_cl_history: 8         # 最多回溯 8 次更新（~4min）
