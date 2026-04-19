@@ -141,7 +141,7 @@ class OrderbookManager:
         # 检查是否有 token 需要新订阅（不在 WS 上且非无效）
         need_sub = self._subscribed - self._ws_subscribed - set(self._invalid_tokens.keys())
         if need_sub and new_tokens:
-            logger.info(f"需要订阅 {len(need_sub)} 个新 token，触发 WS 重连")
+            logger.info(f"需要热订阅 {len(need_sub)} 个新 token（通知 recv_loop）")
             self._needs_reconnect.set()
 
     def get_book(self, token_id: str) -> Optional[OrderBook]:
@@ -205,31 +205,85 @@ class OrderbookManager:
                 retry_delay = min(retry_delay * 2, 60.0)
 
     async def _recv_loop(self, ws) -> None:
+        """
+        接收循环，支持热订阅：新 token 直接在当前连接上订阅，不断线。
+        只有收到 INVALID OPERATION（连接被毒化）时才抛出异常触发重连。
+        """
         msg_count = 0
         import time as _time
         last_report = _time.time()
 
+        _hot_queue: list[str] = []      # 待热订阅的 token 队列
+        _cur_hot: str | None = None     # 当前正在 INVALID 检测期的 token
+        _hot_expire = 0.0               # 检测期截止时间（超时则确认成功）
+
         while self._running:
-            # 检查是否需要重连（新 token 要订阅）
+            # 检查是否有新 token 需要热订阅（不断线，直接发订阅消息）
             if self._needs_reconnect.is_set():
-                logger.info("收到重连信号，断开以重新订阅")
-                return  # 正常退出，_run 的 while 循环会重连
+                self._needs_reconnect.clear()
+                need_sub = (
+                    self._subscribed
+                    - self._ws_subscribed
+                    - set(self._invalid_tokens.keys())
+                )
+                new_tokens = [t for t in need_sub if t not in _hot_queue and t != _cur_hot]
+                if new_tokens:
+                    _hot_queue.extend(new_tokens)
+                    logger.info(f"[热订阅] 新增 {len(new_tokens)} 个 token 到队列（保持连接）")
+
+            # 发射下一个待订阅 token（当前无检测中的 token 时）
+            if _cur_hot is None and _hot_queue:
+                _cur_hot = _hot_queue.pop(0)
+                msg = {"type": "subscribe", "channel": "order_book", "assets_ids": [_cur_hot]}
+                await ws.send(json.dumps(msg))
+                _hot_expire = asyncio.get_event_loop().time() + 1.5
+                logger.info(f"[热订阅] 发送订阅: {_cur_hot[:30]}...")
 
             try:
-                raw = await asyncio.wait_for(ws.recv(), timeout=1.0)
+                raw = await asyncio.wait_for(ws.recv(), timeout=0.5)
             except asyncio.TimeoutError:
+                # 超过检测期仍无 INVALID → 热订阅成功
+                if _cur_hot and asyncio.get_event_loop().time() >= _hot_expire:
+                    logger.info(f"[热订阅] 超时确认成功: {_cur_hot[:30]}...")
+                    self._ws_subscribed.add(_cur_hot)
+                    self._invalid_retry_counts.pop(_cur_hot, None)
+                    _cur_hot = None
                 continue
             except websockets.ConnectionClosed:
                 logger.warning("WS 连接已关闭")
                 return
 
-            # INVALID OPERATION: WS 不再推送数据，必须重连
+            # INVALID OPERATION: 连接被毒化，必须重连
             if isinstance(raw, str) and "INVALID" in raw:
-                logger.warning("WS INVALID OPERATION，重连")
-                raise _InvalidTokenError("recv_loop")
+                _failed_tok = _cur_hot
+                if _cur_hot:
+                    import time as _t2
+                    _RETRY_SCHEDULE = [30.0, 60.0, 90.0, 120.0]
+                    self._invalid_tokens[_cur_hot] = _t2.time()
+                    retry_n = self._invalid_retry_counts.get(_cur_hot, 0)
+                    self._invalid_retry_counts[_cur_hot] = retry_n + 1
+                    wait_s = _RETRY_SCHEDULE[min(retry_n, len(_RETRY_SCHEDULE) - 1)]
+                    logger.warning(
+                        f"WS INVALID: {_cur_hot[:30]}... "
+                        f"(已标记 {len(self._invalid_tokens)} 个, {wait_s:.0f}s后重试, 第{retry_n+1}次)"
+                    )
+                    _cur_hot = None
+                else:
+                    logger.warning("WS INVALID OPERATION（运行时非热订阅），重连")
+                raise _InvalidTokenError(_failed_tok or "recv_loop")
 
             self._handle_message(raw)
             msg_count += 1
+
+            # 热订阅期间收到该 token 的 OB 数据 → 提前确认成功
+            if _cur_hot:
+                book = self._books.get(_cur_hot)
+                if book and (book.bids or book.asks):
+                    logger.info(f"[热订阅] 收到数据确认成功: {_cur_hot[:30]}...")
+                    self._ws_subscribed.add(_cur_hot)
+                    self._invalid_retry_counts.pop(_cur_hot, None)
+                    _cur_hot = None
+
             now = _time.time()
             if now - last_report >= 60:
                 books_with_data = sum(
