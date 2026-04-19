@@ -122,6 +122,10 @@ class TradingEngine:
         # 当 5min token INVALID 导致 OB 无数据时，用 60s 内的快照维持 CrossMarket 信号
         self._sibling_mid_cache: dict[str, tuple] = {}
 
+        # FAK 冷却追踪：market_id → 上次 FAK 尝试时间戳
+        # 防止交易循环每 4s 对同一市场重复触发 FAK（FAK 模式无挂单 guard）
+        self._last_fak_attempt: dict[str, float] = {}
+
         # 交易状态机
         if self.dry_run:
             self._state = STATE_TRADING  # 纸交易直接进入交易状态
@@ -794,6 +798,19 @@ class TradingEngine:
             # GTC 模式：已有挂单则跳过（由 lifecycle 管理）
             if self.order_mgr.entry_mode == "gtc" and self.order_mgr.get_gtc_order(market.market_id):
                 continue
+            # FAK 冷却防重复：纯 FAK 模式 或 GTC+force_fak 高edge场景均适用
+            # 否则每 4s 交易循环对同一市场重复触发 FAK（FAK 不创建持仓/GTC记录，无法被原有 guard 拦截）
+            import time as _time_mod
+            _is_force_fak = (
+                self.order_mgr.entry_mode == "gtc"
+                and sig.edge >= self.order_mgr.fak_edge_threshold
+            )
+            _will_use_fak = self.order_mgr.entry_mode == "fak" or _is_force_fak
+            if _will_use_fak:
+                _fak_cooldown_s = self.config["execution"].get("fak_cooldown_s", 60)
+                _last_fak = self._last_fak_attempt.get(market.market_id, 0.0)
+                if (_time_mod.time() - _last_fak) < _fak_cooldown_s:
+                    continue
 
             # ====== OB降级保护：降级模式下禁止新开仓 ======
             if _ob_fallback_active:
@@ -826,24 +843,22 @@ class TradingEngine:
                 continue
 
             # ====== 入场下单：根据 entry_mode 分流 ======
-            # 高 edge 场景：GTC 挂单追不上快速移动的市场，强制切换 FAK 主动吃单
-            force_fak = (
-                self.order_mgr.entry_mode == "gtc"
-                and sig.edge >= self.order_mgr.fak_edge_threshold
-            )
-            if self.order_mgr.entry_mode == "gtc" and not force_fak:
+            # _is_force_fak / _will_use_fak 已在上方冷却检查中计算
+            if self.order_mgr.entry_mode == "gtc" and not _is_force_fak:
                 logger.info(
                     f">>> GTC 入场: {sig.direction} 市场={market.market_id[:16]} "
                     f"size=${allowed_size:.2f} edge={sig.edge:.4f} conf={sig.combined_score:.2f}"
                 )
                 await self.order_mgr.place_gtc_entry(sig, market, allowed_size)
             else:
-                mode_label = "FAK(高edge)" if force_fak else "FAK"
+                mode_label = "FAK(高edge)" if _is_force_fak else "FAK"
                 logger.info(
                     f">>> {mode_label} 入场: {sig.direction} 市场={market.market_id[:16]} "
                     f"size=${allowed_size:.2f} kelly=${sig.kelly_size_usdc:.2f} "
                     f"edge={sig.edge:.4f} conf={sig.combined_score:.2f}"
                 )
+                # 记录 FAK 尝试时间（冷却防重复）
+                self._last_fak_attempt[market.market_id] = _time_mod.time()
                 await self.order_mgr.refresh_orders(sig, market, allowed_size)
 
         # 更新 TUI
