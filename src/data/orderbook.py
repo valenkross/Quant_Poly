@@ -89,23 +89,26 @@ class OrderbookManager:
         # 注：新开窗 5min 市场 token 通常在开盘后 60-90s 激活，首次 30s 重试可节省 60s 等待
         self._running = False
         self._ws_task: Optional[asyncio.Task] = None
+        self._rest_task: Optional[asyncio.Task] = None
         self._ws: Optional[websockets.WebSocketClientProtocol] = None
         self._needs_reconnect = asyncio.Event()      # 信号: 需要重连以更新订阅
 
     async def start(self) -> None:
         self._running = True
         self._ws_task = asyncio.create_task(self._run(), name="orderbook_ws")
+        self._rest_task = asyncio.create_task(self._rest_poll_loop(), name="orderbook_rest_poll")
         logger.info("订单簿 WebSocket 管理器启动")
 
     async def stop(self) -> None:
         self._running = False
         self._needs_reconnect.set()  # 唤醒等待中的 recv_loop
-        if self._ws_task:
-            self._ws_task.cancel()
-            try:
-                await self._ws_task
-            except asyncio.CancelledError:
-                pass
+        for task in [self._ws_task, self._rest_task]:
+            if task:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
         logger.info("订单簿 WebSocket 管理器已停止")
 
     async def subscribe(self, token_ids: list[str]) -> None:
@@ -167,6 +170,64 @@ class OrderbookManager:
         if book is None:
             return 0.5
         return book.imbalance(depth)
+
+    async def _rest_poll_loop(self) -> None:
+        """
+        REST 补偿轮询：当 WS 无推送（静态订单簿）或 INVALID 时，
+        通过 REST API 获取快照填充订单簿，避免错过有效市场。
+
+        触发条件：token 已跟踪但 bids/asks 均为空。
+        轮询间隔：20s（第一次在启动 5s 后，避免冷启动阻塞）。
+        """
+        import aiohttp
+
+        REST_BOOK_URL = "https://clob.polymarket.com/book"
+        await asyncio.sleep(5)  # 冷启动：等 WS 先建连
+
+        while self._running:
+            tokens_no_data = [
+                tid for tid, book in self._books.items()
+                if not book.bids and not book.asks
+            ]
+
+            if tokens_no_data:
+                try:
+                    async with aiohttp.ClientSession() as session:
+                        for tid in tokens_no_data:
+                            if not self._running:
+                                break
+                            try:
+                                async with session.get(
+                                    REST_BOOK_URL,
+                                    params={"token_id": tid},
+                                    timeout=aiohttp.ClientTimeout(total=5),
+                                ) as resp:
+                                    if resp.status != 200:
+                                        continue
+                                    data = await resp.json()
+                                    bids_raw = data.get("bids", [])
+                                    asks_raw = data.get("asks", [])
+                                    if not bids_raw and not asks_raw:
+                                        continue
+                                    book = self._books.get(tid)
+                                    if book is None:
+                                        continue
+                                    book.bids = self._parse_levels(bids_raw)
+                                    book.asks = self._parse_levels(asks_raw)
+                                    book.bids.sort(key=lambda l: -l.price)
+                                    book.asks.sort(key=lambda l: l.price)
+                                    book.last_update = _t.time()
+                                    logger.info(
+                                        f"[REST补偿] {tid[:20]}... "
+                                        f"bids={len(book.bids)} asks={len(book.asks)} "
+                                        f"bid={book.best_bid:.3f} ask={book.best_ask:.3f}"
+                                    )
+                            except Exception:
+                                continue
+                except Exception as e:
+                    logger.debug(f"REST 轮询会话异常: {e}")
+
+            await asyncio.sleep(20)
 
     async def _run(self) -> None:
         retry_delay = 2.0
