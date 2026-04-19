@@ -134,7 +134,7 @@ execution:
   gtc_cancel_grace_s: 15    # 信号消失后宽限期（秒），防止信心抖动引发撤单循环
 
   # Maker 退出（GTC SELL）
-  min_entry_remaining_s: 90      # 方案A: 流动性截止 — 剩余 < 90s 不发起新入场（复盘：<90s OB开始枯竭，2013463/2013563均在此窗口亏损）
+  min_entry_remaining_s: 70      # 方案A: 流动性截止 — 剩余 < 70s 不发起新入场（复盘：<90s OB枯竭，保留70-90s窗口接收Chainlink信号）
   exit_gtc_fallback_time_s: 30   # 剩余时间 < 此值时回退 FAK（秒）
   exit_gtc_reprice_drift: 0.02   # mid 漂移超过此值时撤单改价（USDC）
 
