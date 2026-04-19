@@ -756,12 +756,37 @@ class OrderManager:
         sell_shares = shares
         balance_adjusted = False  # 是否已根据链上余额调整
 
+        # ★ 改进1: 止损退出前先用 REST 查询真实 bid
+        # 规避 WS 报价滞后问题：结果趋向明朗时做市商撤单，WS 快照残留老报价，
+        # 导致首次 FAK 基于虚高 bid 定价，必然失败，浪费宝贵的退出窗口。
+        _rest_true_bid: Optional[float] = None
+        if is_stop_exit and not self.client.dry_run:
+            try:
+                _rb = self.client.get_order_book(position.token_id)
+                _rb_bids = getattr(_rb, "bids", None) or []
+                if _rb_bids:
+                    _b = max((float(getattr(x, "price", 0) or 0) for x in _rb_bids), default=0.0)
+                    if _b > 0:
+                        _rest_true_bid = _b
+                        logger.info(
+                            f"SELL 止损预查 REST: 真实bid={_b:.3f} 市场={market_id[:20]}"
+                        )
+            except Exception as _e:
+                logger.debug(f"SELL 止损 REST 预查失败: {_e}")
+
         for attempt in range(8):  # 增加到 8 轮（留余量给余额调整后重试）
             # 每轮都刷新订单簿获取最新 bid（包括首次）
             if self.ob_manager and not self.client.dry_run:
                 book = self.ob_manager.get_book(position.token_id)
                 if book and book.best_bid:
                     fresh_bid = book.best_bid
+                    # 若 REST 预查显示 WS bid 高估超 5c，优先使用 REST 真实价
+                    if attempt == 0 and _rest_true_bid is not None and fresh_bid - _rest_true_bid > 0.05:
+                        logger.info(
+                            f"SELL WS bid高估: WS={fresh_bid:.2f} REST={_rest_true_bid:.2f}，"
+                            f"使用REST真实bid 市场={market_id[:20]}"
+                        )
+                        fresh_bid = _rest_true_bid
                     undercut = fresh_bid - 0.01 * (attempt + 1)
                     actual_sell_price = max(undercut, min_acceptable)
                     if attempt == 0:
