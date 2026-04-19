@@ -55,7 +55,7 @@ class GtcOrderState:
     market_id: str
     token_id: str
     direction: str          # "UP" or "DOWN"
-    price: float            # 挂单价
+    price: float            # 挂单价（BUY DN=买入价；SELL UP=卖出UP的价格，P&L记账用1-price）
     size_shares: int        # 请求份额
     size_filled: float      # 已成交份额
     created_at: float       # time.time() 创建时间
@@ -64,6 +64,7 @@ class GtcOrderState:
     status: str = "LIVE"    # "LIVE" | "FILLED" | "PARTIAL" | "CANCELLED"
     slug: str = ""          # 市场 slug
     avg_fill_price: float = 0.0  # 轮询查到的实际平均成交价（0=未知，调用方用 price 兜底）
+    entry_side: str = "BUY"     # "BUY"=正常买DN，"SELL"=卖空UP（等价做空）
 
     @property
     def age_s(self) -> float:
@@ -590,19 +591,28 @@ class OrderManager:
         if not book or not book.mid_price:
             return "failed"
 
-        min_price = max(position.avg_price * 0.30, 0.05)
-        # 挂在 mid - 1 tick：低于 mid 吸引 taker，但仍是 maker 单
-        sell_price = round((book.mid_price - self.price_tick) / self.price_tick) * self.price_tick
-        sell_price = max(sell_price, min_price)
-
+        is_sell_up = getattr(position, 'entry_side', 'BUY') == "SELL"
         shares = int(round(position.shares))
         if shares < 1:
             return "failed"
 
+        if is_sell_up:
+            # SELL UP 空头退出：买回 UP（挂 BUY 单，价格略高于 mid 以吸引 maker）
+            min_price = max(0.01, position.avg_price * 0.05)  # avg_price 是 1-sell_price，很小
+            exit_price = round((book.mid_price + self.price_tick) / self.price_tick) * self.price_tick
+            exit_price = min(exit_price, self.max_entry_price)
+            exit_side = "BUY"
+        else:
+            # 正常 BUY DN 退出：卖出 DN（挂 SELL 单，略低于 mid）
+            min_price = max(position.avg_price * 0.30, 0.05)
+            exit_price = round((book.mid_price - self.price_tick) / self.price_tick) * self.price_tick
+            exit_price = max(exit_price, min_price)
+            exit_side = "SELL"
+
         result = await self.client.place_limit_order(
             token_id=position.token_id,
-            side="SELL",
-            price=sell_price,
+            side=exit_side,
+            price=exit_price,
             size=shares,
             order_type=OrderType.GTC,
         )
@@ -615,7 +625,8 @@ class OrderManager:
             market_id=market_id,
             token_id=position.token_id,
             direction=position.direction,
-            price=sell_price,
+            price=exit_price,
+            entry_side=getattr(position, 'entry_side', 'BUY'),
             size_shares=shares,
             size_filled=result.size_matched,
             created_at=_time.time(),
@@ -626,11 +637,14 @@ class OrderManager:
 
         # 立即全量成交（被 taker 扫单）
         if result.size_matched >= shares:
-            real_price = result.avg_fill_price if result.avg_fill_price > 0 else sell_price
-            self.pos_mgr.record_sell(market_id, real_price, signal.exit_reason)
+            real_price = result.avg_fill_price if result.avg_fill_price > 0 else exit_price
+            # SELL UP 退出：传 1-buy_up_price 作为 DN 等价退出价，确保 P&L 计算正确
+            record_exit_price = (1.0 - real_price) if is_sell_up else real_price
+            self.pos_mgr.record_sell(market_id, record_exit_price, signal.exit_reason)
             await self.cancel_market_orders(market_id)
             logger.info(
-                f"退出 GTC 立即成交: {position.direction} {shares}份 @{real_price:.3f} "
+                f"退出 GTC 立即成交: {position.direction} {shares}份 "
+                f"{'买回UP' if is_sell_up else 'SELL'}@{real_price:.3f} "
                 f"原因={signal.exit_reason} 市场={market_id[:20]}"
             )
             return "filled"
@@ -638,7 +652,7 @@ class OrderManager:
         state.status = "LIVE"
         self._exit_gtc[market_id] = state
         logger.info(
-            f"退出 GTC 挂单: SELL {shares}份 @{sell_price:.2f} "
+            f"退出 GTC 挂单: {'买回UP' if is_sell_up else 'SELL'} {shares}份 @{exit_price:.2f} "
             f"mid={book.mid_price:.2f} 原因={signal.exit_reason} 市场={market_id[:20]}"
         )
         return "live"
@@ -659,11 +673,14 @@ class OrderManager:
         if state.size_filled >= state.size_shares:
             real_price = state.avg_fill_price if state.avg_fill_price > 0 else state.price
             exit_reason = state.slug or signal.exit_reason  # 从 slug 还原退出原因
-            self.pos_mgr.record_sell(market_id, real_price, exit_reason)
+            is_sell_up_exit = getattr(state, 'entry_side', 'BUY') == "SELL"
+            record_exit_price = (1.0 - real_price) if is_sell_up_exit else real_price
+            self.pos_mgr.record_sell(market_id, record_exit_price, exit_reason)
             await self.cancel_market_orders(market_id)
             self._exit_gtc.pop(market_id, None)
             logger.info(
-                f"退出 GTC 成交: {state.direction} {state.size_shares}份 @{real_price:.3f} "
+                f"退出 GTC 成交: {state.direction} {state.size_shares}份 "
+                f"{'买回UP' if is_sell_up_exit else 'SELL'}@{real_price:.3f} "
                 f"原因={exit_reason} 市场={market_id[:20]}"
             )
             return True
@@ -727,6 +744,12 @@ class OrderManager:
         # 止损类退出允许火速甩卖到极低价，目标价类退出维持正常底线
         _stop_reasons = {"chainlink_stop", "bayesian_flip", "reversal_stop", "time_exit"}
         is_stop_exit = signal.exit_reason in _stop_reasons
+        is_sell_up = getattr(position, 'entry_side', 'BUY') == "SELL"
+
+        if is_sell_up:
+            # SELL UP 空头退出：买回 UP token（平空）
+            return await self._place_exit_fak_buy_up(signal, market, position, is_stop_exit)
+
         min_acceptable = 0.02 if is_stop_exit else max(position.avg_price * 0.30, 0.05)
         result = None
         actual_sell_price = sell_price
@@ -865,6 +888,68 @@ class OrderManager:
         logger.error(f"退出下单失败（8轮重试）: 市场={market_id[:20]}")
         return False
 
+    async def _place_exit_fak_buy_up(
+        self,
+        signal: Signal,
+        market,
+        position: Position,
+        is_stop_exit: bool,
+    ) -> bool:
+        """
+        SELL UP 空头仓位的 FAK 平仓：买回 UP token（反向平空）。
+        P&L 以等价 DN 价格计算：record_sell(price=1-buy_up_price)
+        """
+        market_id = signal.market_id
+        shares = position.shares
+        if shares <= 0:
+            return False
+
+        # 用 UP token 的 ask 价定价（买回 UP）
+        max_buy_price = self.max_entry_price  # 不超过入场上限
+        actual_buy_price = max_buy_price
+        result = None
+
+        for attempt in range(4):
+            if self.ob_manager and not self.client.dry_run:
+                book = self.ob_manager.get_book(position.token_id)
+                if book and book.best_ask:
+                    actual_buy_price = min(book.best_ask + 0.01 * attempt, max_buy_price)
+            elif attempt > 0:
+                actual_buy_price = min(actual_buy_price + 0.02, max_buy_price)
+
+            if actual_buy_price > max_buy_price:
+                logger.info(f"买回UP价格 {actual_buy_price:.2f} > 上限 {max_buy_price:.2f}，持仓到结算 市场={market_id[:20]}")
+                break
+
+            result = await self.client.place_limit_order(
+                token_id=position.token_id,
+                side="BUY",
+                price=actual_buy_price,
+                size=int(round(shares)),
+            )
+            if result is not None:
+                break
+
+        if result is None:
+            logger.warning(f"买回UP失败，持仓到结算 市场={market_id[:20]}")
+            return False
+
+        real_buy_price = result.avg_fill_price if result.avg_fill_price > 0 else actual_buy_price
+        # P&L：record_sell 使用等价 DN 退出价 = 1 - buy_up_price
+        dn_equiv_exit = 1.0 - real_buy_price
+        self.pos_mgr.record_sell(
+            market_id=market_id,
+            sell_price=dn_equiv_exit,
+            exit_reason=signal.exit_reason,
+        )
+        await self.cancel_market_orders(market_id)
+        logger.info(
+            f"买回UP退出: {position.direction} {shares:.0f}份 "
+            f"买UP@{real_buy_price:.3f} ≡DN退出@{dn_equiv_exit:.3f} "
+            f"原因={signal.exit_reason} 市场={market_id[:20]}"
+        )
+        return True
+
     @staticmethod
     def _parse_balance_from_error(err_msg: str) -> Optional[float]:
         """
@@ -954,6 +1039,11 @@ class OrderManager:
         else:
             gtc_price = self._calc_gtc_price(signal, token_id)
         if gtc_price is None:
+            # SELL UP 备选：DOWN 信号 + DN ask 超过公平价 → 尝试卖 UP token（等价做空）
+            if signal.direction == "DOWN" and price_override is None:
+                kelly_usdc = getattr(signal, 'kelly_size_usdc', 0.0)
+                _size_usdc = min(kelly_usdc if kelly_usdc > 0 else self.order_size_usdc, allowed_size_usdc)
+                return await self._try_sell_up_entry(signal, market, _size_usdc)
             return None
 
         if gtc_price > self.max_entry_price:
@@ -1007,6 +1097,108 @@ class OrderManager:
         logger.info(
             f"GTC 挂单: {signal.direction} {shares}份 @{gtc_price:.2f} "
             f"FV={fv:.3f} edge={fv - gtc_price:.3f} "
+            f"市场={market_id[:20]} id={result.order_id[:20]}"
+        )
+        return state
+
+    async def _try_sell_up_entry(
+        self,
+        signal: Signal,
+        market,
+        size_usdc: float,
+    ) -> Optional[GtcOrderState]:
+        """
+        DOWN 信号备选入场：卖空 UP token（等价于买 DN token）。
+        当 DN token asks 过高（买入价超公平价）时启用。
+
+        原理：SELL UP @bid_up ≡ BUY DN @(1-bid_up)
+          - 收到 bid_up USDC/份，锁定 (1-bid_up) USDC/份作抵押
+          - DOWN 结算：取回抵押，净利润 = bid_up/份
+          - 等价 DN 成本 = 1 - bid_up（用于 P&L 记账）
+
+        触发条件（二选一）：
+          ① UP 侧 bid 有深度 → 挂 GTC SELL UP 等待匹配
+          ② UP 侧 ask 可接受（ask_up < 1 - fv_dn）→ 直接 FAK SELL UP
+        """
+        market_id = signal.market_id
+        up_token = market.token_id_up
+
+        if not self.ob_manager:
+            return None
+
+        up_book = self.ob_manager.get_book(up_token)
+        if not up_book or not up_book.bids:
+            logger.debug(f"SELL UP 备选：UP bid 为空，跳过 市场={market_id[:20]}")
+            return None
+
+        bid_up = up_book.best_bid
+        if bid_up is None or bid_up <= 0:
+            return None
+
+        # edge 检查：等价 DN 成本 < 公平价
+        fv_dn = 1.0 - signal.fair_value_up
+        equiv_dn_cost = 1.0 - bid_up
+        if equiv_dn_cost >= fv_dn:
+            logger.debug(
+                f"SELL UP 无 edge: 等价DN成本 {equiv_dn_cost:.2f} >= FV_dn {fv_dn:.2f} "
+                f"市场={market_id[:20]}"
+            )
+            return None
+
+        # UP bid 价不超过入场上限（防止在 UP=0.90 时卖空，胜率已低）
+        if bid_up > self.max_entry_price:
+            logger.debug(f"SELL UP bid_up {bid_up:.2f} > max_entry {self.max_entry_price:.2f}，跳过")
+            return None
+
+        sell_price = round(bid_up / self.price_tick) * self.price_tick
+        if size_usdc < MIN_ORDER_USDC:
+            return None
+        shares = int(size_usdc / equiv_dn_cost)  # 按等价DN成本计算份额
+        if shares < MIN_SHARES:
+            return None
+
+        # 检查 UP bid 侧深度
+        available_bid = sum(lvl.size for lvl in up_book.bids if lvl.price >= sell_price - 0.01)
+        if available_bid < MIN_SHARES:
+            logger.debug(f"SELL UP bid 深度不足: {available_bid:.1f} 市场={market_id[:20]}")
+            return None
+
+        result = await self.client.place_limit_order(
+            token_id=up_token,
+            side="SELL",
+            price=sell_price,
+            size=shares,
+            order_type=OrderType.GTC,
+        )
+        if result is None:
+            return None
+
+        market_slug = getattr(market, 'slug', '') or ''
+        state = GtcOrderState(
+            order_id=result.order_id,
+            market_id=market_id,
+            token_id=up_token,
+            direction="DOWN",
+            price=sell_price,        # 实际 UP 卖出价（_on_gtc_filled 中转换为 1-price 记账）
+            entry_side="SELL",
+            size_shares=shares,
+            size_filled=result.size_matched,
+            created_at=_time.time(),
+            fair_value_at_create=fv_dn,  # 以 FV_dn 做漂移检测
+            signal_score=signal.combined_score,
+            slug=market_slug,
+        )
+
+        if result.size_matched >= shares:
+            state.status = "FILLED"
+            await self._on_gtc_filled(state)
+        else:
+            state.status = "LIVE"
+
+        self._gtc_orders[market_id] = state
+        logger.info(
+            f"GTC 卖UP入场: DOWN {shares}份 SELL_UP@{sell_price:.2f} "
+            f"≡DN成本@{equiv_dn_cost:.2f} FV_dn={fv_dn:.3f} edge={fv_dn - equiv_dn_cost:.3f} "
             f"市场={market_id[:20]} id={result.order_id[:20]}"
         )
         return state
@@ -1128,24 +1320,43 @@ class OrderManager:
     def _simulate_gtc_fill(self, state: GtcOrderState) -> float:
         """
         Dry-run GTC 成交模拟。
-        如果当前 best_ask <= 挂单价，视为有人愿意以更低价卖 → 成交。
+        BUY DN: best_ask <= 挂单价 → 有人以更低价卖 → 成交
+        SELL UP: best_bid >= 卖出价 → 有人以更高价买UP → 成交
         """
         if self.ob_manager is None:
             return 0.0
         book = self.ob_manager.get_book(state.token_id)
-        if book is None or not book.asks:
+        if book is None:
             return 0.0
 
-        if book.best_ask is not None and book.best_ask <= state.price:
-            available = sum(lvl.size for lvl in book.asks if lvl.price <= state.price)
-            can_fill = min(available, state.size_shares - state.size_filled)
-            if can_fill > 0:
-                state.size_filled += can_fill
-                logger.info(
-                    f"[DRY] GTC 模拟成交: {can_fill:.0f}份 @{state.price:.2f} "
-                    f"(ask={book.best_ask:.2f} <= 挂单价)"
-                )
-                return can_fill
+        if state.entry_side == "SELL":
+            # SELL UP：bid >= sell_price 时成交
+            if not book.bids or book.best_bid is None:
+                return 0.0
+            if book.best_bid >= state.price:
+                available = sum(lvl.size for lvl in book.bids if lvl.price >= state.price)
+                can_fill = min(available, state.size_shares - state.size_filled)
+                if can_fill > 0:
+                    state.size_filled += can_fill
+                    logger.info(
+                        f"[DRY] GTC 卖UP模拟成交: {can_fill:.0f}份 @{state.price:.2f} "
+                        f"(bid={book.best_bid:.2f} >= 卖出价)"
+                    )
+                    return can_fill
+        else:
+            # BUY DN：ask <= 挂单价 → 成交
+            if not book.asks or book.best_ask is None:
+                return 0.0
+            if book.best_ask <= state.price:
+                available = sum(lvl.size for lvl in book.asks if lvl.price <= state.price)
+                can_fill = min(available, state.size_shares - state.size_filled)
+                if can_fill > 0:
+                    state.size_filled += can_fill
+                    logger.info(
+                        f"[DRY] GTC 模拟成交: {can_fill:.0f}份 @{state.price:.2f} "
+                        f"(ask={book.best_ask:.2f} <= 挂单价)"
+                    )
+                    return can_fill
         return 0.0
 
     async def _cancel_gtc(self, state: GtcOrderState, reason: str) -> None:
@@ -1187,8 +1398,12 @@ class OrderManager:
             )
             return
 
-        # 先用 limit price 记账，再异步获取 VWAP 覆盖
-        record_price = state.price
+        # SELL UP 入场：用 1-price 作为等价DN成本记账；BUY DN 正常记账
+        actual_price = state.avg_fill_price if state.avg_fill_price > 0 else state.price
+        if state.entry_side == "SELL":
+            record_price = 1.0 - actual_price  # 等价 DN 成本 = 1 - UP卖出价
+        else:
+            record_price = actual_price
         self.pos_mgr.record_fill(
             market_id=state.market_id,
             token_id=state.token_id,
@@ -1196,22 +1411,23 @@ class OrderManager:
             shares=filled,
             fill_price=record_price,
             slug=state.slug,
+            entry_side=state.entry_side,
         )
         self._active_orders[state.market_id] = ActiveOrder(
             order_id=state.order_id,
             market_id=state.market_id,
             token_id=state.token_id,
-            side="BUY",
+            side=state.entry_side,
             price=state.price,
             size=filled,
             direction=state.direction,
             signal_score=state.signal_score,
             slug=state.slug,
         )
+        entry_label = f"SELL_UP@{state.price:.3f}≡DN@{record_price:.3f}" if state.entry_side == "SELL" else f"BUY@{record_price:.3f}"
         logger.info(
             f"GTC 入场记录: {state.direction} {filled:.0f}份 "
-            f"limit={state.price:.3f} 记账={record_price:.3f} "
-            f"成本=${filled * record_price:.2f}（VWAP 补录中）"
+            f"{entry_label} 成本=${filled * record_price:.2f}（VWAP 补录中）"
         )
 
         # 异步获取 VWAP，完成后更新持仓均价

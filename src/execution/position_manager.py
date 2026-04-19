@@ -30,6 +30,7 @@ class Position:
     settlement_price: float = 0.0  # 结算价（0 or 1）
     entry_ts: float = 0.0         # 入场时间戳（time.time()）
     slug: str = ""                # 市场 slug
+    entry_side: str = "BUY"      # "BUY"=买DN入场，"SELL"=卖UP空头入场
 
     @property
     def cost(self) -> float:
@@ -223,6 +224,7 @@ class PositionManager:
         shares: float,
         fill_price: float,
         slug: str = "",
+        entry_side: str = "BUY",
     ) -> None:
         """记录成交，更新持仓。"""
         if market_id in self._settled_ids:
@@ -246,6 +248,7 @@ class PositionManager:
                 avg_price=fill_price,
                 entry_ts=_time.time(),
                 slug=slug,
+                entry_side=entry_side,
             )
 
         record = TradeRecord(
