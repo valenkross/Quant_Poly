@@ -83,8 +83,10 @@ class OrderbookManager:
         self._books: dict[str, OrderBook] = {}
         self._subscribed: set[str] = set()          # 期望订阅的 token 集合
         self._ws_subscribed: set[str] = set()        # WS 上实际已订阅的 token
-        self._invalid_tokens: dict[str, float] = {}  # WS 拒绝的 token → 标记时间戳
-        self._invalid_retry_s = 120.0                 # INVALID token 重试间隔（秒）— 新开窗市场token需要等Polymarket激活
+        self._invalid_tokens: dict[str, float] = {}       # WS 拒绝的 token → 标记时间戳
+        self._invalid_retry_counts: dict[str, int] = {}   # 每个 token 的重试次数（分级退避）
+        self._invalid_retry_s = 30.0                      # 首次重试间隔（秒）— 分级退避：30/60/90/120s
+        # 注：新开窗 5min 市场 token 通常在开盘后 60-90s 激活，首次 30s 重试可节省 60s 等待
         self._running = False
         self._ws_task: Optional[asyncio.Task] = None
         self._ws: Optional[websockets.WebSocketClientProtocol] = None
@@ -111,15 +113,19 @@ class OrderbookManager:
         import time as _t
         now_ts = _t.time()
 
-        # 清除过期的 INVALID 标记（允许重试）
+        # 清除过期的 INVALID 标记（分级退避：30/60/90/120s）
+        _RETRY_SCHEDULE = [30.0, 60.0, 90.0, 120.0]
         expired = [
             tid for tid, ts in self._invalid_tokens.items()
-            if now_ts - ts >= self._invalid_retry_s
+            if now_ts - ts >= _RETRY_SCHEDULE[min(
+                self._invalid_retry_counts.get(tid, 0), len(_RETRY_SCHEDULE) - 1
+            )]
         ]
         for tid in expired:
             del self._invalid_tokens[tid]
             self._ws_subscribed.discard(tid)
-            logger.info(f"INVALID 标记过期，允许重试: {tid[:30]}...")
+            retry_n = self._invalid_retry_counts.get(tid, 0)
+            logger.info(f"INVALID 标记过期，允许重试: {tid[:30]}... (第{retry_n+1}次)")
 
         new_tokens = False
         for tid in token_ids:
@@ -153,6 +159,7 @@ class OrderbookManager:
                 self._ws_subscribed.discard(tid)
                 self._books.pop(tid, None)
                 self._invalid_tokens.pop(tid, None)
+                self._invalid_retry_counts.pop(tid, None)
             logger.debug(f"清理 {len(stale)} 个过期 token 订阅")
 
     def get_imbalance(self, token_id: str, depth: int = 5) -> float:
@@ -266,14 +273,19 @@ class OrderbookManager:
                     raw = await asyncio.wait_for(ws.recv(), timeout=min(remaining, 0.5))
                     if isinstance(raw, str) and "INVALID" in raw:
                         import time as _t
+                        _RETRY_SCHEDULE = [30.0, 60.0, 90.0, 120.0]
                         self._invalid_tokens[tid] = _t.time()
-                        logger.warning(f"WS INVALID: {tid[:30]}... (已标记 {len(self._invalid_tokens)} 个, {self._invalid_retry_s:.0f}s后重试)")
+                        retry_n = self._invalid_retry_counts.get(tid, 0)
+                        self._invalid_retry_counts[tid] = retry_n + 1
+                        wait_s = _RETRY_SCHEDULE[min(retry_n, len(_RETRY_SCHEDULE) - 1)]
+                        logger.warning(f"WS INVALID: {tid[:30]}... (已标记 {len(self._invalid_tokens)} 个, {wait_s:.0f}s后重试, 第{retry_n+1}次)")
                         raise _InvalidTokenError(tid)
                     self._handle_message(raw)
                     got_data = True
                 except asyncio.TimeoutError:
                     break
             self._ws_subscribed.add(tid)
+            self._invalid_retry_counts.pop(tid, None)  # 激活成功，清除退避计数
             valid_count += 1
 
         # 排水检查：读取残余消息，忽略延迟 INVALID

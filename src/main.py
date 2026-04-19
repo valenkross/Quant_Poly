@@ -118,6 +118,9 @@ class TradingEngine:
         self._signals: dict[str, Signal] = {}
         self._running = False          # 程序主循环是否运行
         self._balance: float = 0.0
+        # CrossMarket sibling mid 快照缓存：market_id → (mid_up, remaining_s, interval_min, timestamp)
+        # 当 5min token INVALID 导致 OB 无数据时，用 60s 内的快照维持 CrossMarket 信号
+        self._sibling_mid_cache: dict[str, tuple] = {}
 
         # 交易状态机
         if self.dry_run:
@@ -649,6 +652,9 @@ class TradingEngine:
                 seconds_remaining=time_remaining,
             )
             # 注入跨市场兄弟市场数据（M5 CrossMarketModel 需要）
+            # 当 5min token INVALID 时，用 60s 内的快照维持 CrossMarket 信号
+            _SIBLING_CACHE_TTL = 60.0
+            import time as _time_mod
             sibling_mid_up = None
             sibling_remaining_s = None
             sibling_interval = None
@@ -662,7 +668,27 @@ class TradingEngine:
                         sibling_mid_up = book_s.mid_price
                         sibling_remaining_s = m2.seconds_remaining
                         sibling_interval = m2.interval_minutes
+                        # 更新快照缓存
+                        self._sibling_mid_cache[m2.market_id] = (
+                            sibling_mid_up, sibling_remaining_s, sibling_interval, _time_mod.time()
+                        )
                         break
+                    else:
+                        # OB 无数据（token INVALID），尝试用快照
+                        cached = self._sibling_mid_cache.get(m2.market_id)
+                        if cached:
+                            _c_mid, _c_rem, _c_intv, _c_ts = cached
+                            _age = _time_mod.time() - _c_ts
+                            if _age < _SIBLING_CACHE_TTL and _c_rem > 60:
+                                # 快照中的剩余时间需减去流逝时间
+                                sibling_mid_up = _c_mid
+                                sibling_remaining_s = max(0, _c_rem - _age)
+                                sibling_interval = _c_intv
+                                logger.debug(
+                                    f"[CrossMarket] sibling {m2.market_id[:16]} OB无数据，"
+                                    f"使用 {_age:.0f}s 前快照 mid={_c_mid:.3f}"
+                                )
+                                break
             market_view.sibling_mid_up = sibling_mid_up
             market_view.sibling_remaining_s = sibling_remaining_s
             market_view.sibling_interval = sibling_interval
