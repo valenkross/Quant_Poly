@@ -328,7 +328,11 @@ class TradingEngine:
                         seconds=m.interval_minutes * 60
                     )
                     if window_start <= now_dt:
-                        eligible.append(m)  # 已开窗
+                        # 开窗后至少等 60s 再订阅：Polymarket CLOB token 需要约 60s 才在 WS 上激活
+                        # 过早订阅会收到 INVALID OPERATION，导致 WS 重连死循环
+                        time_since_open = (now_dt - window_start).total_seconds()
+                        if time_since_open >= 60:
+                            eligible.append(m)
                     elif len(eligible) < 2:
                         # 最多预订阅 1 个即将开窗的市场（距开窗 < 60s）
                         time_to_window = (window_start - now_dt).total_seconds()

@@ -84,7 +84,7 @@ class OrderbookManager:
         self._subscribed: set[str] = set()          # 期望订阅的 token 集合
         self._ws_subscribed: set[str] = set()        # WS 上实际已订阅的 token
         self._invalid_tokens: dict[str, float] = {}  # WS 拒绝的 token → 标记时间戳
-        self._invalid_retry_s = 30.0                  # INVALID token 重试间隔（秒）— 5min市场需要尽快重试
+        self._invalid_retry_s = 120.0                 # INVALID token 重试间隔（秒）— 新开窗市场token需要等Polymarket激活
         self._running = False
         self._ws_task: Optional[asyncio.Task] = None
         self._ws: Optional[websockets.WebSocketClientProtocol] = None
