@@ -719,6 +719,8 @@ class TradingEngine:
                     self._signals[market.market_id] = sig
 
             # Displacement / CrossMarket / Bayesian（全时段补充，按优先级尝试）
+            # ★ Fix: 补充入场必须通过 min_confidence 门（复盘：贝叶斯 conf=0.41 绕过 0.70 阈值触发 force_fak）
+            _min_conf = self.config["strategy"].get("min_confidence", 0.70)
             if sig.action != "BUY":
                 for model_key, strategy_label in [
                     ("displacement", "displacement"),
@@ -727,6 +729,12 @@ class TradingEngine:
                 ]:
                     m_sig = model_signals.get(model_key)
                     if m_sig and m_sig.is_active:
+                        if m_sig.confidence < _min_conf:
+                            logger.info(
+                                f"[{strategy_label}] 补充入场置信度不足: conf={m_sig.confidence:.2f} "
+                                f"< {_min_conf:.2f}，跳过 市场={market.market_id[:16]}"
+                            )
+                            continue
                         sig.action = "BUY"
                         sig.direction = m_sig.direction
                         sig.edge = m_sig.edge
