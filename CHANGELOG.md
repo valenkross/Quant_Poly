@@ -1,5 +1,25 @@
 # 修订记录
 
+## 2026-04-19（续）
+
+### 执行层优化
+
+#### feat: SELL UP 备选入场 — 利用 UP 侧流动性做空 (`src/execution/order_manager.py`, `src/execution/position_manager.py`)
+- **问题**：DOWN 信号时（BTC 暴跌），DN token asks 被市场做市商清空，BUY DN 路径"订单簿为空"，错过高胜率入场
+- **原理**：`SELL UP @bid_up ≡ BUY DN @(1-bid_up)`，两者 P&L 完全相同
+  - 收到 bid_up USDC/份，锁定 (1-bid_up) USDC/份作 USDC 抵押
+  - DOWN 结算：取回抵押，净利润 = bid_up/份
+- **触发条件**：DOWN 信号 + DN `_calc_gtc_price` 返回 None（ask_dn > fair_value）→ 检查 UP bid 侧
+- **实现**：
+  - `GtcOrderState.entry_side`：新增字段区分 "BUY"（买DN）/ "SELL"（卖UP）
+  - `_try_sell_up_entry()`：检查 UP bid 深度 + edge，挂 GTC SELL UP
+  - `_on_gtc_filled()`：SELL UP 成交时以等价DN成本（1-sell_price）记账
+  - `_simulate_gtc_fill()`：干跑时检查 UP bid 侧
+  - `_place_exit_gtc/_manage_exit_gtc/_place_exit_fak_buy_up`：SELL UP 仓位退出改用 BUY UP 平空
+  - `Position.entry_side`：持久化 entry_side 到 positions.json
+
+---
+
 ## 2026-04-19
 
 ### 执行层优化
