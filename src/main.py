@@ -551,6 +551,34 @@ class TradingEngine:
             else:
                 logger.info("当前无活跃窗口市场")
 
+        # ====== OB 数据降级：当前市场无 OB 数据时，提升有数据的兄弟市场 ======
+        # 场景：新 5min 市场 token 尚未激活（INVALID），OB 无数据
+        # 同期 15min 市场有 OB 数据且信号强烈，但被"非当前窗口"规则拦截
+        # 修复：若当前市场双边 OB 均为空，从活跃市场中找有数据的替代市场
+        if current_market is not None:
+            _cur_has_ob = (
+                self.ob_manager.get_book(current_market.token_id_up) is not None
+                or self.ob_manager.get_book(current_market.token_id_down) is not None
+            )
+            if not _cur_has_ob:
+                _fb_now = datetime.now(timezone.utc)
+                for _fm in self._active_markets:
+                    if _fm.market_id == current_market.market_id:
+                        continue
+                    if self.pos_mgr.is_settled(_fm.market_id):
+                        continue
+                    _fw_start = _fm.resolution_time - timedelta(seconds=_fm.interval_minutes * 60)
+                    if not (_fw_start <= _fb_now <= _fm.resolution_time):
+                        continue
+                    if (self.ob_manager.get_book(_fm.token_id_up) is not None
+                            or self.ob_manager.get_book(_fm.token_id_down) is not None):
+                        logger.info(
+                            f"[OB降级] {current_market.market_id[:16]} 无OB数据 → "
+                            f"切换至 {_fm.market_id[:16]}({_fm.interval_minutes}min)"
+                        )
+                        current_market = _fm
+                        break
+
         # ====== 阶段 0：套利扫描（已禁用）======
         # 套利模块在快到期市场买入便宜 token 但结算归零，导致亏损
         # 待修复：限制仅在 seconds_remaining > 120s 时执行
