@@ -57,12 +57,21 @@ class CrossMarketModel(BaseSignalModel):
         self.min_active_window_s = cfg.get("min_active_window_s", 30)
         # sibling 可信度要求：sibling 市场剩余时间必须 > X 秒（太早的 sibling mid 不稳定）
         self.min_sibling_remaining_s = cfg.get("min_sibling_remaining_s", 120)
+        # 当前市场需已开窗至少 X 秒：开窗早期价格发现未完成，mid 不可信（默认 90s）
+        # 5min 市场：开窗 90s 内 mid_up 通常是流动性黑洞低价，而非真实预测信号
+        self.min_time_since_open_s = cfg.get("min_time_since_open_s", 90)
 
     def is_ready(self, market, btc_feed, orderbook) -> bool:
         if not self.enabled:
             return False
         t = getattr(market, "time_remaining_s", getattr(market, "seconds_remaining", 0))
         if not (self.min_active_window_s < t <= self.max_active_window_s):
+            return False
+        # 当前市场已开窗时间必须 >= min_time_since_open_s
+        # 5min 市场开窗早期（<90s）mid 处于价格发现阶段，不能作为领先信号使用
+        interval_s = getattr(market, "interval_minutes", 5) * 60
+        time_since_open = interval_s - t
+        if time_since_open < self.min_time_since_open_s:
             return False
         # 需要 sibling_mid_up 被注入
         sibling_mid = getattr(market, "sibling_mid_up", None)

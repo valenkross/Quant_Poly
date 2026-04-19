@@ -554,6 +554,9 @@ class TradingEngine:
         # 场景：新 5min 市场 token 尚未激活（INVALID），OB 无数据
         # 同期 15min 市场有 OB 数据且信号强烈，但被"非当前窗口"规则拦截
         # 修复：若当前市场双边 OB 均为空，从活跃市场中找有数据的替代市场
+        # ★ 注意：_ob_fallback_active=True 时只允许退出，禁止新开仓
+        #         15min 是不同品种，不能因 5min 无数据就强推入场
+        _ob_fallback_active = False
         if current_market is not None:
             _cur_has_ob = (
                 self.ob_manager.get_book(current_market.token_id_up) is not None
@@ -573,9 +576,11 @@ class TradingEngine:
                             or self.ob_manager.get_book(_fm.token_id_down) is not None):
                         logger.info(
                             f"[OB降级] {current_market.market_id[:16]} 无OB数据 → "
-                            f"切换至 {_fm.market_id[:16]}({_fm.interval_minutes}min)"
+                            f"切换至 {_fm.market_id[:16]}({_fm.interval_minutes}min) "
+                            f"[仅允许退出，禁止新开仓]"
                         )
                         current_market = _fm
+                        _ob_fallback_active = True
                         break
 
         # ====== 阶段 0：套利扫描（已禁用）======
@@ -646,6 +651,7 @@ class TradingEngine:
                 token_id_up=market.token_id_up,
                 token_id_dn=market.token_id_down,
                 seconds_remaining=time_remaining,
+                interval_minutes=market.interval_minutes,
             )
             # 注入跨市场兄弟市场数据（M5 CrossMarketModel 需要）
             # 当 5min token INVALID 时，用 60s 内的快照维持 CrossMarket 信号
@@ -787,6 +793,14 @@ class TradingEngine:
                 continue
             # GTC 模式：已有挂单则跳过（由 lifecycle 管理）
             if self.order_mgr.entry_mode == "gtc" and self.order_mgr.get_gtc_order(market.market_id):
+                continue
+
+            # ====== OB降级保护：降级模式下禁止新开仓 ======
+            if _ob_fallback_active:
+                logger.info(
+                    f"[OB降级] 禁止新开仓 市场={market.market_id[:16]} "
+                    f"(5min无OB，当前交易于{current_market.market_id[:16]})"
+                )
                 continue
 
             # ====== 方案A：流动性截止门 ======
