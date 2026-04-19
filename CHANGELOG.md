@@ -4,6 +4,12 @@
 
 ### 执行层优化
 
+#### fix: 信号系统感知 SELL UP edge (`src/strategy/signal.py`)
+- **问题**：DOWN 信号只计算 BUY DN edge（`fv_dn - ask_dn`）。BTC 急跌时 `ask_dn` 飙至 0.94，`edge_dn=-0.056` → `signal=NONE`，`_try_sell_up_entry` 永远不触发
+- **实际 SELL UP edge**：`fv_dn - (1 - bid_up)` = 0.884 - 0.35 = **+0.534**（巨大正 edge，被完全忽略）
+- **修复**：计算 `edge_down` 后，立即算 SELL UP edge = `fv_dn - (1 - bid_up)`，取 `max(edge_down, sell_up_edge)`
+- **效果**：崩盘场景信号正确输出 DOWN，order_manager 的 `_try_sell_up_entry` fallback 路径才能实际触发
+
 #### feat: SELL UP 备选入场 — 利用 UP 侧流动性做空 (`src/execution/order_manager.py`, `src/execution/position_manager.py`)
 - **问题**：DOWN 信号时（BTC 暴跌），DN token asks 被市场做市商清空，BUY DN 路径"订单簿为空"，错过高胜率入场
 - **原理**：`SELL UP @bid_up ≡ BUY DN @(1-bid_up)`，两者 P&L 完全相同
