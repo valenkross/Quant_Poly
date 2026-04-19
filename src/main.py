@@ -721,6 +721,7 @@ class TradingEngine:
             # Displacement / CrossMarket / Bayesian（全时段补充，按优先级尝试）
             # ★ Fix: 补充入场必须通过 min_confidence 门（复盘：贝叶斯 conf=0.41 绕过 0.70 阈值触发 force_fak）
             _min_conf = self.config["strategy"].get("min_confidence", 0.70)
+            _consensus_thresh = self.config["strategy"].get("market_consensus_threshold", 0.58)
             if sig.action != "BUY":
                 for model_key, strategy_label in [
                     ("displacement", "displacement"),
@@ -733,6 +734,20 @@ class TradingEngine:
                             logger.info(
                                 f"[{strategy_label}] 补充入场置信度不足: conf={m_sig.confidence:.2f} "
                                 f"< {_min_conf:.2f}，跳过 市场={market.market_id[:16]}"
+                            )
+                            continue
+                        # market_consensus 检查：市场 mid 强烈偏向对手方时拒绝逆势补充入场
+                        # 复盘：mid=0.963(UP)时贝叶斯做DOWN，市场共识压倒模型预测
+                        _mid = sig.market_mid_up if hasattr(sig, 'market_mid_up') else 0.5
+                        _against_consensus = (
+                            (m_sig.direction == "DOWN" and _mid > _consensus_thresh) or
+                            (m_sig.direction == "UP"   and (1 - _mid) > _consensus_thresh)
+                        )
+                        if _against_consensus:
+                            logger.info(
+                                f"[{strategy_label}] 补充入场逆市场共识: "
+                                f"方向={m_sig.direction} mid_up={_mid:.3f} 阈值={_consensus_thresh:.2f}，"
+                                f"跳过 市场={market.market_id[:16]}"
                             )
                             continue
                         sig.action = "BUY"
