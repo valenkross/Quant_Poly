@@ -857,7 +857,7 @@ class OrderManager:
                             continue  # 用真实价格重试
                     # REST 也无 bid → 订单簿真的空了
                     if is_stop_exit:
-                        # 止损场景：逐档火速甩卖，争取任意成交
+                        # 止损场景：逐档火速甩卖（FAK），争取任意成交
                         for fire_price in [0.10, 0.05, 0.02]:
                             if fire_price < min_acceptable:
                                 break
@@ -873,6 +873,25 @@ class OrderManager:
                             )
                             if result is not None:
                                 break
+                        # FAK 全部失败（流动性完全枯竭）→ 挂 GTC @ 0.02 作为 book anchor
+                        # GTC 留在订单簿中，任何投机买家（如买 0.02 彩票）都能成交
+                        # 2012527 复盘：FAK 8次失败后持仓卡死，GTC anchor 可在恢复流动性时自动成交
+                        if result is None:
+                            try:
+                                anchor_price = max(0.02, min_acceptable)
+                                logger.warning(
+                                    f"SELL GTC兜底: FAK全部失败，挂GTC@{anchor_price:.2f} "
+                                    f"等待流动性恢复 市场={market_id[:20]}"
+                                )
+                                result = await self.client.place_limit_order(
+                                    token_id=position.token_id,
+                                    side="SELL",
+                                    price=anchor_price,
+                                    size=sell_shares,
+                                    order_type=OrderType.GTC,
+                                )
+                            except Exception as _gtc_e:
+                                logger.error(f"SELL GTC兜底失败: {_gtc_e} 市场={market_id[:20]}")
                         break  # 无论是否成交，不再继续主循环
                     else:
                         logger.info(
