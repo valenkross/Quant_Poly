@@ -1319,6 +1319,10 @@ class OrderManager:
                     f"市场={market_id[:20]}"
                 )
                 await self._cancel_gtc(state, reason="reprice")
+                # ★ 撤单后等 1.5s 再重挂：CLOB 需要时间释放已冻结担保金
+                # 不等待会导致新单立即报 "balance: 0"（担保仍计入旧订单）
+                import asyncio as _asyncio_gtc
+                await _asyncio_gtc.sleep(1.5)
                 return None  # 下轮 place_gtc_entry 会重新挂
 
         return state
