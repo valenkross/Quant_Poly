@@ -670,6 +670,21 @@ class SignalAggregator:
         edge_up = fv_up - ask_up      # 买 UP 的 edge
         edge_down = fv_down - ask_down  # 买 DOWN 的 edge
 
+        # SELL UP 备选 edge（崩盘场景修复）：
+        # DN asks 被扫空时 ask_down 飙升 → edge_down < 0，信号失火
+        # SELL UP @ bid_up ≡ BUY DN @ (1-bid_up)，P&L 完全相同
+        # SELL UP edge = fv_dn - (1 - bid_up) — 取 BUY DN / SELL UP 两者中较好的
+        if book_up is not None and book_up.best_bid is not None and book_up.best_bid > 0:
+            _bid_up = book_up.best_bid
+            _sell_up_edge = fv_down - (1.0 - _bid_up)
+            if _sell_up_edge > edge_down:
+                logger.debug(
+                    f"SELL UP edge={_sell_up_edge:.4f} > BUY DN edge={edge_down:.4f} "
+                    f"(bid_up={_bid_up:.3f} fv_dn={fv_down:.3f} ask_dn={ask_down:.3f})"
+                    f"，使用 SELL UP 路径"
+                )
+                edge_down = _sell_up_edge
+
         # Flat zone 时 edge 强制归零（v5.1 修复）
         # fv=0.50 是被平盘区过滤器强制设定的中性态，不是交易信号
         # 此时 edge = 0.50 - ask 是虚假 edge（来自市场 ask 偏低，不是我们有方向判断）
