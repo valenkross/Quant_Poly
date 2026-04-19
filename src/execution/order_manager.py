@@ -753,7 +753,12 @@ class OrderManager:
         min_acceptable = 0.02 if is_stop_exit else max(position.avg_price * 0.30, 0.05)
         result = None
         actual_sell_price = sell_price
-        sell_shares = shares
+        # ★ Fix: 以 98.5% 记录份额作为初始卖出量
+        # 根因：Polymarket CLOB 约扣 1.5-3% 手续费（从 token 数量而非 USDC 中扣除），
+        # 导致 position.shares（记录请求量）> 实际到账量。
+        # 若以 100% 份额起步必然首次失败 → 触发 error-parse 修正 → 浪费一次 retry。
+        # 98.5% 缓冲覆盖已观察到的最大缺口（~3%），消除系统性首次失败。
+        sell_shares = round(shares * 0.985, 2)
         balance_adjusted = False  # 是否已根据链上余额调整
 
         # ★ 改进1: 止损退出前先用 REST 查询真实 bid
@@ -819,7 +824,17 @@ class OrderManager:
             last_err = self.client.last_error_msg or ""
             if "not enough balance" in last_err and not balance_adjusted:
                 actual_bal = self._parse_balance_from_error(last_err)
-                if actual_bal and actual_bal > 0:
+                # balance=0：token不存在（已结算/错误token），继续重试无意义
+                # 根因：外部结算已清空token，pos_mgr仍持有记录，每5s触发一次重试
+                # 直接清理内存持仓并返回，等待结算回调更新pos_mgr
+                if actual_bal == 0:
+                    logger.warning(
+                        f"SELL 检测到 balance=0：token已结算或不存在，"
+                        f"停止重试并清理内存持仓 市场={market_id[:20]}"
+                    )
+                    self.pos_mgr._settled_ids.add(market_id)
+                    break
+                if actual_bal > 0:
                     old_shares = sell_shares
                     sell_shares = round(actual_bal * 0.99, 2)  # 留 1% 裕量
                     balance_adjusted = True
