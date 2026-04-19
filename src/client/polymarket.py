@@ -281,15 +281,31 @@ class PolymarketClient:
         return self._fetch_proxy_wallet(eoa)
 
     def get_balance(self) -> float:
-        """返回 USDC.e 余额（proxy wallet 链上余额）。"""
-        proxy = self.get_proxy_wallet()
-        if not proxy:
-            logger.warning("无法获取 proxy wallet，尝试 CLOB 余额")
+        """返回 CLOB 可用担保余额（即实际可下单金额）。
+
+        原先查询链上 proxy wallet USDC.e 余额，但该值与 CLOB 内部余额经常不一致：
+        - 链上余额反映 proxy wallet 持有的 USDC.e（含未结算头寸）
+        - CLOB 内部余额才是真正可用于下单的担保金
+        两者不同步时会出现"链上有钱但 CLOB 下单报 balance:0"的问题。
+
+        改为直接查询 CLOB 的 get_balance_allowance，确保显示值 = 可下单值。
+        CLOB 返回的 balance 单位为 6 位精度整数（微 USDC），除以 1e6 得 USDC。
+        """
+        try:
             params = BalanceAllowanceParams(asset_type=AssetType.COLLATERAL)
             resp = self._client.get_balance_allowance(params)
-            return float(resp.get("balance", 0))
+            bal_raw = resp.get("balance", 0)
+            # CLOB 返回 6 位精度 string（如 "48504027"）或 int
+            clob_bal = float(bal_raw) / 1e6 if isinstance(bal_raw, str) else float(bal_raw)
+            return clob_bal
+        except Exception as e:
+            logger.warning(f"CLOB 余额查询失败，回退链上查询: {e}")
 
-        # 查询 proxy wallet 的 USDC.e 链上余额
+        # 回退：查询 proxy wallet 链上 USDC.e 余额
+        proxy = self.get_proxy_wallet()
+        if not proxy:
+            logger.error("无法获取 proxy wallet，余额查询失败")
+            return -1.0
         call_data = "0x70a08231" + proxy.lower().replace("0x", "").zfill(64)
         payload = json.dumps({
             "jsonrpc": "2.0",
@@ -305,7 +321,6 @@ class PolymarketClient:
             "https://polygon.gateway.tenderly.co",
             "https://rpc-mainnet.matic.quiknode.pro",
         ]
-        last_err: Optional[str] = None
         for rpc in rpcs:
             try:
                 import urllib.request
@@ -317,21 +332,12 @@ class PolymarketClient:
                 result = json.loads(resp.read())
                 hex_val = result.get("result", "0x")
                 if hex_val and hex_val != "0x":
+                    logger.warning("使用链上余额作为回退（可能与 CLOB 可用余额不同）")
                     return int(hex_val, 16) / 1e6
-            except Exception as e:
-                last_err = f"{type(e).__name__}: {e}"
+            except Exception:
                 continue
-        # 所有 RPC 都失败 → 回退到 CLOB API（proxy wallet 对应的 collateral 余额）
-        logger.warning(f"链上余额查询失败（所有 RPC），回退 CLOB: {last_err}")
-        try:
-            params = BalanceAllowanceParams(asset_type=AssetType.COLLATERAL)
-            resp = self._client.get_balance_allowance(params)
-            bal_raw = resp.get("balance", 0)
-            # CLOB 返回 6 位精度 string
-            return float(bal_raw) / 1e6 if isinstance(bal_raw, str) else float(bal_raw)
-        except Exception as e:
-            logger.error(f"CLOB 余额回退也失败: {e}")
-            return -1.0  # 负值代表查询失败，由调用方区分"真·0 余额"和"查询失败"
+        logger.error("CLOB 和链上余额均查询失败")
+        return -1.0
 
     async def get_trades_vwap(self, order_id: str) -> float:
         """
