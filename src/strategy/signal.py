@@ -1010,14 +1010,28 @@ class SignalAggregator:
                 cl_says_up = (cl_price >= market.start_price)
                 cl_disp_pct = abs(cl_price - market.start_price) / market.start_price * 100
 
-                # Chainlink 在对面方向偏移 > 0.03%（~$22）→ 结算大概率反方向
-                if cl_says_up != pos_wants_up and cl_disp_pct > 0.03:
+                # ★ 区间自适应止损阈值：15min 市场剩余时间长，0.03% 属噪声，需更高阈值
+                interval = getattr(market, "interval_minutes", 5)
+                if interval == 15:
+                    if time_remaining > 180:
+                        cl_stop_threshold = 0.15   # T>3min：需要 ~$112 偏移才止损
+                    elif time_remaining > 90:
+                        cl_stop_threshold = 0.10   # T=90-180s：对应高准确率区间
+                    elif time_remaining > 30:
+                        cl_stop_threshold = 0.05   # T=30-90s：逐步收紧
+                    else:
+                        cl_stop_threshold = 0.03   # T≤30s：临近结算，与 5min 相同
+                else:
+                    cl_stop_threshold = 0.03       # 5min 市场：保持原阈值不变
+
+                # Chainlink 在对面方向偏移超过阈值 → 结算大概率反方向
+                if cl_says_up != pos_wants_up and cl_disp_pct > cl_stop_threshold:
                     logger.info(
                         f"Chainlink 止损: {position.direction} 但 CL={'UP' if cl_says_up else 'DOWN'} "
-                        f"CL偏移={cl_disp_pct:.3f}% CL=${cl_price:,.2f} "
-                        f"开盘=${market.start_price:,.2f} "
+                        f"CL偏移={cl_disp_pct:.3f}% 阈值={cl_stop_threshold:.3f}% "
+                        f"CL=${cl_price:,.2f} 开盘=${market.start_price:,.2f} "
                         f"sell@{sell_price:.3f} spread={spread:.3f} "
-                        f"T={time_remaining:.0f}s 市场={market.market_id[:20]}"
+                        f"T={time_remaining:.0f}s {interval}min市场={market.market_id[:20]}"
                     )
                     return self._sell_signal(
                         market, position, sell_price, vol, time_remaining,
