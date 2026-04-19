@@ -827,19 +827,19 @@ class OrderManager:
                 # balance=0：token不存在（已结算/错误token），继续重试无意义
                 # 根因：外部结算已清空token，pos_mgr仍持有记录，每5s触发一次重试
                 # 直接清理内存持仓并返回，等待结算回调更新pos_mgr
-                if actual_bal == 0:
+                if actual_bal is not None and actual_bal == 0:
                     logger.warning(
                         f"SELL 检测到 balance=0：token已结算或不存在，"
                         f"停止重试并清理内存持仓 市场={market_id[:20]}"
                     )
                     self.pos_mgr._settled_ids.add(market_id)
                     break
-                if actual_bal > 0:
-                    old_shares = sell_shares
+                old_shares = sell_shares
+                if actual_bal is not None and actual_bal > 0:
+                    # 能解析出真实余额 → 精确修正
                     sell_shares = round(actual_bal * 0.99, 2)  # 留 1% 裕量
-                    balance_adjusted = True
                     logger.warning(
-                        f"SELL 余额修正: 记录={old_shares:.2f} 实际={actual_bal:.4f} "
+                        f"SELL 余额精确修正: 记录={old_shares:.2f} 实际={actual_bal:.4f} "
                         f"→ 调整为 {sell_shares:.2f}份 市场={market_id[:20]}"
                     )
                     # 修正 position_manager 中的份额记录
@@ -849,7 +849,15 @@ class OrderManager:
                             f"持仓份额修正: {old_shares:.2f} → {actual_bal:.4f} "
                             f"(检测到双重记录) 市场={market_id[:20]}"
                         )
-                    continue  # 用修正后的份额立即重试，不降价
+                else:
+                    # 无法解析余额（API格式变化） → 保守降5%重试
+                    sell_shares = round(sell_shares * 0.95, 2)
+                    logger.warning(
+                        f"SELL 余额格式未知，降5%重试: {old_shares:.2f} → {sell_shares:.2f}份 "
+                        f"市场={market_id[:20]} err={last_err[:80]}"
+                    )
+                balance_adjusted = True
+                continue  # 用修正后的份额立即重试，不降价
 
             # ★ v5.3: FAK "no orders found" → 用 REST API 获取实时 OB
             if "no orders found to match" in last_err:
