@@ -276,15 +276,17 @@ class OrderbookManager:
             self._ws_subscribed.add(tid)
             valid_count += 1
 
-        # 排水检查：读取残余消息，检测延迟的 INVALID
+        # 排水检查：读取残余消息，忽略延迟 INVALID
+        # 注意：排水阶段的 INVALID 通常来自上一个连接的残留数据，
+        # 不代表当前订阅有问题，不需要触发重连（这是重连风暴的根源）
         drain_end = asyncio.get_event_loop().time() + 1.5
         while asyncio.get_event_loop().time() < drain_end:
             try:
                 raw = await asyncio.wait_for(ws.recv(), timeout=0.5)
                 if isinstance(raw, str) and "INVALID" in raw:
-                    logger.warning(f"排水阶段检测到延迟 INVALID (已标记)")
-                    # 无法确定是哪个 token，但连接已毒化
-                    raise _InvalidTokenError("drain_phase")
+                    logger.debug(f"排水阶段延迟 INVALID（已忽略，来自上一连接残留）")
+                    # 不再 raise，recv_loop 会处理真正的 INVALID
+                    continue
                 self._handle_message(raw)
             except asyncio.TimeoutError:
                 break
