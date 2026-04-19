@@ -77,9 +77,15 @@ strategy:
   # v8: 趋势感知过滤（防止逆势入场 — 根因：持续单向行情中短期反弹触发错误信号）
   trend_filter:
     enabled: true
-    lookback_s: [300, 600]          # 5分钟 + 10分钟双窗口确认
-    min_trend_pct: 0.05             # BTC 需移动 > 0.05% 才构成趋势（$37.5 on $75k），防震荡误判
-    counter_trend_edge_mult: 1.8    # 逆势信号需要 1.8× min_edge（~18% edge 才放行）
+    lookback_s: [300, 600]          # 短期：5分钟 + 10分钟双窗口（逆势需更高edge）
+    min_trend_pct: 0.05             # BTC 需移动 > 0.05% 才构成短期趋势，防震荡误判
+    counter_trend_edge_mult: 1.8    # 逆短期势信号需要 1.8× min_edge 才放行
+    # v8.1: 中期趋势硬阻断 — 复盘2012527：BTC 15-30min持续上涨，系统仍做DOWN崩盘-$4.72
+    long_lookback_s: [900, 1800]    # 中期：15分钟 + 30分钟（两者均超阈值才触发硬阻断）
+    long_trend_min_pct: 0.10        # BTC 需移动 > 0.10%（$75 on $75k）才构成中期趋势
+    # Chainlink 跳空预警：BTC 3min 移动超过此阈值且方向不利 → 预防性退出
+    # Chainlink 触发阈值 0.5%，提前在 0.35% 时退出（约留 $26 缓冲），防止流动性枯竭时FAK失败
+    cl_warning_pct: 0.35
   exit_max_spread: 0.12         # 退出 spread 门槛：spread > 12c 时禁止卖出，持仓到结算
 
   # S7: 时间窗口过滤（Kropanchik BTC 5/15m 手册）

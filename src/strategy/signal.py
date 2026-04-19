@@ -137,6 +137,12 @@ class SignalAggregator:
         self.trend_lookback_s: list[float] = trend_cfg.get("lookback_s", [300, 600])
         self.trend_min_pct = trend_cfg.get("min_trend_pct", 0.05)
         self.counter_trend_edge_mult = trend_cfg.get("counter_trend_edge_mult", 1.8)
+        # v8.1: 中期趋势硬阻断（15-30min）— 短期信号逆中期趋势时无条件拒绝入场
+        # 动机：2012527复盘 — 短期做DOWN但BTC 15min整体上涨，崩盘-$4.72
+        self.long_lookback_s: list[float] = trend_cfg.get("long_lookback_s", [900, 1800])
+        self.long_trend_min_pct: float = trend_cfg.get("long_trend_min_pct", 0.10)
+        # Chainlink 跳空预警阈值：BTC 3min 移动超过此比例 → 预防性退出
+        self.cl_warn_pct: float = trend_cfg.get("cl_warning_pct", 0.35)
 
         # ====== v4 新增策略 ======
         # S3: Markov-MC 路径模拟器
@@ -887,6 +893,26 @@ class SignalAggregator:
                             f"edge={abs_edge:.4f} >= 门槛={required_edge:.4f} 市场={market.market_id[:16]}"
                         )
 
+        # ====== v8.1: 中期趋势硬阻断（15-30min 窗口）======
+        # 短期信号哪怕 edge 再高，若与 BTC 中期趋势相反 → 无条件拒绝
+        # 动机：2012527 — BTC 15min 整体上涨，系统仍做 DOWN，流动性崩盘 -$4.72
+        if action == "BUY" and self.trend_filter_enabled:
+            long_chg = [btc_feed.price_change_pct(s) for s in self.long_lookback_s]
+            long_valid = [c for c in long_chg if c is not None]
+            if len(long_valid) >= 1:
+                long_up = all(c > self.long_trend_min_pct for c in long_valid)
+                long_dn = all(c < -self.long_trend_min_pct for c in long_valid)
+                long_counter = (direction == "DOWN" and long_up) or (direction == "UP" and long_dn)
+                if long_counter:
+                    trend_dir = "UP" if long_up else "DOWN"
+                    chg_str = " ".join(f"{s:.0f}s:{c:+.3f}%" for s, c in zip(self.long_lookback_s, long_valid))
+                    logger.info(
+                        f"[中期趋势硬阻断] 逆{trend_dir}趋势: {direction} {chg_str} "
+                        f"edge={abs_edge:.4f} 市场={market.market_id[:16]}"
+                    )
+                    action = "NONE"
+                    direction = "NONE"
+
         # ====== Kelly 仓位 ======
         kelly_size = 0.0
         target_price = 0.0
@@ -1037,6 +1063,28 @@ class SignalAggregator:
                         market, position, sell_price, vol, time_remaining,
                         exit_reason="chainlink_stop", edge=0.0
                     )
+
+        # ====== 0.5: BTC 快速移动预警退出（Chainlink 跳空预防）======
+        # Chainlink 偏差触发阈值 0.5%，更新延迟 1-3min。
+        # 若 BTC 现货 3min 内已移动 > cl_warn_pct（默认0.35%，逼近触发线），
+        # 且方向对持仓不利 → Chainlink 大概率即将更新 → 流动性可能枯竭 → 主动退出。
+        # 2012527 复盘：BTC上涨后Chainlink更新，DOWN token bid 1秒内从0.50崩至0.23，FAK 8次失败
+        btc_3m = btc_feed.price_change_pct(180)
+        if btc_3m is not None and sell_price > 0:
+            against_pos = (
+                (position.direction == "DOWN" and btc_3m > self.cl_warn_pct) or
+                (position.direction == "UP"   and btc_3m < -self.cl_warn_pct)
+            )
+            if against_pos:
+                logger.warning(
+                    f"[CL预警] BTC 3min={btc_3m:+.3f}% 逼近Chainlink更新阈值 "
+                    f"持{position.direction}方向不利 sell@{sell_price:.3f} "
+                    f"T={time_remaining:.0f}s 市场={market.market_id[:20]}"
+                )
+                return self._sell_signal(
+                    market, position, sell_price, vol, time_remaining,
+                    exit_reason="cl_warning_exit", edge=0.0
+                )
 
         # 无法获取卖价 或 spread 太大 → 持有到结算
         if sell_price <= 0 or spread > self.exit_max_spread:
