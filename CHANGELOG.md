@@ -1,5 +1,20 @@
 # 修订记录
 
+## 2026-04-19
+
+### 执行层优化
+
+#### feat: 方案A — 流动性截止门（早入场策略）(`src/main.py`, `config/config.yaml`)
+- **问题**：Chainlink 信号在 T=22s 触发，此时订单簿 asks 已清空，所有入场尝试以"订单簿为空"失败
+- **根因**：Chainlink edge 较高（>0.15）触发 `force_fak`，FAK 路径检查订单簿为空，跳过下单
+- **方案A**：新增 `min_entry_remaining_s: 60`（可配置）截止门
+  - T >= 60s：允许 Displacement/Bayesian/CrossMarket/Chainlink 发起新 GTC 入场
+  - T < 60s：不再发起新入场（流动性窗口关闭），已挂 GTC 继续由 lifecycle 管理等待成交
+  - Chainlink 在 T<60s 阶段仅作方向验证，不再触发新单
+- **逻辑**：将入场机会从 T<30s（无流动性）前移到 T=60-240s（流动性充足窗口）
+
+---
+
 ## 2026-04-18
 
 ### 执行层优化

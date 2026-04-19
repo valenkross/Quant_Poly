@@ -735,6 +735,19 @@ class TradingEngine:
             if self.order_mgr.entry_mode == "gtc" and self.order_mgr.get_gtc_order(market.market_id):
                 continue
 
+            # ====== 方案A：流动性截止门 ======
+            # T < min_entry_remaining_s 时不发起新入场单：
+            #   - 早入场窗口（T=120-240s）：Displacement/Bayesian 应已挂好 GTC
+            #   - T<60s 时订单簿 asks 通常已被撤完，任何新单无法成交
+            #   - Chainlink 在此阶段仅验证已有 GTC 方向，不发起新单
+            _min_entry_t = self.config["execution"].get("min_entry_remaining_s", 60)
+            if time_remaining < _min_entry_t:
+                logger.info(
+                    f"[方案A] 流动性窗口关闭 T={time_remaining:.0f}s < {_min_entry_t}s，"
+                    f"跳过新入场 市场={market.market_id[:16]}"
+                )
+                continue
+
             # 风控
             order_size = sig.kelly_size_usdc if sig.kelly_size_usdc > 0 else self.config["execution"]["order_size_usdc"]
             allowed, allowed_size, reason = self.risk_mgr.check_order(
