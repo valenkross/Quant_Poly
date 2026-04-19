@@ -1,5 +1,52 @@
 # 修订记录
 
+## 2026-04-20
+
+### 复盘修复（基于 2026-04-19 实盘 15 笔亏损 -$29.9 USDC）
+
+#### fix: 中期趋势硬阻断 (`src/strategy/signal.py`, `config/config.yaml`)
+- **根因**：2012527 DOWN@0.53 → -$4.72：BTC 持续 15-30min 上涨，原趋势过滤仅覆盖 5-10min，逆势信号未被阻断
+- **修复**：新增 `long_lookback_s: [900, 1800]`，15min+30min 双窗口均超 `long_trend_min_pct: 0.10%` → 硬阻断逆势 BUY，不可通过 edge 乘数绕过
+- **配置**：`trend_filter.long_lookback_s`, `trend_filter.long_trend_min_pct`
+
+#### feat: Chainlink 跳空预警退出 (`src/strategy/signal.py`, `config/config.yaml`)
+- **根因**：2013294 UP bayesian_flip 退出后 DOWN 重入 → Chainlink 跳空瞬间流动性枯竭，FAK 无对手方 -$4.77
+- **原理**：BTC spot 可作为 Chainlink 更新的领先指标（Chainlink 触发阈值 0.5%），BTC 3min 移动 >0.35% 时 Chainlink 更新几乎必然发生
+- **修复**：`compute_exit` 新增 `cl_warning_exit` 优先级，BTC 3min 不利方向超阈值时预防性退出
+- **配置**：`trend_filter.cl_warning_pct: 0.35`
+
+#### fix: bayesian_flip 退出后封锁重入 (`src/main.py`)
+- **根因**：`bayesian_flip` 未加入 `settled_ids` 触发列表，翻转退出后同市场可立即重入
+- **修复**：`exit_reason == "bayesian_flip"` 时同步将 `market_id` 加入 `settled_ids`，阻断危险重入
+- 同时将 `"cl_warning_exit"` 也加入止损记录触发列表
+
+#### fix: FAK 全失败后 GTC 兜底单 (`src/execution/order_manager.py`)
+- **根因**：8 轮 FAK 全部失败（OB 流动性枯竭）后持仓悬空，无任何退出机制
+- **修复**：8 轮 FAK 均失败后，补挂 GTC 兜底单 `price = max(0.02, min_acceptable)`，至少锁定一个出场价
+
+#### fix: SELL 份额系统性缺口 (`src/execution/order_manager.py`)
+- **根因**：Polymarket CLOB 从 token 数量扣手续费（约 1.5-3%），`position.shares` 记录请求量 > 实际到账量，导致 138 次 "not enough balance"
+- **修复**：SELL 以 `shares * 0.985` 起步，覆盖已观察到的最大缺口
+- **注意**："not enough balance" 错误为 **SELL token 余额不足**，与 USDC 账户余额无关
+
+#### fix: SELL balance=0 无限重试 (`src/execution/order_manager.py`)
+- **根因**：token 已结算（外部清零），pos_mgr 仍持有记录，每 5s 触发一次重试，循环10分钟以上
+- **修复**：检测到 `actual_bal == 0` 时立即停止重试，将 market_id 加入 `settled_ids`
+
+#### fix: SELL 余额修正 None 安全 (`src/execution/order_manager.py`)
+- **根因**：`_parse_balance_from_error` 返回 `None` 时（API 格式变化），`None > 0` 抛 `TypeError`，退出循环崩溃
+- **修复**：`actual_bal is not None and actual_bal == 0` / `actual_bal is not None and actual_bal > 0`；None 时降 5% 兜底重试
+
+#### risk: 入场价上限 0.95→0.88 (`config/config.yaml`)
+- **根因**：2013563 UP@0.95 结算 $0 → -$4.75；@0.95 赔率 1:19，需胜率 >95% 才正期望
+- **修复**：`max_entry_price: 0.88`（@0.88 赔率 1:7.3，同时自动阻断 2012678 第5笔追单@0.94）
+
+#### risk: 最低剩余时间 45→70s (`config/config.yaml`)
+- **根因**：2013463/2013563 均在 <90s 窗口入场，OB 枯竭导致结算亏损
+- **修复**：`min_entry_remaining_s: 70`（保留 70-90s 窗口接收 Chainlink 信号）
+
+---
+
 ## 2026-04-19（续）
 
 ### 执行层优化
