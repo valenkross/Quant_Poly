@@ -113,7 +113,7 @@ execution:
   refresh_threshold: 0.02 # 当公允价值偏移超过此值时刷新挂单
   max_entry_price: 0.95   # 入场价上限（ask+tick 吃单式挂单，允许高概率市场入场）
   loop_interval_s: 3      # 主交易循环间隔（秒）
-  dry_run: true           # Dry-run 验证模式
+  dry_run: false          # 实盘模式
   min_order_usdc: 5.0     # Kelly 计算后的最低下单金额
   sell_cooldown_s: 15     # 卖出后冷却期（秒），防止振荡交易，冷却后允许同市场重入
 
