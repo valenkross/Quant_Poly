@@ -128,7 +128,7 @@ execution:
   gtc_cancel_grace_s: 15    # 信号消失后宽限期（秒），防止信心抖动引发撤单循环
 
   # Maker 退出（GTC SELL）
-  min_entry_remaining_s: 60      # 方案A: 流动性截止 — 剩余 < 60s 不发起新入场（订单簿枯竭）
+  min_entry_remaining_s: 45      # 方案A: 流动性截止 — 剩余 < 45s 不发起新入场（订单簿枯竭）
   exit_gtc_fallback_time_s: 30   # 剩余时间 < 此值时回退 FAK（秒）
   exit_gtc_reprice_drift: 0.02   # mid 漂移超过此值时撤单改价（USDC）
 
