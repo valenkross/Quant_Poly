@@ -738,6 +738,16 @@ class SignalAggregator:
             displacement_penalty = max(0.7, btc_displacement_pct / 0.02)
             confidence *= displacement_penalty
 
+        # ====== Bellman 入场期权价值调节 ======
+        # 原理（来自 Bellman 最优停止理论）：
+        #   - ask ≈ 0.50 时外在期权价值最大（最多退出灵活性）→ 允许正常门槛入场
+        #   - ask 趋极端（0.85+）时外在价值趋零（几乎赌结算）→ 必须更高 edge 才值得
+        # 期权价值 = 4 × ask × (1-ask)（二元方差，ask=0.50 时=1.0）
+        _entry_ask = ask_up if edge_direction == 1 else ask_down
+        _option_value = max(0.25, 4.0 * _entry_ask * (1.0 - _entry_ask))
+        _bellman_entry_mult = 1.0 / _option_value  # 0.50:×1.0; 0.70:×1.19; 0.80:×1.56; 0.88:×2.37
+        effective_min_edge *= _bellman_entry_mult
+
         # ====== 入场决策 ======
         # [DIAG] 每 30s 打印一次信号诊断（不管是否通过）
         import time as _diag_time
@@ -749,7 +759,7 @@ class SignalAggregator:
                 f"fv_up={fv_up:.3f} mid={market_mid_up:.3f} "
                 f"ask_up={ask_up:.3f} ask_dn={ask_down:.3f} "
                 f"edge_up={edge_up:.4f} edge_dn={edge_down:.4f} abs={abs_edge:.4f} "
-                f"min_edge={effective_min_edge:.4f} "
+                f"min_edge={effective_min_edge:.4f}(bellman×{_bellman_entry_mult:.2f}) "
                 f"obi={obi_raw:.3f} "
                 f"disp={btc_displacement_pct:.4f}% start=${start_price:,.2f} "
                 f"BTC=${current_price:,.2f}({'CL' if current_price != exchange_price else 'EX'}) vol={vol}"
