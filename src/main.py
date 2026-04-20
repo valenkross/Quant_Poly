@@ -829,10 +829,19 @@ class TradingEngine:
             # FAK 冷却防重复：纯 FAK 模式 或 GTC+force_fak 高edge场景均适用
             # 否则每 4s 交易循环对同一市场重复触发 FAK（FAK 不创建持仓/GTC记录，无法被原有 guard 拦截）
             import time as _time_mod
+            # OB重定价保护：fv与市场mid差异>25c说明做市商正在撤单重挂，ask侧空置
+            # 此时force_fak提交必然被拒（无对手方），禁用force_fak等OB重新稳定
+            _fv_mid_gap = abs((sig.fair_value_up or 0.5) - mid_up)
             _is_force_fak = (
                 self.order_mgr.entry_mode == "gtc"
                 and sig.edge >= self.order_mgr.fak_edge_threshold
+                and _fv_mid_gap < 0.25  # fv-mid差异≥25c时OB正在重定价，禁用force_fak
             )
+            if _fv_mid_gap >= 0.25:
+                logger.info(
+                    f"[OB重定价] force_fak已禁用 fv_up={sig.fair_value_up:.3f} mid={mid_up:.3f} "
+                    f"gap={_fv_mid_gap:.3f} 市场={market.market_id[:16]}"
+                )
             _will_use_fak = self.order_mgr.entry_mode == "fak" or _is_force_fak
             if _will_use_fak:
                 _fak_cooldown_s = self.config["execution"].get("fak_cooldown_s", 60)

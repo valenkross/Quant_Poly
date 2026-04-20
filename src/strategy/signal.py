@@ -742,10 +742,15 @@ class SignalAggregator:
         #   - ask ≈ 0.50 时外在期权价值最大（最多退出灵活性）→ 允许正常门槛入场
         #   - ask 趋极端（0.85+）时外在价值趋零（几乎赌结算）→ 必须更高 edge 才值得
         # 期权价值 = 4 × ask × (1-ask)（二元方差，ask=0.50 时=1.0）
+        # blocked 阶段（T<~30s）不允许入场，跳过此调节避免乘数爆炸（1/option_value→∞）
         _entry_ask = ask_up if edge_direction == 1 else ask_down
-        _option_value = max(0.25, 4.0 * _entry_ask * (1.0 - _entry_ask))
-        _bellman_entry_mult = 1.0 / _option_value  # 0.50:×1.0; 0.70:×1.19; 0.80:×1.56; 0.88:×2.37
-        effective_min_edge *= _bellman_entry_mult
+        if phase != "blocked":
+            _option_value = max(0.25, 4.0 * _entry_ask * (1.0 - _entry_ask))
+            _bellman_entry_mult = 1.0 / _option_value  # 0.50:×1.0; 0.70:×1.19; 0.80:×1.56; 0.88:×2.37
+            effective_min_edge *= _bellman_entry_mult
+        else:
+            _option_value = 1.0
+            _bellman_entry_mult = 1.0
 
         # ====== 入场决策 ======
         # [DIAG] 每 30s 打印一次信号诊断（不管是否通过）
