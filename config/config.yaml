@@ -87,6 +87,8 @@ strategy:
     # Chainlink 触发阈值 0.5%，提前在 0.35% 时退出（约留 $26 缓冲），防止流动性枯竭时FAK失败
     cl_warning_pct: 0.35
   exit_max_spread: 0.12         # 退出 spread 门槛：spread > 12c 时禁止卖出，持仓到结算
+  # Bellman 最优停止参数
+  bellman_overpriced_margin: 0.06  # 市场报价超过公允价值此幅度时止盈（6c，覆盖2%手续费+4c缓冲）
 
   # S7: 时间窗口过滤（Kropanchik BTC 5/15m 手册）
   # 5min 市场仅在剩余 active_window 内积极交易
