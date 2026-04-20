@@ -107,8 +107,7 @@ class SignalAggregator:
         # 贝叶斯翻转止损：对手方向 edge 超过此值 → 后验已翻转 → 退出
         self.exit_bayesian_threshold = exec_cfg.get("exit_bayesian_flip_threshold", 0.05)
         # Bellman 超价退出：bid 超过公允价值此幅度时市场溢价收购 → 止盈
-        strat_cfg = config.get("strategy", {})
-        self.bellman_overpriced_margin = strat_cfg.get("bellman_overpriced_margin", 0.06)
+        self.bellman_overpriced_margin = exec_cfg.get("bellman_overpriced_margin", 0.06)
 
         # Kelly 参数
         risk_cfg = config["risk"]
@@ -1162,26 +1161,28 @@ class SignalAggregator:
         # Bellman 洞察：持续持有的边际期权价值随剩余时间衰减。
         # 越接近到期，外在价值越低，应以更低利润触发退出。
         # 固定阈值（30%）几乎从不触发；衰减阈值在T=90s时降至约9%，使锁利更及时。
-        T_total = market.interval_minutes * 60  # 5min→300s / 15min→900s
-        t_ratio = max(0.0, time_remaining / T_total)
-        # 线性衰减：T_total时需full目标，T=0时需floor（5%，低于此则手续费不划算）
-        bellman_target = max(0.05, self.exit_target_pct * t_ratio)
-        if pnl_pct >= bellman_target:
-            logger.info(
-                f"Bellman目标利润: {position.direction} P&L={pnl_pct:.1%} >= "
-                f"target={bellman_target:.1%} (衰减={t_ratio:.2f} T={time_remaining:.0f}s) "
-                f"sell@{sell_price:.3f} spread={spread:.3f} 市场={market.market_id[:20]}"
-            )
-            return self._sell_signal(
-                market, position, sell_price, vol, time_remaining,
-                exit_reason="target_hit", edge=0.0
-            )
+        # 注：仅在 exit_time_s 窗口外生效，最后 30s 交给 time_exit/borderline_exit 逻辑
+        if time_remaining > self.exit_time_s:
+            T_total = max(1, getattr(market, "interval_minutes", 5)) * 60  # 防ZeroDivisionError
+            t_ratio = max(0.0, min(1.0, time_remaining / T_total))  # 限 [0,1] 防时钟偏差
+            # 线性衰减：T_total时需full目标，T=0时需floor（5%，低于此则手续费不划算）
+            bellman_target = max(0.05, self.exit_target_pct * t_ratio)
+            if pnl_pct >= bellman_target:
+                logger.info(
+                    f"Bellman目标利润: {position.direction} P&L={pnl_pct:.1%} >= "
+                    f"target={bellman_target:.1%} (衰减={t_ratio:.2f} T={time_remaining:.0f}s) "
+                    f"sell@{sell_price:.3f} spread={spread:.3f} 市场={market.market_id[:20]}"
+                )
+                return self._sell_signal(
+                    market, position, sell_price, vol, time_remaining,
+                    exit_reason="target_hit", edge=0.0
+                )
 
         # ====== 1b. Bellman 超价退出：市场报价超过我方公允价值 ======
         # 若 sell_price > fv_mine + margin，市场在溢价收购我方持仓。
         # Bellman 停止条件：stop_value > continuation_value → 立即止盈。
         # 仅在有正利润时触发（避免亏损时的假阳性）
-        if (current_btc and market.start_price > 0 and sell_price > 0
+        if (current_btc and market.start_price > 0
                 and pnl_pct > 0.02):
             fv_up_now = self._calc_fair_value_up(
                 current_btc, market.start_price, time_remaining, vol
