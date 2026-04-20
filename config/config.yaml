@@ -5,7 +5,7 @@ network:
   proxy: "http://127.0.0.1:7890"   # Clash 本地 HTTP 代理（仅用于 CLOB 下单）
 
 strategy:
-  min_edge: 0.10          # 最小入场 edge（v4: 提高门槛，小 edge 在 CL 偏差面前无意义）
+  min_edge: 0.08          # 最小入场 edge（v10: 0.10→0.08 放宽，低波动期主信号更易触发）
   fv_weight: 0.60         # Fallback: 对数正态信号权重
   obi_weight: 0.40        # Fallback: 订单簿失衡信号权重
   vol_window_min: 60      # 滚动波动率计算窗口（分钟）
@@ -68,7 +68,7 @@ strategy:
   fv_min: 0.05                  # FV 下限
   fv_max: 0.95                  # FV 上限
   market_consensus_threshold: 0.58  # 市场一致性门槛：mid > 58% 时禁止逆向交易（更尊重市场定价）
-  min_confidence: 0.70              # 最低置信度（v9: 0.35→0.70 — 实测conf<0.40段准确率60%，conf>0.70段69-78%）
+  min_confidence: 0.65              # 最低置信度（v10: 0.70→0.65 — 放宽补充模型入场门，低波动期 conf 普遍在 0.55-0.68）
 
   # v9: 窗口内 mid 漂移封锁（防止全错窗口连续入场同方向错误信号）
   # 根因：BTC短暂位移触发信号，Polymarket mid随后纠偏，但模型仍持续同方向出信号
