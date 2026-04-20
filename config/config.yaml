@@ -135,6 +135,7 @@ execution:
 
   # Maker 退出（GTC SELL）
   min_entry_remaining_s: 70      # 方案A: 流动性截止 — 剩余 < 70s 不发起新入场（复盘：<90s OB枯竭，保留70-90s窗口接收Chainlink信号）
+  ob_recovery_cooldown_s: 60     # OB降级恢复后冷却期（秒）— 刚恢复的OB数据不稳定，复盘（2023023）5s后入场即亏
   exit_gtc_fallback_time_s: 30   # 剩余时间 < 此值时回退 FAK（秒）
   exit_gtc_reprice_drift: 0.02   # mid 漂移超过此值时撤单改价（USDC）
 

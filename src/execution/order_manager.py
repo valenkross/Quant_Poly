@@ -289,9 +289,17 @@ class OrderManager:
                 )
             return order
 
-        # FAK 失败 → 放宽价格重试 FAK（不降级 GTC）
-        # 根因：GTC 在 FV-0.03 处成交，价格过高 edge 极小，且成交时机滞后（可能已逆转）。
-        # 新策略：以信号 ask + fak_retry_slippage 重试 FAK，同时确保仍有足够 edge。
+        # FAK 失败 → 放宽价格重试已禁用（复盘：空书=做市商撤离，市场正在快速移动，追价入场必亏）
+        # 2023023 / 2023028：ask侧空 → 重试@0.77/0.78 → 成交后立即反向
+        # 结论：ask书空时不应入场，等下一个周期重新评估
+        logger.info(
+            f"FAK空书→放弃入场（空书=市场异常）: {signal.direction} "
+            f"市场={market_id[:20]}"
+        )
+        return None
+
+        # 以下为已禁用的放宽重试逻辑（保留备查）
+        # noinspection PyUnreachableCode
         if not self.client.dry_run and not self.pos_mgr.is_settled(market_id) and not existing_pos:
             fv = signal.fair_value_up if signal.direction == "UP" else (1.0 - signal.fair_value_up)
             signal_ask = signal.ask_up if signal.direction == "UP" else signal.ask_dn

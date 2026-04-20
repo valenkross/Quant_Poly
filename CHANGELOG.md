@@ -1,5 +1,35 @@
 # 修订记录
 
+## 2026-04-20（晚盘）
+
+### 复盘修复（基于 2026-04-20 实盘 2023023/2023028 两笔亏损 -$1.15 USDC）
+
+共同模式：FAK空书放宽重试 + OB刚恢复后入场 + combined_score 方向矛盾，三重因素叠加导致亏损。
+
+#### fix: ChainlinkModel 补充入场加 min_confidence 门 + 同步 combined_score (`src/main.py`)
+- **根因（2022837）**：ChainlinkModel 补充入场未检查 `cl_sig.confidence`，且未更新 `sig.combined_score`，导致 GTC 以 combined_score=-0.24 入场（OB重定价禁用了 force_fak，GTC 路径无置信度门）
+- **修复 1**：补充入场分支加 `cl_sig.confidence < _min_conf` 门（与 displacement/bayesian 逻辑对齐）
+- **修复 2**：两个分支（补充入场 + 方向冲突）均写入 `sig.combined_score = cl_sig.confidence`，防止负值传播
+- **commit**: 020fede
+
+#### fix: FAK/GTC 入场 combined_score < 0 拦截 (`src/main.py`)
+- **根因（2023028）**：主信号 DOWN conf=1.50 通过置信度检查，但 combined_score=-0.19（各模型加权合成后净信号指向 UP），7s 内贝叶斯翻转
+- **修复**：在所有入场路径（FAK + GTC）之前，combined_score < 0 时记录日志并 continue
+- combined_score < 0 = 模型净信号方向与入场方向相反，应拒绝入场
+
+#### fix: 禁用 FAK 空书放宽重试 (`src/execution/order_manager.py`)
+- **根因（2023023 + 2023028）**：ask 侧空书时系统放宽 8c 追价重试，而空书 = 做市商已撤离，市场正在快速移动
+- 两笔亏损均触发了"FAK空书→放宽重试"，成交后立即反向
+- **修复**：初次 FAK 失败（空书）直接放弃入场，记录日志，等下一循环重新评估
+- 保留旧代码以 `noinspection PyUnreachableCode` 注释备查
+
+#### feat: OB 恢复冷却期 (`src/main.py`, `config/config.yaml`)
+- **根因（2023023）**：OB降级结束后 5s 立即触发 FAK 入场，OB刚恢复时订单簿数据不稳定
+- **修复**：OB降级记录时间戳（`self._last_ob_degraded[market_id]`），恢复后 60s 内拒绝新入场
+- **配置**：`execution.ob_recovery_cooldown_s: 60`
+
+---
+
 ## 2026-04-20
 
 ### 复盘修复（基于 2026-04-19 实盘 15 笔亏损 -$29.9 USDC）

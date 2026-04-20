@@ -128,6 +128,10 @@ class TradingEngine:
         # 防止交易循环每 4s 对同一市场重复触发 FAK（FAK 模式无挂单 guard）
         self._last_fak_attempt: dict[str, float] = {}
 
+        # OB 降级追踪：market_id → 上次进入 OB降级 的时间戳
+        # 复盘（2023023）：OB降级结束后 5s 立即入场，OB数据还不稳定，BTC反向雪崩
+        self._last_ob_degraded: dict[str, float] = {}
+
         # 交易状态机
         if self.dry_run:
             self._state = STATE_TRADING  # 纸交易直接进入交易状态
@@ -579,6 +583,7 @@ class TradingEngine:
             )
             if not _cur_has_ob:
                 _fb_now = datetime.now(timezone.utc)
+                _original_cm_id = current_market.market_id  # 记录原始市场ID用于冷却追踪
                 for _fm in self._active_markets:
                     if _fm.market_id == current_market.market_id:
                         continue
@@ -596,6 +601,9 @@ class TradingEngine:
                         )
                         current_market = _fm
                         _ob_fallback_active = True
+                        # 记录降级时间：OB恢复后需等待冷却期再入场
+                        import time as _t
+                        self._last_ob_degraded[_original_cm_id] = _t.time()
                         break
 
         # ====== 阶段 0：套利扫描（已禁用）======
@@ -872,6 +880,19 @@ class TradingEngine:
                 )
                 continue
 
+            # ====== OB恢复冷却期：防止OB刚恢复后立即入场 ======
+            # 复盘（2023023）：OB降级结束5s后 FAK入场，OB数据刚恢复时不稳定，BTC反向雪崩
+            import time as _time_mod2
+            _ob_cooldown_s = self.config["execution"].get("ob_recovery_cooldown_s", 60)
+            _last_degraded = self._last_ob_degraded.get(market.market_id, 0.0)
+            _since_degraded = _time_mod2.time() - _last_degraded
+            if _last_degraded > 0 and _since_degraded < _ob_cooldown_s:
+                logger.info(
+                    f"[OB恢复冷却] 距上次降级 {_since_degraded:.0f}s < {_ob_cooldown_s}s，"
+                    f"跳过入场 市场={market.market_id[:16]}"
+                )
+                continue
+
             # ====== 方案A：流动性截止门 ======
             # T < min_entry_remaining_s 时不发起新入场单：
             #   - 早入场窗口（T=120-240s）：Displacement/Bayesian 应已挂好 GTC
@@ -892,6 +913,16 @@ class TradingEngine:
             )
             if not allowed:
                 logger.info(f"风控拦截: {reason} | size=${order_size:.2f}")
+                continue
+
+            # ====== combined_score 方向矛盾检查 ======
+            # combined_score < 0 表示各模型加权合成后净信号指向对手方，与 sig.direction 矛盾
+            # 复盘（2023028）：主信号 DOWN conf=1.50 但 combined_score=-0.19，7s 内贝叶斯翻转
+            if sig.combined_score < 0:
+                logger.info(
+                    f"入场拦截: combined_score={sig.combined_score:.2f} < 0 "
+                    f"模型净信号方向矛盾 市场={market.market_id[:16]}"
+                )
                 continue
 
             # ====== 入场下单：根据 entry_mode 分流 ======
