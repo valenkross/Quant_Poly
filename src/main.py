@@ -118,6 +118,8 @@ class TradingEngine:
         self._signals: dict[str, Signal] = {}
         self._running = False          # 程序主循环是否运行
         self._balance: float = 0.0
+        self._last_balance_refresh_ts: float = 0.0  # 上次余额刷新时间戳（限频用）
+
         # CrossMarket sibling mid 快照缓存：market_id → (mid_up, remaining_s, interval_min, timestamp)
         # 当 5min token INVALID 导致 OB 无数据时，用 60s 内的快照维持 CrossMarket 信号
         self._sibling_mid_cache: dict[str, tuple] = {}
@@ -519,10 +521,12 @@ class TradingEngine:
 
         logger = logging.getLogger(__name__)
 
-        # 每轮更新余额
-        if not self.dry_run:
+        # 每 30s 异步刷新余额（避免同步阻塞事件循环）
+        import time as _time_bal
+        if not self.dry_run and (_time_bal.time() - self._last_balance_refresh_ts >= 30):
             try:
-                self._balance = self.poly_client.get_balance()
+                self._balance = await asyncio.to_thread(self.poly_client.get_balance)
+                self._last_balance_refresh_ts = _time_bal.time()
             except Exception:
                 pass
 
