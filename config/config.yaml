@@ -222,7 +222,7 @@ signal_models:
 
   # M5: 跨市场相对价值（Sprint 6）
   cross_market:
-    enabled: true             # 启用 M5 跨市场相对价值（已订阅 15min 市场）
+    enabled: false            # 暂停：胜率仅 64.1%（3205条回填数据），低于可用阈值
     weight: 0.4
     min_divergence: 0.08      # current_mid 与 sibling_mid 偏离 > 8c 才出信号
     correction_factor: 0.6   # 假设 60% 的偏离会纠偏
