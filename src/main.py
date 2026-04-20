@@ -504,6 +504,13 @@ class TradingEngine:
             if window_start <= now <= m.resolution_time:
                 if best is None or m.resolution_time < best.resolution_time:
                     best = m
+                elif (
+                    abs((m.resolution_time - best.resolution_time).total_seconds()) < 60
+                    and m.interval_minutes < best.interval_minutes
+                ):
+                    # 结算时间相近（<60s差）时，优先选短周期市场（5min>15min）
+                    # 场景：15min尾盘与新5min窗口共存，应锁新5min而非尾盘15min
+                    best = m
 
         return best
 
