@@ -780,16 +780,23 @@ class TradingEngine:
                     # Chainlink 信号与主信号方向一致或主信号无效时：采用 Chainlink 方向
                     if sig.action != "BUY" or sig.direction != cl_sig.direction:
                         if sig.action != "BUY":
-                            # 主信号无入场，Chainlink 补充
-                            sig.action = "BUY"
-                            sig.direction = cl_sig.direction
-                            sig.edge = cl_sig.edge
-                            sig.fair_value_up = cl_sig.fair_value_up
-                            sig.strategy = "chainlink"
-                            logger.info(
-                                f"[ChainlinkModel] 补充入场信号 {cl_sig.direction} "
-                                f"edge={cl_sig.edge:.4f} 市场={market.market_id}"
-                            )
+                            # 主信号无入场，Chainlink 补充 — 须通过 min_confidence 门
+                            if cl_sig.confidence < _min_conf:
+                                logger.info(
+                                    f"[ChainlinkModel] 补充入场置信度不足: conf={cl_sig.confidence:.2f} "
+                                    f"< {_min_conf:.2f}，跳过 市场={market.market_id}"
+                                )
+                            else:
+                                sig.action = "BUY"
+                                sig.direction = cl_sig.direction
+                                sig.edge = cl_sig.edge
+                                sig.fair_value_up = cl_sig.fair_value_up
+                                sig.combined_score = cl_sig.confidence  # ★ Fix: 同步 combined_score 防止负值入场
+                                sig.strategy = "chainlink"
+                                logger.info(
+                                    f"[ChainlinkModel] 补充入场信号 {cl_sig.direction} "
+                                    f"edge={cl_sig.edge:.4f} 市场={market.market_id}"
+                                )
                         else:
                             # 方向冲突：Chainlink 优先（更高 alpha），记录冲突
                             logger.warning(
@@ -799,6 +806,7 @@ class TradingEngine:
                             sig.direction = cl_sig.direction
                             sig.edge = cl_sig.edge
                             sig.fair_value_up = cl_sig.fair_value_up
+                            sig.combined_score = cl_sig.confidence  # ★ Fix: 同步 combined_score
                             sig.strategy = "chainlink_override"
                     self._signals[market.market_id] = sig
 
