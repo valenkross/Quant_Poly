@@ -329,6 +329,20 @@ class OrderbookManager:
                         f"(已标记 {len(self._invalid_tokens)} 个, {wait_s:.0f}s后重试, 第{retry_n+1}次)"
                     )
                     _cur_hot = None
+                    # 排水：消费热订阅 INVALID 后可能紧随的延迟 INVALID，
+                    # 避免误判为"运行时 INVALID"触发额外重连
+                    _drain_end = asyncio.get_event_loop().time() + 1.0
+                    while asyncio.get_event_loop().time() < _drain_end:
+                        try:
+                            _drain_raw = await asyncio.wait_for(ws.recv(), timeout=0.3)
+                            if isinstance(_drain_raw, str) and "INVALID" in _drain_raw:
+                                logger.debug("热订阅排水：忽略延迟 INVALID")
+                                continue
+                            self._handle_message(_drain_raw)
+                        except asyncio.TimeoutError:
+                            break
+                        except websockets.ConnectionClosed:
+                            return
                 else:
                     logger.warning("WS INVALID OPERATION（运行时非热订阅），重连")
                 raise _InvalidTokenError(_failed_tok or "recv_loop")
