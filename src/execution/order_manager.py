@@ -115,6 +115,8 @@ class OrderManager:
         self._exit_gtc: dict[str, GtcOrderState] = {}   # market_id → GtcOrderState (退出 SELL)
         self.exit_gtc_fallback_time_s = config["execution"].get("exit_gtc_fallback_time_s", 30)
         self.exit_gtc_reprice_drift = config["execution"].get("exit_gtc_reprice_drift", 0.02)
+        # Fix 2: FAK空书 edge 追踪 — 记录空书时的 edge，用于后续信号质量恶化检测
+        self._fak_empty_book_edge: dict[str, float] = {}  # market_id → edge at FAK空书时刻
 
     def get_active_order(self, market_id: str) -> Optional[ActiveOrder]:
         return self._active_orders.get(market_id)
@@ -187,6 +189,17 @@ class OrderManager:
             if existing:
                 await self._cancel_order(market_id)
             return None
+
+        # Fix 2: FAK空书 edge 恶化检测 — 空书后 edge 减半则阻断入场
+        if market_id in self._fak_empty_book_edge and not existing_pos:
+            prior_edge = self._fak_empty_book_edge[market_id]
+            cur_edge = getattr(signal, 'edge', 0.0) or 0.0
+            if prior_edge > 0 and cur_edge < prior_edge * 0.5:
+                logger.info(
+                    f"[FAK空书警戒] edge恶化阻断: 空书时edge={prior_edge:.4f} "
+                    f"当前edge={cur_edge:.4f} (<50%)，本窗口不再入场 市场={market_id[:20]}"
+                )
+                return None
 
         if existing:
             price_drift = abs(existing.price - target_price)
@@ -300,13 +313,94 @@ class OrderManager:
                 )
             return order
 
-        # FAK 失败 → 放宽价格重试已禁用（复盘：空书=做市商撤离，市场正在快速移动，追价入场必亏）
-        # 2023023 / 2023028：ask侧空 → 重试@0.77/0.78 → 成交后立即反向
-        # 结论：ask书空时不应入场，等下一个周期重新评估
-        logger.info(
-            f"FAK空书→放弃入场（空书=市场异常）: {signal.direction} "
-            f"市场={market_id[:20]}"
-        )
+        # FAK 失败 → Fix 1: REST 刷新 OB，若有真实 ask 则重试一次
+        last_err = self.client.last_error_msg or ""
+        cur_edge = getattr(signal, 'edge', 0.0) or 0.0
+
+        if "no orders found to match" in last_err and not self.client.dry_run:
+            logger.info(
+                f"FAK空书→REST刷新OB: {signal.direction} 市场={market_id[:20]}"
+            )
+            # 记录空书时的 edge（Fix 2 使用）
+            self._fak_empty_book_edge[market_id] = cur_edge
+            try:
+                rest_book = self.client.get_order_book(token_id)
+                rest_asks = getattr(rest_book, "asks", None) or []
+                if rest_asks:
+                    real_ask = min(
+                        (float(getattr(a, "price", 0) or 0) for a in rest_asks if getattr(a, "price", 0)),
+                        default=0.0,
+                    )
+                    if 0 < real_ask <= self.max_entry_price:
+                        retry_price = min(real_ask + 0.01, self.max_entry_price)
+                        retry_price = round(retry_price / self.price_tick) * self.price_tick
+                        retry_shares = int(size_usdc / retry_price)
+                        if retry_shares >= MIN_SHARES:
+                            logger.info(
+                                f"FAK空书REST重试: 真实ask={real_ask:.3f} → 重试@{retry_price:.2f} "
+                                f"shares={retry_shares} 市场={market_id[:20]}"
+                            )
+                            result2 = await self.client.place_limit_order(
+                                token_id=token_id,
+                                side="BUY",
+                                price=retry_price,
+                                size=retry_shares,
+                            )
+                            if result2:
+                                # 重试成功 — 清除空书警戒
+                                self._fak_empty_book_edge.pop(market_id, None)
+                                filled_shares = result2.size_matched if result2.size_matched > 0 else retry_shares
+                                actual_fill = result2.avg_fill_price if result2.avg_fill_price > 0 else retry_price
+                                market_slug = getattr(market, 'slug', '') or ''
+                                order = ActiveOrder(
+                                    order_id=result2.order_id,
+                                    market_id=market_id,
+                                    token_id=token_id,
+                                    side="BUY",
+                                    price=actual_fill,
+                                    size=filled_shares,
+                                    direction=signal.direction,
+                                    signal_score=signal.combined_score,
+                                    slug=market_slug,
+                                )
+                                self._active_orders[market_id] = order
+                                if not existing_pos:
+                                    self.pos_mgr.record_fill(
+                                        market_id=market_id,
+                                        token_id=token_id,
+                                        direction=signal.direction,
+                                        shares=filled_shares,
+                                        fill_price=actual_fill,
+                                        slug=market_slug,
+                                    )
+                                return order
+                            else:
+                                logger.info(
+                                    f"FAK空书REST重试也失败，放弃入场 市场={market_id[:20]}"
+                                )
+                        else:
+                            logger.info(
+                                f"FAK空书REST重试份额不足: retry={retry_price:.2f} "
+                                f"shares={retry_shares}，放弃 市场={market_id[:20]}"
+                            )
+                    else:
+                        logger.info(
+                            f"FAK空书REST确认: ask={real_ask:.3f} 超上限或无效，放弃 市场={market_id[:20]}"
+                        )
+                else:
+                    logger.info(
+                        f"FAK空书REST确认: ask侧真空，做市商已撤离，放弃入场 市场={market_id[:20]}"
+                    )
+            except Exception as _e:
+                logger.warning(f"FAK空书REST刷新失败: {_e} 市场={market_id[:20]}")
+        else:
+            # 非空书原因失败，或 dry_run 模式
+            if cur_edge > 0:
+                self._fak_empty_book_edge[market_id] = cur_edge
+            logger.info(
+                f"FAK失败→放弃入场: {signal.direction} err={last_err[:60]} "
+                f"市场={market_id[:20]}"
+            )
         return None
 
         # 以下为已禁用的放宽重试逻辑（保留备查）
@@ -582,16 +676,23 @@ class OrderManager:
         if market_id in self._exit_gtc:
             return await self._manage_exit_gtc(signal, market, position)
 
-        # 时间充足且非 dry_run → GTC maker 退出
+        # 时间充足且非 dry_run → GTC maker 退出（止损类紧急退出直接 FAK，不挂 GTC）
         remaining = getattr(market, 'seconds_remaining', 0)
-        if not self.client.dry_run and remaining > self.exit_gtc_fallback_time_s:
+        _urgent_exit_reasons = {"bayesian_flip", "chainlink_stop", "reversal_stop"}
+        is_urgent = getattr(signal, 'exit_reason', '') in _urgent_exit_reasons
+        if not self.client.dry_run and remaining > self.exit_gtc_fallback_time_s and not is_urgent:
             status = await self._place_exit_gtc(signal, market, position)
             if status == "filled":
                 return True   # 立即成交
             if status == "live":
                 return False  # GTC 已挂，等成交
 
-        # 时间不足 / dry_run / GTC 挂单失败 → FAK
+        # 时间不足 / dry_run / GTC 挂单失败 / 紧急止损 → FAK
+        if is_urgent:
+            logger.info(
+                f"[紧急退出→FAK] 原因={signal.exit_reason} T={remaining:.0f}s 跳过GTC "
+                f"市场={market_id[:20]}"
+            )
         return await self._place_exit_fak(signal, market, position)
 
     async def _place_exit_gtc(self, signal: Signal, market, position: Position) -> str:
