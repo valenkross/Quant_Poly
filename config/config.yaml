@@ -47,9 +47,9 @@ strategy:
   # 狙击防御参数 (wuli238 防御手册)
   sniper_defense:
     signal_confirm_cycles: 1       # 信号方向一致即出信号（降低 → 增加交易频率）
-    chainlink_divergence_warn: 50  # 交易所 vs Chainlink 偏差超过 $50 时警告（CL 更新延迟 ~27s）
-    chainlink_divergence_kill: 100 # 偏差超过 $100 时禁止入场（极端延迟/RPC 故障）
-    chainlink_direction_check: true  # 结算前校验 Chainlink 方向一致性
+    chainlink_divergence_warn: 150 # 交易所 vs 聚合器偏差 $150 时警告（聚合器正常滞后可达 $100+）
+    chainlink_divergence_kill: 300 # 偏差 $300 时禁止入场（RPC 故障/极端行情保护）
+    chainlink_direction_check: false # 已废弃：聚合器方向 ≠ Data Streams 方向，不可用于拦截
     chainlink_poll_interval_s: 10    # Chainlink 轮询间隔（秒）
 
   # 多弱信号组合引擎参数 (Roan 框架)

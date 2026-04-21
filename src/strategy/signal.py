@@ -274,33 +274,11 @@ class SignalAggregator:
                 f"conf_mult={conf_mult:.2f}"
             )
 
-        # 2. 方向一致性检查（分级响应）
-        # Chainlink 更新延迟 ~27s，微小偏移时方向不一致是常态（噪音）
-        # 只有当 Chainlink 在开盘价另一侧有显著偏移时，才认为不一致有意义
-        if self.chainlink_direction_check and start_price > 0:
-            matches = self._chainlink_feed.direction_matches(exchange_price, start_price)
-            if matches is False:
-                # 计算 Chainlink 相对于开盘价的偏移幅度
-                cl_disp_pct = abs(cl_price - start_price) / start_price * 100
-                ex_disp_pct = abs(exchange_price - start_price) / start_price * 100
-
-                if cl_disp_pct > 0.03 and ex_disp_pct > 0.03:
-                    # 双方都有显著偏移且方向相反 → 硬拦截
-                    logger.warning(
-                        f"Chainlink 方向不一致 → 拦截: 交易所={direction} "
-                        f"CL={'UP' if cl_price >= start_price else 'DOWN'} "
-                        f"(EX偏移={ex_disp_pct:.3f}% CL偏移={cl_disp_pct:.3f}% "
-                        f"开盘=${start_price:,.2f})"
-                    )
-                    return 0.0, True
-                elif cl_disp_pct > 0.01:
-                    # Chainlink 有微小偏移到另一侧 → 降低信心（不硬拦截）
-                    conf_mult *= 0.5
-                    logger.info(
-                        f"Chainlink 方向微弱不一致: 交易所={direction} "
-                        f"CL偏移={cl_disp_pct:.3f}% → conf×0.5"
-                    )
-                # cl_disp_pct < 0.01 → Chainlink 在开盘价附近震荡，忽略不一致
+        # 2. 方向一致性检查已移除
+        # 链上聚合器（每 ~27s 或 0.5% 才更新）与 Data Streams（亚秒）可差 $100+，
+        # 用聚合器方向拦截入场会误杀有效入场。chainlink_direction_check 配置已废弃。
+        # 保留偏差检查（层 1）作为 RPC 故障 / 极端行情的保护。
+        _ = self.chainlink_direction_check  # 保留字段读取以避免 AttributeError
 
         return conf_mult, False
 
@@ -1042,44 +1020,42 @@ class SignalAggregator:
             if book.spread is not None:
                 spread = book.spread
 
-        # ====== 0. Chainlink 止损（最高优先级，不受 spread 限制）======
-        # Chainlink 是结算源。如果 CL 明确翻到对面方向，持仓到结算几乎必亏。
-        # 此时即使 spread 大，卖出回收部分资金也比全亏 $5 好。
-        if (self._chainlink_feed is not None and current_btc and
-                market.start_price > 0 and sell_price > 0):
-            cl_price = self._chainlink_feed.get_price()
-            if cl_price is not None:
-                pos_wants_up = (position.direction == "UP")
-                cl_says_up = (cl_price >= market.start_price)
-                cl_disp_pct = abs(cl_price - market.start_price) / market.start_price * 100
+        # ====== 0. 交易所价格止损（最高优先级，不受 spread 限制）======
+        # Polymarket 结算源是 Chainlink Data Streams（亚秒更新），而非链上聚合器（每 ~27s 才更新）。
+        # 两者最大可差 $100+（聚合器在 0.5% 阈值内不更新）。
+        # 改用交易所现货价（OKX/Bybit 亚秒级），与 Data Streams 同源、同步性更好。
+        if (current_btc and market.start_price > 0 and sell_price > 0):
+            pos_wants_up = (position.direction == "UP")
+            ex_says_up = (current_btc >= market.start_price)
+            ex_disp_pct = abs(current_btc - market.start_price) / market.start_price * 100
 
-                # ★ 区间自适应止损阈值：15min 市场剩余时间长，0.03% 属噪声，需更高阈值
-                interval = getattr(market, "interval_minutes", 5)
-                if interval == 15:
-                    if time_remaining > 180:
-                        cl_stop_threshold = 0.15   # T>3min：需要 ~$112 偏移才止损
-                    elif time_remaining > 90:
-                        cl_stop_threshold = 0.10   # T=90-180s：对应高准确率区间
-                    elif time_remaining > 30:
-                        cl_stop_threshold = 0.05   # T=30-90s：逐步收紧
-                    else:
-                        cl_stop_threshold = 0.03   # T≤30s：临近结算，与 5min 相同
+            # ★ 区间自适应止损阈值：15min 市场剩余时间长，需更高阈值
+            interval = getattr(market, "interval_minutes", 5)
+            if interval == 15:
+                if time_remaining > 180:
+                    cl_stop_threshold = 0.15
+                elif time_remaining > 90:
+                    cl_stop_threshold = 0.10
+                elif time_remaining > 30:
+                    cl_stop_threshold = 0.05
                 else:
-                    cl_stop_threshold = 0.03       # 5min 市场：保持原阈值不变
+                    cl_stop_threshold = 0.03
+            else:
+                cl_stop_threshold = 0.03       # 5min 市场：保持原阈值不变
 
-                # Chainlink 在对面方向偏移超过阈值 → 结算大概率反方向
-                if cl_says_up != pos_wants_up and cl_disp_pct > cl_stop_threshold:
-                    logger.info(
-                        f"Chainlink 止损: {position.direction} 但 CL={'UP' if cl_says_up else 'DOWN'} "
-                        f"CL偏移={cl_disp_pct:.3f}% 阈值={cl_stop_threshold:.3f}% "
-                        f"CL=${cl_price:,.2f} 开盘=${market.start_price:,.2f} "
-                        f"sell@{sell_price:.3f} spread={spread:.3f} "
-                        f"T={time_remaining:.0f}s {interval}min市场={market.market_id[:20]}"
-                    )
-                    return self._sell_signal(
-                        market, position, sell_price, vol, time_remaining,
-                        exit_reason="chainlink_stop", edge=0.0
-                    )
+            # 交易所价格在对面方向偏移超过阈值 → Data Streams 大概率同向 → 结算大概率反方向
+            if ex_says_up != pos_wants_up and ex_disp_pct > cl_stop_threshold:
+                logger.info(
+                    f"交易所止损(替代CL): {position.direction} 但 EX={'UP' if ex_says_up else 'DOWN'} "
+                    f"EX偏移={ex_disp_pct:.3f}% 阈值={cl_stop_threshold:.3f}% "
+                    f"EX=${current_btc:,.2f} 开盘=${market.start_price:,.2f} "
+                    f"sell@{sell_price:.3f} spread={spread:.3f} "
+                    f"T={time_remaining:.0f}s {interval}min市场={market.market_id[:20]}"
+                )
+                return self._sell_signal(
+                    market, position, sell_price, vol, time_remaining,
+                    exit_reason="chainlink_stop", edge=0.0
+                )
 
         # ====== 0.5: BTC 快速移动预警退出（Chainlink 跳空预防）======
         # Chainlink 偏差触发阈值 0.5%，更新延迟 1-3min。
