@@ -934,15 +934,11 @@ class TradingEngine:
                 logger.info(f"风控拦截: {reason} | size=${order_size:.2f}")
                 continue
 
-            # ====== combined_score 方向矛盾检查 ======
-            # combined_score < 0 表示各模型加权合成后净信号指向对手方，与 sig.direction 矛盾
-            # 复盘（2023028）：主信号 DOWN conf=1.50 但 combined_score=-0.19，7s 内贝叶斯翻转
-            if sig.combined_score < 0:
-                logger.info(
-                    f"入场拦截: combined_score={sig.combined_score:.2f} < 0 "
-                    f"模型净信号方向矛盾 市场={market.market_id[:16]}"
-                )
-                continue
+            # ====== combined_score 方向矛盾检查（已移除）======
+            # BUG(2026-04-21): combined_edge DOWN时恒为负值，combined_score=combined_edge
+            # 故 combined_score < 0 等价于 direction == "DOWN"，封锁所有DOWN入场
+            # 真正的矛盾检测应检查方向与得分符号是否一致（但由构造恒一致，无需检查）
+            # conf/edge/min_entry_price 过滤已足够，此处不再重复拦截
 
             # ====== 入场下单：根据 entry_mode 分流 ======
             # _is_force_fak / _will_use_fak 已在上方冷却检查中计算
