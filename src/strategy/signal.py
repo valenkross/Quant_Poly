@@ -916,11 +916,30 @@ class SignalAggregator:
             if direction == "UP":
                 entry_price = ask_up  # 实际买入价 = ask
                 target_price = entry_price
+                _p_model = fv_up
             else:
                 entry_price = ask_down  # 实际买入价 = ask
                 target_price = entry_price
+                _p_model = 1.0 - fv_up
 
-            kelly_size = self._kelly_size(abs_edge, entry_price, balance, confidence)
+            # ====== GL Ratio 质量过滤（Snippet 8） ======
+            # GL = (期望收益 - 期望损失) / (期望收益 + 期望损失)
+            # > 0 = 正期望不对称，< 0 = 负期望（理论上不可能通过 edge 检查，但 fv 精度误差可导致）
+            _gl_gain = (1.0 - entry_price) * _p_model
+            _gl_loss = entry_price * (1.0 - _p_model)
+            _gl_denom = _gl_gain + _gl_loss
+            _gl_ratio = (_gl_gain - _gl_loss) / _gl_denom if _gl_denom > 0 else 0.0
+            _min_gl = self.config["strategy"].get("min_gl_ratio", 0.0)
+            if _gl_ratio < _min_gl:
+                logger.info(
+                    f"GL Ratio过滤: {_gl_ratio:.3f} < {_min_gl:.3f} "
+                    f"方向={direction} entry={entry_price:.3f} p_model={_p_model:.3f} "
+                    f"市场={market.market_id[:16]}"
+                )
+                action = "NONE"
+                direction = "NONE"
+
+            kelly_size = self._kelly_size(abs_edge, entry_price, balance, confidence) if action == "BUY" else 0.0
             if kelly_size < self.min_order_usdc:
                 # Kelly 建议金额过小 → 使用最低下单金额（信号已通过所有过滤）
                 kelly_size = self.min_order_usdc

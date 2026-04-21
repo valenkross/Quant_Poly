@@ -565,6 +565,8 @@ class TradingEngine:
             try:
                 self._balance = await asyncio.to_thread(self.poly_client.get_balance)
                 self._last_balance_refresh_ts = _time_bal.time()
+                # 更新最大回撤熔断控制器
+                self.risk_manager.update_balance(self._balance)
             except Exception:
                 pass
 

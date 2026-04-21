@@ -69,6 +69,11 @@ class RiskManager:
         self._daily_loss_date: Optional[str] = None  # "YYYY-MM-DD"
         self._daily_killed = False
 
+        # DrawdownController: 全局最大回撤熔断
+        self.max_drawdown_pct = risk_cfg.get("max_drawdown_pct", 0.20)  # 默认20%
+        self._peak_balance: Optional[float] = None
+        self._drawdown_killed = False
+
     # ------------------------------------------------------------------
     # S8: VPIN 计算与杀生开关
     # ------------------------------------------------------------------
@@ -146,6 +151,37 @@ class RiskManager:
         return self._daily_killed
 
     # ------------------------------------------------------------------
+    # DrawdownController: 全局最大回撤熔断
+    # ------------------------------------------------------------------
+    def update_balance(self, current_balance: float) -> None:
+        """
+        更新当前余额并检查最大回撤熔断。
+        每次余额刷新时由主循环调用。
+        """
+        if current_balance <= 0:
+            return
+        if self._peak_balance is None or current_balance > self._peak_balance:
+            self._peak_balance = current_balance
+        drawdown = (self._peak_balance - current_balance) / self._peak_balance
+        if drawdown >= self.max_drawdown_pct:
+            if not self._drawdown_killed:
+                logger.warning(
+                    f"最大回撤熔断! 回撤={drawdown:.1%} >= {self.max_drawdown_pct:.1%} "
+                    f"(峰值=${self._peak_balance:.2f} 当前=${current_balance:.2f}) — 暂停所有交易"
+                )
+                self._drawdown_killed = True
+        elif self._drawdown_killed and drawdown < self.max_drawdown_pct * 0.7:
+            # 回升到熔断线70%以下才解除，避免在阈值附近反复触发
+            logger.info(
+                f"最大回撤恢复: 回撤={drawdown:.1%} < {self.max_drawdown_pct * 0.7:.1%} — 恢复交易"
+            )
+            self._drawdown_killed = False
+
+    @property
+    def is_drawdown_killed(self) -> bool:
+        return self._drawdown_killed
+
+    # ------------------------------------------------------------------
     # 原有风控
     # ------------------------------------------------------------------
     def _count_active_markets(self) -> int:
@@ -187,11 +223,14 @@ class RiskManager:
 
         注意: 市场计数在内部实时计算，不再依赖外部传入（防止循环内过期）。
         """
-        # 0. VPIN / 日内亏损杀生检查
+        # 0. VPIN / 日内亏损 / 最大回撤 杀生检查
         if self._vpin_killed:
             return False, 0.0, "VPIN 杀生开关已触发，暂停交易"
         if self.is_daily_killed:
             return False, 0.0, f"日内亏损已达 {self._daily_loss_count} 笔，今日停机"
+        if self._drawdown_killed:
+            dd = (self._peak_balance - self._get_balance()) / self._peak_balance if self._peak_balance and self._get_balance else 0
+            return False, 0.0, f"最大回撤熔断: 回撤={dd:.1%} >= {self.max_drawdown_pct:.1%}，暂停交易"
 
         # Layer 3: USDC 余额硬限制 — 最后防线
         if self._get_balance is not None:
@@ -328,4 +367,6 @@ class RiskManager:
             "vpin_killed": self._vpin_killed,
             "daily_losses": self._daily_loss_count,
             "daily_killed": self.is_daily_killed,
+            "drawdown_killed": self._drawdown_killed,
+            "peak_balance": self._peak_balance,
         }

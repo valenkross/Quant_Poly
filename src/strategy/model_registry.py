@@ -40,6 +40,11 @@ class ModelRegistry:
         # 去重：记录每个 (market_id, model_name) 最后记录时间，60s 内不重复写入
         self._last_recorded: dict = {}
         self._record_interval_s: float = 60.0
+        # 动态权重：每5分钟从 model_performance.jsonl 历史胜率刷新
+        self._dynamic_weights: dict = {}
+        self._weights_last_updated: float = 0.0
+        self._weights_update_interval_s: float = 300.0
+        self._min_samples_for_dynamic: int = 15  # 至少15条已结算记录才启用动态权重
         self._load_models()
 
     def _load_models(self):
@@ -81,6 +86,67 @@ class ModelRegistry:
                     logger.info(f"[ModelRegistry] 加载模型: {name} weight={model_cfg.get('weight', 1.0)}")
                 except Exception as e:
                     logger.error(f"[ModelRegistry] 加载模型 {name} 失败: {e}")
+
+    def _compute_dynamic_weights(self) -> dict:
+        """
+        从 model_performance.jsonl 历史胜率计算动态权重。
+        胜率50% → 权重不变；60% → ×1.4；70% → ×1.8；40% → ×0.6
+        至少 _min_samples_for_dynamic 条已结算记录才启用，否则沿用配置权重。
+        """
+        perf_path = self._perf_path
+        if not perf_path.endswith(".jsonl"):
+            perf_path = perf_path.replace(".json", ".jsonl")
+        if not os.path.exists(perf_path):
+            return {}
+
+        model_stats: dict = {}
+        try:
+            with open(perf_path, encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        record = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if record.get("correct") is None:
+                        continue
+                    for part in record.get("model_name", "").split("+"):
+                        part = part.strip()
+                        if not part:
+                            continue
+                        stats = model_stats.setdefault(part, {"correct": 0, "total": 0})
+                        stats["total"] += 1
+                        if record["correct"]:
+                            stats["correct"] += 1
+        except Exception as e:
+            logger.debug(f"[ModelRegistry] 动态权重读取失败: {e}")
+            return {}
+
+        dynamic = {}
+        for name, stats in model_stats.items():
+            if stats["total"] < self._min_samples_for_dynamic or name not in self.models:
+                continue
+            win_rate = stats["correct"] / stats["total"]
+            base = self.models[name]["weight"]
+            # scale: WR=0.5→1.0x, WR=0.6→1.4x, WR=0.7→1.8x, WR=0.4→0.6x
+            scale = max(0.2, min(2.0, 1.0 + (win_rate - 0.5) * 4.0))
+            dynamic[name] = round(base * scale, 3)
+            logger.info(
+                f"[ModelRegistry] 动态权重: {name} WR={win_rate:.1%} "
+                f"({stats['total']}条) scale={scale:.2f} "
+                f"base={base} → {dynamic[name]}"
+            )
+        return dynamic
+
+    def _get_model_weight(self, name: str) -> float:
+        """获取模型权重（优先动态权重，样本不足时用配置权重）。"""
+        now = time.time()
+        if now - self._weights_last_updated > self._weights_update_interval_s:
+            self._dynamic_weights = self._compute_dynamic_weights()
+            self._weights_last_updated = now
+        return self._dynamic_weights.get(name, self.models[name]["weight"])
 
     def compute_all(self, market, btc_feed, orderbook) -> dict[str, ModelSignal]:
         """调用所有模型，返回 {model_name: ModelSignal}"""
@@ -126,7 +192,7 @@ class ModelRegistry:
         total_weight = {"UP": 0.0, "DOWN": 0.0}
 
         for name, sig in active.items():
-            w = self.models[name]["weight"] * sig.confidence
+            w = self._get_model_weight(name) * sig.confidence
             d = sig.direction
             votes[d] += 1
             weighted_edge[d] += w * sig.edge
