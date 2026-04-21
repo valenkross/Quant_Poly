@@ -96,7 +96,9 @@ class OrderManager:
         self.price_tick = config["execution"]["price_tick"]
         self.refresh_threshold = config["execution"]["refresh_threshold"]
         # 入场价格上限 — 只在 token ≤ 此价格时入场（确保赔率平衡）
-        self.max_entry_price = config["execution"].get("max_entry_price", 0.55)
+        self.max_entry_price = config["execution"].get("max_entry_price", 0.88)
+        # 入场价格下限 — 低于此价市场共识不足（50/50区间），止损也难触发
+        self.min_entry_price = config["execution"].get("min_entry_price", 0.0)
         # market_id → ActiveOrder
         self._active_orders: dict[str, ActiveOrder] = {}
         # GTC Maker 入场
@@ -164,6 +166,15 @@ class OrderManager:
             logger.info(
                 f"入场价 {target_price:.2f} > 上限 {self.max_entry_price:.2f}，"
                 f"赔率不足，跳过 市场={market_id[:20]}"
+            )
+            return None
+
+        if self.min_entry_price > 0 and target_price < self.min_entry_price:
+            if existing:
+                await self._cancel_order(market_id)
+            logger.info(
+                f"入场价 {target_price:.2f} < 下限 {self.min_entry_price:.2f}，"
+                f"市场共识不足，跳过 市场={market_id[:20]}"
             )
             return None
 

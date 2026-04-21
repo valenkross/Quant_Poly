@@ -1266,13 +1266,19 @@ class SignalAggregator:
                 fv_mine = self._calc_fair_value_up(current_btc, market.start_price, time_remaining, vol)
                 if position.direction == "DOWN":
                     fv_mine = 1.0 - fv_mine
-                # 胜率 < 35% → 止损退出（比持有到结算被清零好）
-                if fv_mine < 0.35 and pnl_pct < -0.10:
+                # 高价入场（≥0.65）：上行空间有限，应更早止损
+                # fv_mine < 0.40（不需到 35%）且 P&L < -15% 即止损
+                # 低价入场：维持原门槛 fv_mine < 0.35 且 P&L < -10%
+                if position.avg_price >= 0.65:
+                    stop_fv, stop_pnl = 0.40, -0.15
+                else:
+                    stop_fv, stop_pnl = 0.35, -0.10
+                if fv_mine < stop_fv and pnl_pct < stop_pnl:
                     logger.info(
-                        f"方向逆转止损: {position.direction} fv_mine={fv_mine:.3f} "
-                        f"P&L={pnl_pct:.1%} BTC_disp={btc_disp_pct:.3f}% "
-                        f"sell@{sell_price:.3f} T={time_remaining:.0f}s "
-                        f"市场={market.market_id[:20]}"
+                        f"方向逆转止损: {position.direction} avg={position.avg_price:.2f} "
+                        f"fv_mine={fv_mine:.3f}<{stop_fv} P&L={pnl_pct:.1%}<{stop_pnl:.0%} "
+                        f"BTC_disp={btc_disp_pct:.3f}% sell@{sell_price:.3f} "
+                        f"T={time_remaining:.0f}s 市场={market.market_id[:20]}"
                     )
                     return self._sell_signal(
                         market, position, sell_price, vol, time_remaining,
