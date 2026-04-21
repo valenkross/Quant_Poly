@@ -271,20 +271,33 @@ class PositionManager:
         market_id: str,
         sell_price: float,
         exit_reason: str = "",
+        sold_shares: Optional[float] = None,
     ) -> Optional[float]:
         """
         记录主动卖出（提前退出），计算已实现 P&L。
+        sold_shares: 实际成交份额（None=全部）。FAK 部分成交时传入 result.size_matched，
+                     剩余份额保留在持仓等待结算，避免虚假全量卖出记账。
         返回 P&L (USDC)，如果无持仓返回 None。
         """
         pos = self._positions.get(market_id)
         if pos is None:
             return None
 
-        pnl = (sell_price - pos.avg_price) * pos.shares
+        # 判断是否部分成交（sold_shares 有效且明显小于持仓）
+        is_partial = (
+            sold_shares is not None
+            and sold_shares > 0
+            and sold_shares < pos.shares * 0.99
+        )
+        actual_shares = sold_shares if is_partial else pos.shares
+
+        pnl = (sell_price - pos.avg_price) * actual_shares
         self._total_pnl += pnl
-        self._trade_count += 1
-        if pnl > 0:
-            self._win_count += 1
+        # 部分退出不计入胜负统计，等结算时随剩余份额一并计
+        if not is_partial:
+            self._trade_count += 1
+            if pnl > 0:
+                self._win_count += 1
 
         outcome = "WIN" if pnl > 0 else "LOSS"
         record = TradeRecord(
@@ -292,27 +305,39 @@ class PositionManager:
             market_id=market_id,
             direction=pos.direction,
             action="SELL",
-            shares=pos.shares,
+            shares=actual_shares,
             price=sell_price,
-            amount_usdc=sell_price * pos.shares,
+            amount_usdc=sell_price * actual_shares,
             pnl=pnl,
             outcome=outcome,
             slug=pos.slug,
         )
         self._trade_history.append(record)
         self._append_log(record)
-        logger.info(
-            f"卖出退出: {outcome} {pos.direction} {pos.shares:.2f}份 "
-            f"buy@{pos.avg_price:.3f} sell@{sell_price:.3f} "
-            f"P&L={pnl:+.2f} 原因={exit_reason} "
-            f"市场={market_id[:20]} 累计={self._total_pnl:+.2f}"
-        )
 
-        # 卖出后进入冷却期（非永久阻止），冷却后允许同市场重入
-        import time
-        self._sell_cooldown[market_id] = time.time()
-        del self._positions[market_id]
-        self._save_positions()
+        if is_partial:
+            # 部分退出：减少持仓份额，保留仓位等待结算
+            pos.shares -= actual_shares
+            self._save_positions()
+            logger.info(
+                f"部分退出: {outcome} {pos.direction} {actual_shares:.2f}份 "
+                f"(剩余 {pos.shares:.2f}份待结算) "
+                f"buy@{pos.avg_price:.3f} sell@{sell_price:.3f} "
+                f"P&L={pnl:+.2f} 原因={exit_reason} "
+                f"市场={market_id[:20]} 累计={self._total_pnl:+.2f}"
+            )
+        else:
+            # 全量退出：进入冷却期，删除持仓
+            import time
+            self._sell_cooldown[market_id] = time.time()
+            del self._positions[market_id]
+            self._save_positions()
+            logger.info(
+                f"卖出退出: {outcome} {pos.direction} {actual_shares:.2f}份 "
+                f"buy@{pos.avg_price:.3f} sell@{sell_price:.3f} "
+                f"P&L={pnl:+.2f} 原因={exit_reason} "
+                f"市场={market_id[:20]} 累计={self._total_pnl:+.2f}"
+            )
         return pnl
 
     def record_settlement(self, market_id: str, won: bool) -> None:
@@ -443,6 +468,45 @@ class PositionManager:
             completed.append(ct)
 
         return list(reversed(completed))[:n]
+
+    def update_buy_price(self, market_id: str, vwap: float) -> None:
+        """
+        VWAP 确认后回写买入价到内存 trade_history 并重写 CSV。
+        修复 GTC 挂单价（limit price）与实际 VWAP 成交价不一致问题。
+        """
+        for rec in reversed(self._trade_history):
+            if rec.market_id == market_id and rec.action == "BUY":
+                old_price = rec.price
+                rec.price = vwap
+                rec.amount_usdc = vwap * rec.shares
+                logger.info(
+                    f"买入价回写: 市场={market_id[:20]} "
+                    f"limit={old_price:.3f} → VWAP={vwap:.3f}"
+                )
+                self._rewrite_csv()
+                return
+
+    def _rewrite_csv(self) -> None:
+        """从内存 trade_history 完整重写 CSV（用于 VWAP 回写后修正历史记录）。"""
+        try:
+            with open(self.trade_log_path, "w", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=self.LOG_FIELDS)
+                writer.writeheader()
+                for rec in self._trade_history:
+                    writer.writerow({
+                        "timestamp": rec.timestamp,
+                        "market_id": rec.market_id,
+                        "slug": rec.slug,
+                        "direction": rec.direction,
+                        "action": rec.action,
+                        "shares": f"{rec.shares:.4f}",
+                        "price": f"{rec.price:.4f}",
+                        "amount_usdc": f"{rec.amount_usdc:.4f}",
+                        "pnl": f"{rec.pnl:.4f}",
+                        "outcome": rec.outcome,
+                    })
+        except Exception as e:
+            logger.warning(f"重写交易日志失败: {e}")
 
     def _append_log(self, record: TradeRecord) -> None:
         try:

@@ -1059,14 +1059,18 @@ class OrderManager:
             real_sell_price = (
                 result.avg_fill_price if result.avg_fill_price > 0 else actual_sell_price
             )
+            # FAK 部分成交：传入实际成交份额，剩余份额留仓等待结算
+            actual_matched = result.size_matched if result.size_matched > 0 else None
             self.pos_mgr.record_sell(
                 market_id=market_id,
                 sell_price=real_sell_price,
                 exit_reason=signal.exit_reason,
+                sold_shares=actual_matched,
             )
             await self.cancel_market_orders(market_id)
+            matched_str = f" 成交={actual_matched:.2f}份" if actual_matched else ""
             logger.info(
-                f"退出执行: {position.direction} {shares:.2f}份 "
+                f"退出执行: {position.direction} {shares:.2f}份{matched_str} "
                 f"limit={actual_sell_price:.3f} 实际={real_sell_price:.3f} "
                 f"原因={signal.exit_reason} status={result.status} 市场={market_id[:20]}"
             )
@@ -1638,6 +1642,8 @@ class OrderManager:
                             f"GTC VWAP 更新: 市场={market_id[:20]} "
                             f"limit={record_price:.3f} → VWAP={vwap:.3f}"
                         )
+                        # 同步回写 CSV，使记录与 Polymarket 网页一致
+                        pos_mgr.update_buy_price(market_id, vwap)
 
             import asyncio as _asyncio
             try:
