@@ -10,6 +10,7 @@
 """
 
 import logging
+import math
 import time as _time
 from dataclasses import dataclass, field
 from typing import Optional
@@ -878,7 +879,7 @@ class OrderManager:
         # 导致 position.shares（记录请求量）> 实际到账量。
         # 若以 100% 份额起步必然首次失败 → 触发 error-parse 修正 → 浪费一次 retry。
         # 98.5% 缓冲覆盖已观察到的最大缺口（~3%），消除系统性首次失败。
-        sell_shares = round(shares * 0.985, 2)
+        sell_shares = math.floor(shares * 0.985 * 100) / 100  # 向下取整，避免超出token余额
         balance_adjusted = False  # 是否已根据链上余额调整
 
         # ★ 改进1: 止损退出前先用 REST 查询真实 bid
@@ -957,7 +958,7 @@ class OrderManager:
                 old_shares = sell_shares
                 if actual_bal is not None and actual_bal > 0:
                     # 能解析出真实余额 → 精确修正
-                    sell_shares = round(actual_bal * 0.99, 2)  # 留 1% 裕量
+                    sell_shares = math.floor(actual_bal * 0.99 * 100) / 100  # 向下取整，避免再次超余额
                     logger.warning(
                         f"SELL 余额精确修正: 记录={old_shares:.2f} 实际={actual_bal:.4f} "
                         f"→ 调整为 {sell_shares:.2f}份 市场={market_id[:20]}"
