@@ -67,7 +67,7 @@ strategy:
   vol_floor: 0.20               # FV 计算用 vol 下限（v5: 从0.60降到0.20，匹配BTC 5min实现vol，与市场定价对齐）
   fv_min: 0.05                  # FV 下限
   fv_max: 0.95                  # FV 上限
-  market_consensus_threshold: 0.58  # 市场一致性门槛：mid > 58% 时禁止逆向交易（更尊重市场定价）
+  market_consensus_threshold: 0.65  # 市场一致性门槛：mid > 65% 时禁止逆向交易（对齐实际入场价区间，放宽逆向入场）
   min_confidence: 0.65              # 最低置信度（v10: 0.70→0.65 — 放宽补充模型入场门，低波动期 conf 普遍在 0.55-0.68）
   min_gl_ratio: 0.0                 # GL Ratio 最低阈值（0.0=不过滤，>0=要求期望收益率不对称性）
 
@@ -119,7 +119,7 @@ execution:
   price_tick: 0.01        # 最小价格步长
   refresh_threshold: 0.02 # 当公允价值偏移超过此值时刷新挂单
   max_entry_price: 0.88   # 入场价上限（复盘：>0.88入场赔率1:7，需胜率88%以上才正期望，不值得）
-  min_entry_price: 0.65   # 入场价下限：<0.65市场共识不足，胜率难达65%，止损也难触发
+  min_entry_price: 0.55   # 入场价下限：<0.55市场共识不足（原0.65→0.55，释放30-65¢反向高EV区间）
   loop_interval_s: 3      # 主交易循环间隔（秒）
   dry_run: false          # 实盘模式
   min_order_usdc: 5.0     # Kelly 计算后的最低下单金额

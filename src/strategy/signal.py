@@ -75,6 +75,7 @@ class SignalAggregator:
     """
 
     def __init__(self, config: dict):
+        self.config = config
         strat = config["strategy"]
         self.base_min_edge = strat["min_edge"]
 
@@ -181,7 +182,7 @@ class SignalAggregator:
     # 信号确认周期（wuli238 P0-a）
     # ------------------------------------------------------------------
     def _check_signal_confirmation(
-        self, market_id: str, direction: str
+        self, market_id: str, direction: str, cycles_override: int = 0
     ) -> bool:
         """
         信号确认机制：连续 N 次同方向信号才确认入场。
@@ -190,10 +191,14 @@ class SignalAggregator:
           - 结算延迟引发的虚假波动（价格一闪即逝）
           - 单次信号噪音（BTC 微小移动 → 模型过度反应）
 
+        Args:
+            cycles_override: >0 时覆盖全局 signal_confirm_cycles（如 golden phase 用 1）
+
         Returns:
             True = 信号已确认, False = 需继续观察
         """
-        if self.signal_confirm_cycles <= 1:
+        cycles = cycles_override if cycles_override > 0 else self.signal_confirm_cycles
+        if cycles <= 1:
             return True  # 禁用确认机制
 
         # 市场切换 → 重置
@@ -203,14 +208,14 @@ class SignalAggregator:
             self._confirm_count = 1
             logger.debug(
                 f"信号确认: 新市场 {market_id[:20]} 方向={direction} "
-                f"计数=1/{self.signal_confirm_cycles}"
+                f"计数=1/{cycles}"
             )
             return False
 
         # 方向一致 → 累加
         if direction == self._confirm_direction:
             self._confirm_count += 1
-            if self._confirm_count >= self.signal_confirm_cycles:
+            if self._confirm_count >= cycles:
                 logger.debug(
                     f"信号确认通过: {direction} 连续={self._confirm_count} "
                     f"市场={market_id[:20]}"
@@ -219,7 +224,7 @@ class SignalAggregator:
             else:
                 logger.debug(
                     f"信号确认中: {direction} 计数={self._confirm_count}/"
-                    f"{self.signal_confirm_cycles} 市场={market_id[:20]}"
+                    f"{cycles} 市场={market_id[:20]}"
                 )
                 return False
 
@@ -785,7 +790,9 @@ class SignalAggregator:
                 f"fv_up={fv_up:.3f} mid={market_mid_up:.3f} "
                 f"disp={btc_displacement_pct:.3f}% 市场={market.market_id[:16]}"
             )
-            if not self._check_signal_confirmation(market.market_id, direction):
+            # golden phase 时间紧，跳过确认延迟直接入场
+            _confirm_cycles = 1 if phase == "golden" else 0
+            if not self._check_signal_confirmation(market.market_id, direction, cycles_override=_confirm_cycles):
                 # 信号未确认 — 需更多连续同方向信号
                 action = "NONE"
                 # 注意：不清除 direction，下次循环继续累加
@@ -888,9 +895,11 @@ class SignalAggregator:
                             f"edge={abs_edge:.4f} >= 门槛={required_edge:.4f} 市场={market.market_id[:16]}"
                         )
 
-        # ====== v8.1: 中期趋势硬阻断（15-30min 窗口）======
-        # 短期信号哪怕 edge 再高，若与 BTC 中期趋势相反 → 无条件拒绝
-        # 动机：2012527 — BTC 15min 整体上涨，系统仍做 DOWN，流动性崩盘 -$4.72
+        # ====== v8.2: 中期趋势软阻断（15-30min 窗口）======
+        # 逆中期趋势需要 edge × 2.5 才放行（原为无条件硬阻断）
+        # 修改动机：硬阻断会屏蔽真实高EV反向信号（如趋势末段回调入场）
+        # 保留保护：低edge逆势仍拒绝；高edge逆势（真实结构性错价）允许穿越
+        # 来源：2012527 复盘 — BTC 15min 整体上涨，系统做 DOWN，流动性崩盘 -$4.72
         if action == "BUY" and self.trend_filter_enabled:
             long_chg = [btc_feed.price_change_pct(s) for s in self.long_lookback_s]
             long_valid = [c for c in long_chg if c is not None]
@@ -901,12 +910,19 @@ class SignalAggregator:
                 if long_counter:
                     trend_dir = "UP" if long_up else "DOWN"
                     chg_str = " ".join(f"{s:.0f}s:{c:+.3f}%" for s, c in zip(self.long_lookback_s, long_valid))
-                    logger.info(
-                        f"[中期趋势硬阻断] 逆{trend_dir}趋势: {direction} {chg_str} "
-                        f"edge={abs_edge:.4f} 市场={market.market_id[:16]}"
-                    )
-                    action = "NONE"
-                    direction = "NONE"
+                    required_edge = effective_min_edge * 2.5
+                    if abs_edge < required_edge:
+                        logger.info(
+                            f"[中期趋势软阻断] 逆{trend_dir}趋势低edge: {direction} {chg_str} "
+                            f"edge={abs_edge:.4f} < 需要={required_edge:.4f} 市场={market.market_id[:16]}"
+                        )
+                        action = "NONE"
+                        direction = "NONE"
+                    else:
+                        logger.info(
+                            f"[中期趋势软阻断] 逆{trend_dir}趋势高edge穿越: {direction} {chg_str} "
+                            f"edge={abs_edge:.4f} >= 门槛={required_edge:.4f} 市场={market.market_id[:16]}"
+                        )
 
         # ====== Kelly 仓位 ======
         kelly_size = 0.0
