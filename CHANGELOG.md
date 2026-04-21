@@ -1,5 +1,23 @@
 # 修订记录
 
+## 2026-04-21
+
+### 结算误判修复（影响 3 笔历史交易，实际 P&L -$18.98，系统误报 +$4.27）
+
+#### fix: Gamma 结算重试 — 防止 Chainlink 当前价误判 WIN/LOSS (`src/main.py`)
+- **根因**：市场关闭后 ~26s 系统才检测到结算事件，此时 Gamma API 的 `closed` 字段尚未更新（写入延迟约 20-60s），`fetch_resolved_outcome` 返回 `None`，fallback 到 Chainlink **当前价**判定。当前价与链上结算时刻（T=0）价格不同，导致误判：
+  - `1776692100`：UP 持仓，Gamma=DOWN，系统误记 WIN +$2.49（实际 LOSS -$4.62）
+  - `1776708900`：UP 持仓，Gamma=DOWN，系统误记 WIN +$3.34（实际 LOSS -$4.80）
+  - `1776722700`：UP 持仓，Gamma=DOWN，系统误记 WIN +$3.12（实际 LOSS -$4.88）
+- **修复**：
+  - `_settle_expired_market_async`：Gamma 未就绪时改为 `asyncio.create_task` 启动后台重试，不阻塞扫描循环
+  - 新增 `_settle_with_gamma_retry`：最多重试 4 次（每次间隔 30s，共 120s），等待 Gamma 写入完成
+  - 新增 `_apply_gamma_settlement`：提取公共结算逻辑，加 `is_settled` 守卫防重复结算
+  - 最终兜底保留 Chainlink fallback（4 次重试全部失败后触发）
+- **commit**: d6ab917
+
+---
+
 ## 2026-04-20（晚盘）
 
 ### 复盘修复（基于 2026-04-20 实盘 2023023/2023028 两笔亏损 -$1.15 USDC）
