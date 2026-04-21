@@ -160,6 +160,7 @@ risk:
   max_daily_losses: 4        # S11: 日内最大连续亏损次数，达到后停机
   min_balance_usdc: 10.0     # Layer 3: USDC 余额低于此值时拒绝所有新单（最后防线）
   max_drawdown_pct: 0.20     # DrawdownController: 余额从峰值回撤超过此比例时熔断（20%）
+  drawdown_controller_enabled: false  # DrawdownController 开关（暂时关闭，积累数据后再启用）
 
 arbitrage:
   enabled: true              # 启用无套利检测

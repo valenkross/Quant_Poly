@@ -69,8 +69,9 @@ class RiskManager:
         self._daily_loss_date: Optional[str] = None  # "YYYY-MM-DD"
         self._daily_killed = False
 
-        # DrawdownController: 全局最大回撤熔断
-        self.max_drawdown_pct = risk_cfg.get("max_drawdown_pct", 0.20)  # 默认20%
+        # DrawdownController: 全局最大回撤熔断（可通过 drawdown_controller_enabled 开关）
+        self.drawdown_enabled = risk_cfg.get("drawdown_controller_enabled", False)
+        self.max_drawdown_pct = risk_cfg.get("max_drawdown_pct", 0.20)
         self._peak_balance: Optional[float] = None
         self._drawdown_killed = False
 
@@ -158,7 +159,7 @@ class RiskManager:
         更新当前余额并检查最大回撤熔断。
         每次余额刷新时由主循环调用。
         """
-        if current_balance <= 0:
+        if not self.drawdown_enabled or current_balance <= 0:
             return
         if self._peak_balance is None or current_balance > self._peak_balance:
             self._peak_balance = current_balance
@@ -228,7 +229,7 @@ class RiskManager:
             return False, 0.0, "VPIN 杀生开关已触发，暂停交易"
         if self.is_daily_killed:
             return False, 0.0, f"日内亏损已达 {self._daily_loss_count} 笔，今日停机"
-        if self._drawdown_killed:
+        if self.drawdown_enabled and self._drawdown_killed:
             dd = (self._peak_balance - self._get_balance()) / self._peak_balance if self._peak_balance and self._get_balance else 0
             return False, 0.0, f"最大回撤熔断: 回撤={dd:.1%} >= {self.max_drawdown_pct:.1%}，暂停交易"
 
