@@ -600,8 +600,8 @@ class TradingEngine:
         # 场景：新 5min 市场 token 尚未激活（INVALID），OB 无数据
         # 同期 15min 市场有 OB 数据且信号强烈，但被"非当前窗口"规则拦截
         # 修复：若当前市场双边 OB 均为空，从活跃市场中找有数据的替代市场
-        # ★ 注意：_ob_fallback_active=True 时只允许退出，禁止新开仓
-        #         15min 是不同品种，不能因 5min 无数据就强推入场
+        # ★ OB降级后 current_market 替换为15min市场，正常入场逻辑保持有效
+        #    原5min市场由 line 857 的非当前窗口检查自动跳过，无需额外阻断
         _ob_fallback_active = False
         if current_market is not None:
             _cur_has_ob = (
@@ -624,7 +624,7 @@ class TradingEngine:
                         logger.info(
                             f"[OB降级] {current_market.market_id[:16]} 无OB数据 → "
                             f"切换至 {_fm.market_id[:16]}({_fm.interval_minutes}min) "
-                            f"[仅允许退出，禁止新开仓]"
+                            f"[允许在15min市场开仓]"
                         )
                         current_market = _fm
                         _ob_fallback_active = True
@@ -898,14 +898,6 @@ class TradingEngine:
                 _last_fak = self._last_fak_attempt.get(market.market_id, 0.0)
                 if (_time_mod.time() - _last_fak) < _fak_cooldown_s:
                     continue
-
-            # ====== OB降级保护：降级模式下禁止新开仓 ======
-            if _ob_fallback_active:
-                logger.info(
-                    f"[OB降级] 禁止新开仓 市场={market.market_id[:16]} "
-                    f"(5min无OB，当前交易于{current_market.market_id[:16]})"
-                )
-                continue
 
             # ====== OB恢复冷却期：防止OB刚恢复后立即入场 ======
             # 复盘（2023023）：OB降级结束5s后 FAK入场，OB数据刚恢复时不稳定，BTC反向雪崩
