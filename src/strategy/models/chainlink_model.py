@@ -112,7 +112,13 @@ class ChainlinkModel(BaseSignalModel):
             edge = (1.0 - p_up) - (1.0 - mid_up)
 
         edge = abs(edge)
-        confidence = min(disp_norm * lag_boost, 1.0)
+
+        # 置信度：基于 p_settle（方向概率），加 lag 小幅修正
+        # 修复：旧公式 disp_norm * lag_boost = (51/300)*1.2 = 0.20，永远不到 0.65
+        # cl_disp_scale=300 对应 BTC $300 位移才满分，但 5min 典型位移仅 $30-80
+        # 新公式：p_settle 已反映位移大小（$50→0.66，$100→0.74，$200→0.88），用作置信度基础
+        lag_adj = 0.05 if lag_boost > 1.0 else -0.05  # lag 同向 +5%，反向 -5%
+        confidence = min(max(p_settle + lag_adj, 0.0), 1.0)
 
         if edge < self.min_edge:
             return self.none_signal(f"edge too small: {edge:.4f}")

@@ -123,8 +123,11 @@ class DisplacementModel(BaseSignalModel):
         if edge < self.min_edge:
             return self.none_signal(f"edge too small: {edge:.4f}")
 
-        # 置信度：历史准确率越高 + 位移越大 = 越自信
-        confidence = min((hist_acc - 0.5) * 2 * min(disp_pct / 0.15, 1.5), 1.0)
+        # 置信度：直接使用历史准确率
+        # 修复：tier 系统已验证该 (T, disp) 组合的准确率，disp/0.15 惩罚因子是双重过滤
+        # 旧公式: (hist_acc-0.5)*2 * (disp/0.15) → disp=0.07% 时 conf=0.40，永远不到 0.65
+        # 新公式: hist_acc 本身就是置信度，94% hist_acc → conf=0.94
+        confidence = min(hist_acc, 1.0)
 
         logger.info(
             f"[DisplacementModel] {direction} disp={disp_pct:.4f}% "
