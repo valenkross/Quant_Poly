@@ -802,6 +802,7 @@ class TradingEngine:
                         sig.direction = m_sig.direction
                         sig.edge = m_sig.edge
                         sig.fair_value_up = m_sig.fair_value_up
+                        sig.combined_score = m_sig.confidence  # ★ Fix: 同步 combined_score，防止 conf=0 入场
                         sig.strategy = strategy_label
                         self._signals[market.market_id] = sig
                         break  # 第一个有信号的模型获胜
