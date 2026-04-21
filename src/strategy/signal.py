@@ -967,6 +967,16 @@ class SignalAggregator:
             else:
                 strategy = "mean_reversion"  # 无大幅波动 → 均值回归
 
+            # T<120s 禁止 mean_reversion 入场：流动性枯竭风险
+            if action == "BUY" and strategy == "mean_reversion" and time_remaining < 120:
+                logger.info(
+                    f"[mean_reversion拦截] T={time_remaining:.0f}s < 120s，禁止均值回归入场 "
+                    f"市场={market.market_id[:20]}"
+                )
+                action = "NONE"
+                direction = "NONE"
+                kelly_size = 0.0
+
         # 日志
         if action == "BUY":
             logger.info(
