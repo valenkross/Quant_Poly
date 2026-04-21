@@ -377,7 +377,7 @@ class TradingEngine:
             await asyncio.sleep(self.scan_interval)
 
     async def _settle_expired_market_async(self, market_id: str, btc_now: Optional[float]) -> None:
-        """异步封装：先尝试 Gamma API 权威结算，失败再退回 Chainlink 判定。"""
+        """异步封装：先尝试 Gamma API 权威结算，未就绪则后台重试，不阻塞扫描循环。"""
         logger = logging.getLogger(__name__)
         pos = self.pos_mgr.get_position(market_id)
         if pos is None:
@@ -389,25 +389,52 @@ class TradingEngine:
             outcome = None
             logger.warning(f"Gamma 结算查询异常: {e}")
         if outcome in ("UP", "DOWN"):
-            if pos.direction.startswith("ARB"):
-                won = True
-            else:
-                won = (pos.direction == outcome)
-            self.pos_mgr.record_settlement(market_id, won)
-            self.order_mgr.cancel_market_orders(market_id)
-            if not won:
-                self.risk_mgr.record_loss()
-            # 回填模型性能记录
-            self.model_registry.record_outcome(market_id, outcome)
-            logger.info(
-                f"自动结算(Gamma): 市场={market_id[:20]} 结果={outcome} wins | "
-                f"我方={pos.direction} {'✓ WIN' if won else '✗ LOSS'} "
-                f"P&L=${pos.market_value - pos.cost:+.2f}"
-            )
+            self._apply_gamma_settlement(market_id, outcome)
             return
-        # Gamma 不可用 → 回退到旧的 Chainlink 判定
-        logger.warning(f"Gamma 结算未就绪，回退 Chainlink: 市场={market_id[:20]}")
-        await self._settle_expired_market(market_id, btc_now)
+        # Gamma 未就绪（closed=False，结算写入延迟约 20-60s）→ 后台重试，不阻塞扫描循环
+        # 复盘根因：市场关闭后 ~26s 才检测到，此时 Gamma 未更新，fallback Chainlink 当前价
+        # 与链上结算时刻（T=0）价格不同，导致 3 笔 UP 仓位被误判为 WIN（实为 LOSS）
+        logger.info(f"Gamma 未就绪，启动后台重试: 市场={market_id[:20]}")
+        asyncio.create_task(self._settle_with_gamma_retry(market_id, btc_now))
+
+    def _apply_gamma_settlement(self, market_id: str, outcome: str) -> None:
+        """应用 Gamma 权威结算结果（同步，可从多处调用）。"""
+        logger = logging.getLogger(__name__)
+        pos = self.pos_mgr.get_position(market_id)
+        if pos is None or self.pos_mgr.is_settled(market_id):
+            return
+        won = True if pos.direction.startswith("ARB") else (pos.direction == outcome)
+        self.pos_mgr.record_settlement(market_id, won)
+        self.order_mgr.cancel_market_orders(market_id)
+        if not won:
+            self.risk_mgr.record_loss()
+        self.model_registry.record_outcome(market_id, outcome)
+        logger.info(
+            f"自动结算(Gamma): 市场={market_id[:20]} 结果={outcome} | "
+            f"我方={pos.direction} {'✓ WIN' if won else '✗ LOSS'} "
+            f"P&L=${pos.market_value - pos.cost:+.2f}"
+        )
+
+    async def _settle_with_gamma_retry(self, market_id: str, btc_now: Optional[float]) -> None:
+        """后台重试 Gamma 结算，最多 4 次（每次间隔 30s）；全部失败后 fallback Chainlink。"""
+        logger = logging.getLogger(__name__)
+        for attempt in range(4):
+            await asyncio.sleep(30)
+            if self.pos_mgr.is_settled(market_id):
+                return  # 已被其他路径结算，跳出
+            try:
+                outcome = await self.scanner.fetch_resolved_outcome(market_id)
+            except Exception:
+                outcome = None
+            if outcome in ("UP", "DOWN"):
+                logger.info(f"Gamma 重试成功({attempt + 1}/4): 市场={market_id[:20]} 结果={outcome}")
+                self._apply_gamma_settlement(market_id, outcome)
+                return
+            logger.info(f"Gamma 第{attempt + 1}/4次重试未就绪: 市场={market_id[:20]}")
+        # 4 次重试（共等待 120s）用完 → fallback 旧 Chainlink 判定
+        if not self.pos_mgr.is_settled(market_id):
+            logger.warning(f"Gamma 重试耗尽(120s)，fallback Chainlink: 市场={market_id[:20]}")
+            await self._settle_expired_market(market_id, btc_now)
 
     async def _settle_expired_market(self, market_id: str, btc_now: Optional[float]) -> None:
         """
