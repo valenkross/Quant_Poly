@@ -66,9 +66,9 @@ def report(records):
         flag = ""
         if winrate is not None and settled >= 20:
             if winrate < 55:
-                flag = " ⚠ 低于阈值"
+                flag = " [WARN] 低于阈值"
             elif winrate > 68:
-                flag = " ✓ 优秀"
+                flag = " [OK] 优秀"
         print(f"  {name:<20} {total:>5} {settled:>6} {wr_str:>6} {avg_edge:>9.4f} {avg_conf:>9.3f}{flag}")
 
     print("\n注：胜率 < 55% 且样本 >= 30 → 建议降权或停用")

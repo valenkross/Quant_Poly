@@ -123,7 +123,7 @@ async def main():
         print(f"  {'模型':<22} {'已结算':>6} {'胜率':>7}")
         for name, recs in sorted(by_model.items()):
             wr = sum(1 for r in recs if r["correct"]) / len(recs) * 100
-            flag = " ✓" if wr > 68 else (" ⚠" if wr < 55 and len(recs) >= 20 else "")
+            flag = " [OK]" if wr > 68 else (" [WARN]" if wr < 55 and len(recs) >= 20 else "")
             print(f"  {name:<22} {len(recs):>6} {wr:>6.1f}%{flag}")
         print("\n运行完整报告: python tests/validate_model_compare.py")
 
