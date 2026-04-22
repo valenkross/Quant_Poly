@@ -109,6 +109,8 @@ class SignalAggregator:
         self.exit_bayesian_threshold = exec_cfg.get("exit_bayesian_flip_threshold", 0.05)
         # Bellman 超价退出：bid 超过公允价值此幅度时市场溢价收购 → 止盈
         self.bellman_overpriced_margin = exec_cfg.get("bellman_overpriced_margin", 0.06)
+        # 临近结算亏损止损：T<90s 且 BTC 方向确认 且亏损超过此值 → 强制FAK（忽略spread）
+        self.closing_loss_pct = exec_cfg.get("closing_loss_pct", 0.25)
 
         # Kelly 参数
         risk_cfg = config["risk"]
@@ -1124,6 +1126,32 @@ class SignalAggregator:
                     exit_reason="cl_warning_exit", edge=0.0
                 )
 
+        # ====== 0.6: 临近结算亏损强制止损（穿越 spread 门）======
+        # 问题根因：BTC 急跌时做市商撤单，sell_price=0 / spread极大
+        #           → 所有退出机制被 spread 门拦截 → 持仓到结算归零
+        # 复盘：2022973/2024938/2026583 三笔合计 -$14.3，均属此路径
+        # 修复：T<90s + BTC 方向确认（>0.05% 偏移）+ 亏损 >closing_loss_pct
+        #       → 以 floor=0.05 触发 FAK；FAK 内部用 REST 查询真实 bid 再成交
+        if (time_remaining < 90 and current_btc and market.start_price > 0
+                and position.avg_price > 0):
+            _pos_up = (position.direction == "UP")
+            _btc_up = (current_btc >= market.start_price)
+            _btc_disp = abs(current_btc - market.start_price) / market.start_price * 100
+            if (_pos_up != _btc_up) and _btc_disp > 0.05:
+                _est_pnl = ((sell_price - position.avg_price) / position.avg_price
+                            if sell_price > 0 else -1.0)
+                if _est_pnl < -self.closing_loss_pct:
+                    _floor_sell = sell_price if sell_price >= 0.05 else 0.05
+                    logger.info(
+                        f"临近结算止损: {position.direction} P&L≈{_est_pnl:.1%} "
+                        f"BTC偏移={_btc_disp:.3f}% T={time_remaining:.0f}s "
+                        f"sell@{_floor_sell:.3f} 市场={market.market_id[:20]}"
+                    )
+                    return self._sell_signal(
+                        market, position, _floor_sell, vol, time_remaining,
+                        exit_reason="closing_loss_stop", edge=0.0
+                    )
+
         # 无法获取卖价 或 spread 太大 → 持有到结算
         if sell_price <= 0 or spread > self.exit_max_spread:
             # 但如果连 sell_price 都没有，Chainlink 止损也无法执行
@@ -1152,7 +1180,7 @@ class SignalAggregator:
                     opp_ask = 1.0 - market_mid_up if market_mid_up else None
                 if opp_ask is not None:
                     edge_opp = (1.0 - fv_up_now) - opp_ask  # DOWN 方向 edge
-                    if edge_opp > self.exit_bayesian_threshold and sell_price >= position.avg_price * 0.30:
+                    if edge_opp > self.exit_bayesian_threshold and sell_price >= position.avg_price * 0.15:
                         logger.info(
                             f"贝叶斯翻转止损: 持 UP 但 DOWN edge={edge_opp:.3f} > {self.exit_bayesian_threshold} "
                             f"fv_up={fv_up_now:.3f} opp_ask={opp_ask:.3f} "
@@ -1171,7 +1199,7 @@ class SignalAggregator:
                     opp_ask = market_mid_up
                 if opp_ask is not None:
                     edge_opp = fv_up_now - opp_ask  # UP 方向 edge
-                    if edge_opp > self.exit_bayesian_threshold and sell_price >= position.avg_price * 0.30:
+                    if edge_opp > self.exit_bayesian_threshold and sell_price >= position.avg_price * 0.15:
                         logger.info(
                             f"贝叶斯翻转止损: 持 DOWN 但 UP edge={edge_opp:.3f} > {self.exit_bayesian_threshold} "
                             f"fv_up={fv_up_now:.3f} opp_ask={opp_ask:.3f} "

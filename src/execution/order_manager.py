@@ -863,7 +863,7 @@ class OrderManager:
         # API 返回 "not enough balance" 后应立即用实际余额重试
         # 同时 OB 数据可能过时（WS 频繁重连），bid 不可靠
         # 止损类退出允许火速甩卖到极低价，目标价类退出维持正常底线
-        _stop_reasons = {"chainlink_stop", "bayesian_flip", "reversal_stop", "time_exit"}
+        _stop_reasons = {"chainlink_stop", "bayesian_flip", "reversal_stop", "time_exit", "closing_loss_stop"}
         is_stop_exit = signal.exit_reason in _stop_reasons
         is_sell_up = getattr(position, 'entry_side', 'BUY') == "SELL"
 

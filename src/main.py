@@ -684,7 +684,7 @@ class TradingEngine:
                     sold = await self.order_mgr.place_exit_order(exit_sig, market, pos)
                     # 仅在 SELL 成功时记录风控（失败时持仓仍在，等结算计数）
                     if sold:
-                        if exit_sig.exit_reason in ("stop_loss", "chainlink_stop", "reversal_stop", "market_price_stop", "cl_warning_exit", "bayesian_flip"):
+                        if exit_sig.exit_reason in ("stop_loss", "chainlink_stop", "reversal_stop", "market_price_stop", "cl_warning_exit", "bayesian_flip", "closing_loss_stop"):
                             self.risk_mgr.record_loss()
                             # 止损/翻转后永久阻止同市场重入，防止二次入场扩大亏损
                             # 2013294 复盘：UP bayesian_flip(-$0.10)后20s重入DOWN → Chainlink跳空-$4.77

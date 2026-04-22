@@ -148,8 +148,9 @@ execution:
   exit_stop_loss_pct: 0.10  # 止损 10%（已被 spread 检查覆盖，基本不触发）
   exit_min_edge: 0.005    # Edge 低于此值时退出（市场修正完成）
   exit_time_s: 30         # 结算前 30s 有利润时退出（不赌结算）
-  exit_bayesian_flip_threshold: 0.05  # 贝叶斯翻转阈值：对手 edge > 5c → 后验翻转 → 立即止损
+  exit_bayesian_flip_threshold: 0.04  # 贝叶斯翻转阈值：对手 edge > 4c → 后验翻转 → 立即止损（原0.05，降低更早触发）
   bellman_overpriced_margin: 0.06   # Bellman超价退出：bid超公允价值此幅度→止盈（覆盖2%手续费+4c缓冲）
+  closing_loss_pct: 0.25            # 临近结算止损：T<90s + BTC确认方向 + 亏损>25% → 强制FAK（忽略spread）
 
 risk:
   max_position_usdc: 5.0   # 小额实盘验证阶段（原值 8.0，验证通过后恢复）
