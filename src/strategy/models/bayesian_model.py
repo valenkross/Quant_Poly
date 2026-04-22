@@ -124,7 +124,9 @@ class BayesianModel(BaseSignalModel):
         # 获取 CL 历史价格列表（仅取窗口内的）
         history = getattr(self._cl_feed, "_price_history", [])
         # 取最近 max_cl_history 个价格点
-        recent = list(history)[-self.max_cl_history - 1:]
+        # _price_history 存储 (timestamp, price) 元组，兼容旧格式 float
+        recent_raw = list(history)[-self.max_cl_history - 1:]
+        recent = [r[1] if isinstance(r, tuple) else r for r in recent_raw]
 
         if len(recent) < 2:
             return self.none_signal("insufficient CL history")
