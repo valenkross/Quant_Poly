@@ -314,24 +314,33 @@ class TradingEngine:
                 btc_now = self.btc_feed.get_price()
                 if btc_now:
                     # 注入开盘价 (Price To Beat)
-                    # 优先级: Chainlink > 交易所（Chainlink 是 Polymarket 结算源）
-                    cl_price = self.chainlink_feed.get_price()
+                    # 优先级: Chainlink历史价@window_start > Chainlink当前价 > 交易所
+                    # Bug修复：必须用 window_start 时刻的 Chainlink 价格（Polymarket 结算源），
+                    # 而不是扫描时的当前价格（可能已晚 10-30s，价格漂移导致方向判断错误）
                     now = datetime.now(timezone.utc)
                     for m in markets:
                         window_start = m.resolution_time - timedelta(
                             seconds=m.interval_minutes * 60
                         )
                         if window_start <= now:
-                            # Chainlink 价格始终覆盖（它就是 Price To Beat）
-                            if cl_price is not None:
+                            # 优先：历史价格中最接近 window_start 的 Chainlink 价格
+                            ws_ts = window_start.timestamp()
+                            cl_at_open = self.chainlink_feed.get_price_at(ws_ts, max_delta_s=30.0)
+                            if cl_at_open is not None:
                                 self.scanner.set_start_price(
-                                    m.market_id, cl_price, source="chainlink"
+                                    m.market_id, cl_at_open, source="chainlink"
                                 )
                             else:
-                                # Chainlink 不可用时 fallback 到交易所
-                                self.scanner.set_start_price(
-                                    m.market_id, btc_now, source="exchange"
-                                )
+                                # 历史记录不够远（系统刚启动或CL断线），fallback 到当前价
+                                cl_price = self.chainlink_feed.get_price()
+                                if cl_price is not None:
+                                    self.scanner.set_start_price(
+                                        m.market_id, cl_price, source="chainlink"
+                                    )
+                                else:
+                                    self.scanner.set_start_price(
+                                        m.market_id, btc_now, source="exchange"
+                                    )
 
                 # 只订阅已开窗市场的 token（防止 INVALID OPERATION 风暴）
                 # 未开窗市场的 CLOB token 可能尚未激活，订阅会导致 WS 中毒
@@ -461,20 +470,28 @@ class TradingEngine:
             logger.warning(f"结算: 市场 {market_id[:20]} 无当前 BTC 价格，跳过")
             return
 
-        # 优先使用 Chainlink 结算价（wuli238 P0-c: 与链上结算源一致）
+        # 优先使用市场结算时刻的 Chainlink 历史价格（最接近 T=0 的记录）
+        # Bug修复：不能用 get_settlement_price()（当前价），因为结算后BTC可能已大幅反弹
         settle_price = btc_now
         settle_source = "交易所"
-        cl_price = self.chainlink_feed.get_settlement_price()
-        if cl_price is not None:
-            settle_price = cl_price
-            settle_source = "Chainlink"
-            # 记录偏差（用于监控）
-            divergence = abs(btc_now - cl_price)
-            if divergence > 10:
-                logger.info(
-                    f"结算价偏差: 交易所=${btc_now:,.2f} Chainlink=${cl_price:,.2f} "
-                    f"差=${divergence:.1f}"
-                )
+        if cached_market is not None and cached_market.resolution_time is not None:
+            res_ts = cached_market.resolution_time.timestamp()
+            cl_at_res = self.chainlink_feed.get_price_at(res_ts, max_delta_s=60.0)
+            if cl_at_res is not None:
+                settle_price = cl_at_res
+                settle_source = "Chainlink@T=0"
+        if settle_source == "交易所":
+            # 无历史记录，fallback 到当前 Chainlink 价格
+            cl_price = self.chainlink_feed.get_settlement_price()
+            if cl_price is not None:
+                settle_price = cl_price
+                settle_source = "Chainlink(当前)"
+        divergence = abs(btc_now - settle_price)
+        if divergence > 10:
+            logger.info(
+                f"结算价偏差: 交易所=${btc_now:,.2f} {settle_source}=${settle_price:,.2f} "
+                f"差=${divergence:.1f}"
+            )
 
         # 判定胜负：settle_price ≥ 开盘价 → UP wins, 否则 DOWN wins
         up_wins = settle_price >= start_price

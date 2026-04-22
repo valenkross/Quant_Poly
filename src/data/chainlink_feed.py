@@ -54,7 +54,8 @@ class ChainlinkFeed:
         self._current_price: Optional[float] = None
         self._last_updated: float = 0.0   # Data Streams 推送时间戳（秒）
         self._last_fetched: float = 0.0   # 本地收到消息的时间
-        self._price_history: deque = deque(maxlen=20)
+        # 存储 (local_time: float, price: float) 对，用于历史价格查询
+        self._price_history: deque = deque(maxlen=300)  # ~300s 历史（取决于推送频率）
         self._running = False
         self._task: Optional[asyncio.Task] = None
 
@@ -136,7 +137,7 @@ class ChainlinkFeed:
                         float(ts_ms) / 1000.0 if ts_ms else time.time()
                     )
                     self._last_fetched = time.time()
-                    self._price_history.append(self._current_price)
+                    self._price_history.append((self._last_fetched, self._current_price))
                     logger.debug(
                         f"Chainlink RTDS BTC/USD: ${self._current_price:,.2f} "
                         f"(延迟={(time.time() - self._last_updated) * 1000:.0f}ms)"
@@ -188,4 +189,17 @@ class ChainlinkFeed:
         """
         if self._current_price is not None and not self.is_stale(120):
             return self._current_price
+        return None
+
+    def get_price_at(self, target_ts: float, max_delta_s: float = 60.0) -> Optional[float]:
+        """
+        返回最接近 target_ts（UNIX 秒）的历史 Chainlink 价格。
+        max_delta_s: 允许的最大时间偏差（秒），超出则返回 None。
+        用途：获取市场开盘价（window_start 时刻）和结算价（resolution_time 时刻）。
+        """
+        if not self._price_history:
+            return None
+        best_ts, best_price = min(self._price_history, key=lambda x: abs(x[0] - target_ts))
+        if abs(best_ts - target_ts) <= max_delta_s:
+            return best_price
         return None
