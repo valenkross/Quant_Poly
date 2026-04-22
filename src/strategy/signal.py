@@ -1088,7 +1088,13 @@ class SignalAggregator:
                 else:
                     cl_stop_threshold = 0.03
             else:
-                cl_stop_threshold = 0.03       # 5min 市场：保持原阈值不变
+                # 5min 市场：剩余时间越长，阈值越高（防止临时反弹误触发）
+                if time_remaining > 90:
+                    cl_stop_threshold = 0.08   # T>90s：需要 $60+ 才触发，忽略短暂波动
+                elif time_remaining > 45:
+                    cl_stop_threshold = 0.05   # T>45s：中等阈值
+                else:
+                    cl_stop_threshold = 0.03   # T<=45s：临近结算，收紧止损
 
             # 交易所价格在对面方向偏移超过阈值 → Data Streams 大概率同向 → 结算大概率反方向
             if ex_says_up != pos_wants_up and ex_disp_pct > cl_stop_threshold:

@@ -203,12 +203,16 @@ class RiskManager:
         # 有持仓的市场
         pos_ids = {p.market_id for p in self.pos_mgr.all_positions()}
         market_ids = set(pos_ids)
-        # 有活跃挂单但无持仓的市场
+        # 有活跃挂单但无持仓的市场（FAK 挂单 + GTC 待成交挂单）
         order_ids = set()
         if self.order_mgr:
             for o in self.order_mgr.all_active_orders():
                 order_ids.add(o.market_id)
                 market_ids.add(o.market_id)
+            # GTC 挂单尚未成交时也占用市场槽位，必须计入
+            for mid in self.order_mgr.all_gtc_order_market_ids():
+                order_ids.add(mid)
+                market_ids.add(mid)
         count = len(market_ids)
         # [DIAG] 临时诊断
         if count > 0 and not pos_ids:

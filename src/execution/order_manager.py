@@ -1159,6 +1159,10 @@ class OrderManager:
     def all_active_orders(self) -> list[ActiveOrder]:
         return list(self._active_orders.values())
 
+    def all_gtc_order_market_ids(self) -> set:
+        """返回所有有 LIVE GTC 挂单的市场 ID，用于风控计数。"""
+        return {mid for mid, s in self._gtc_orders.items() if s.status == "LIVE"}
+
     # ==================================================================
     # GTC Maker 入场（方向 C）
     # ==================================================================
