@@ -881,6 +881,7 @@ class OrderManager:
         # 98.5% 缓冲覆盖已观察到的最大缺口（~3%），消除系统性首次失败。
         sell_shares = math.floor(shares * 0.985 * 100) / 100  # 向下取整，避免超出token余额
         balance_adjusted = False  # 是否已根据链上余额调整
+        actual_sell_price = sell_price  # 默认值，循环内会覆盖
 
         # ★ 改进1: 止损退出前先用 REST 查询真实 bid
         # 规避 WS 报价滞后问题：结果趋向明朗时做市商撤单，WS 快照残留老报价，
@@ -954,6 +955,11 @@ class OrderManager:
                         f"停止重试并清理内存持仓 市场={market_id[:20]}"
                     )
                     self.pos_mgr._settled_ids.add(market_id)
+                    # 用当前报价记录强制平仓，避免持仓永久残留在TUI
+                    _force_price = _rest_true_bid or actual_sell_price or sell_price
+                    self.pos_mgr.record_sell(
+                        market_id, _force_price, exit_reason="balance_zero_force_close"
+                    )
                     break
                 old_shares = sell_shares
                 if actual_bal is not None and actual_bal > 0:

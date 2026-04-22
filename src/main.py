@@ -692,7 +692,7 @@ class TradingEngine:
             pos = self.pos_mgr.get_position(market.market_id)
 
             # ====== 阶段 1：退出检查（所有有持仓的市场）======
-            if pos and can_trade:
+            if pos and can_trade and not self.pos_mgr.is_settled(market.market_id):
                 exit_sig = self.signal_agg.compute_exit(
                     market, pos, self.btc_feed, self.ob_manager
                 )
