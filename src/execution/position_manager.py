@@ -147,11 +147,15 @@ class PositionManager:
                 return
             count = 0
             for mid, info in data.items():
+                shares = info["shares"]
+                if shares < 0.05:
+                    logger.warning(f"启动时跳过尘埃仓位: {mid[:20]} shares={shares:.4f} < 0.05")
+                    continue
                 self._positions[mid] = Position(
                     market_id=info["market_id"],
                     token_id=info["token_id"],
                     direction=info["direction"],
-                    shares=info["shares"],
+                    shares=shares,
                     avg_price=info["avg_price"],
                     current_price=info.get("current_price", 0.0),
                     slug=info.get("slug", ""),
