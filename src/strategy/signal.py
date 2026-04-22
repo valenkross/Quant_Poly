@@ -1078,6 +1078,7 @@ class SignalAggregator:
 
             # ★ 区间自适应止损阈值：15min 市场剩余时间长，需更高阈值
             interval = getattr(market, "interval_minutes", 5)
+            recovery_ratio = -1.0  # 仅5min市场使用，15min用-1标记
             if interval == 15:
                 if time_remaining > 180:
                     cl_stop_threshold = 0.15
@@ -1088,19 +1089,27 @@ class SignalAggregator:
                 else:
                     cl_stop_threshold = 0.03
             else:
-                # 5min 市场：剩余时间越长，阈值越高（防止临时反弹误触发）
-                if time_remaining > 90:
-                    cl_stop_threshold = 0.08   # T>90s：需要 $60+ 才触发，忽略短暂波动
-                elif time_remaining > 45:
-                    cl_stop_threshold = 0.05   # T>45s：中等阈值
+                # 5min 市场：综合剩余时间 + 当前位移，动态估算反转概率
+                # BTC 典型短期波动速度约 0.0012%/s（5min 总波动约 0.36%@77k≈$277）
+                # 恢复比率 = 期望波动/当前位移：比值越大 → 反转越容易 → 阈值越宽
+                expected_move_pct = 0.0012 * max(time_remaining, 1)
+                recovery_ratio = (expected_move_pct / ex_disp_pct) if ex_disp_pct > 0 else 10.0
+                if recovery_ratio > 2.5:
+                    # 期望波动 >> 当前位移：很可能只是短暂越过start → 宽容，不急着止损
+                    cl_stop_threshold = 0.10
+                elif recovery_ratio > 1.0:
+                    # 期望波动 ≈ 当前位移：有一定反转可能 → 中等阈值
+                    cl_stop_threshold = 0.05
                 else:
-                    cl_stop_threshold = 0.03   # T<=45s：临近结算，收紧止损
+                    # 期望波动 << 当前位移：反转概率低 → 收紧，确认后尽早离场
+                    cl_stop_threshold = 0.03
 
             # 交易所价格在对面方向偏移超过阈值 → Data Streams 大概率同向 → 结算大概率反方向
             if ex_says_up != pos_wants_up and ex_disp_pct > cl_stop_threshold:
                 logger.info(
                     f"交易所止损(替代CL): {position.direction} 但 EX={'UP' if ex_says_up else 'DOWN'} "
                     f"EX偏移={ex_disp_pct:.3f}% 阈值={cl_stop_threshold:.3f}% "
+                    f"恢复比率={recovery_ratio:.1f} "
                     f"EX=${current_btc:,.2f} 开盘=${market.start_price:,.2f} "
                     f"sell@{sell_price:.3f} spread={spread:.3f} "
                     f"T={time_remaining:.0f}s {interval}min市场={market.market_id[:20]}"
