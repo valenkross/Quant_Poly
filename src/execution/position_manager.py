@@ -318,14 +318,28 @@ class PositionManager:
         if is_partial:
             # 部分退出：减少持仓份额，保留仓位等待结算
             pos.shares -= actual_shares
-            self._save_positions()
-            logger.info(
-                f"部分退出: {outcome} {pos.direction} {actual_shares:.2f}份 "
-                f"(剩余 {pos.shares:.2f}份待结算) "
-                f"buy@{pos.avg_price:.3f} sell@{sell_price:.3f} "
-                f"P&L={pnl:+.2f} 原因={exit_reason} "
-                f"市场={market_id[:20]} 累计={self._total_pnl:+.2f}"
-            )
+            # 浮点尘埃清理：剩余份额 < 0.05 视为完全退出，防止残余阻塞新入场
+            if pos.shares < 0.05:
+                import time
+                self._sell_cooldown[market_id] = time.time()
+                del self._positions[market_id]
+                self._save_positions()
+                logger.info(
+                    f"部分退出(尘埃清理): {outcome} {pos.direction} {actual_shares:.2f}份 "
+                    f"(剩余{pos.shares + actual_shares - actual_shares:.4f}份<0.05视为清零) "
+                    f"buy@{pos.avg_price:.3f} sell@{sell_price:.3f} "
+                    f"P&L={pnl:+.2f} 原因={exit_reason} "
+                    f"市场={market_id[:20]} 累计={self._total_pnl:+.2f}"
+                )
+            else:
+                self._save_positions()
+                logger.info(
+                    f"部分退出: {outcome} {pos.direction} {actual_shares:.2f}份 "
+                    f"(剩余 {pos.shares:.2f}份待结算) "
+                    f"buy@{pos.avg_price:.3f} sell@{sell_price:.3f} "
+                    f"P&L={pnl:+.2f} 原因={exit_reason} "
+                    f"市场={market_id[:20]} 累计={self._total_pnl:+.2f}"
+                )
         else:
             # 全量退出：进入冷却期，删除持仓
             import time
