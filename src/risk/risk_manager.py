@@ -279,8 +279,8 @@ class RiskManager:
 
         # 4. 计算实际允许金额（USDC）
         allowed = min(requested_size, remaining_market, remaining_total)
-        if allowed < 5.0:
-            return False, 0.0, "允许金额不足 5 USDC（Polymarket 最小下单量）"
+        if allowed < 2.5:
+            return False, 0.0, "允许金额不足 2.5 USDC（Polymarket 最小下单量）"
 
         # P1: 连续亏损缩量（streak≥2 → ×0.7；streak≥3 → ×0.5）
         # 缩量后的最低限额用 2.5 USDC，配合 MIN_ORDER_USDC=2.5 确保订单能过最小额检查
