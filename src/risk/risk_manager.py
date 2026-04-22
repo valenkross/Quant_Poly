@@ -282,18 +282,18 @@ class RiskManager:
         if allowed < 5.0:
             return False, 0.0, "允许金额不足 5 USDC（Polymarket 最小下单量）"
 
-        # P1: 连续亏损缩量（streak≥2 → ×0.5；streak≥3 → ×0.25）
-        # 缩量后的最低限额用 2.0 USDC（Polymarket平台最小），不使用 5.0 USDC 标准限
-        # 实际行为：连亏2笔 → $5×0.5=$2.50（继续交易，半仓）
-        #           连亏3笔 → $5×0.25=$1.25 < $2.0 → 跳过入场
+        # P1: 连续亏损缩量（streak≥2 → ×0.7；streak≥3 → ×0.5）
+        # 缩量后的最低限额用 2.5 USDC，配合 MIN_ORDER_USDC=2.5 确保订单能过最小额检查
+        # 实际行为：连亏2笔 → $5×0.7=$3.50（继续交易，七成仓）
+        #           连亏3笔 → $5×0.5=$2.50（继续交易，半仓）
         if self._consecutive_loss_count >= 2:
-            streak_mult = 0.25 if self._consecutive_loss_count >= 3 else 0.5
+            streak_mult = 0.5 if self._consecutive_loss_count >= 3 else 0.7
             scaled = allowed * streak_mult
-            streak_min = 2.0  # 缩量时允许低至 $2（Polymarket平台实际最小值约 $1）
+            streak_min = 2.5  # 缩量时允许低至 $2.5（配合 MIN_ORDER_USDC=2.5）
             if scaled < streak_min:
                 return False, 0.0, (
                     f"连续亏损{self._consecutive_loss_count}笔缩量×{streak_mult}: "
-                    f"有效额度${scaled:.1f} < ${streak_min:.0f}，跳过入场"
+                    f"有效额度${scaled:.1f} < ${streak_min:.1f}，跳过入场"
                 )
             allowed = scaled
 

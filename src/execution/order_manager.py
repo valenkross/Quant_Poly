@@ -27,7 +27,7 @@ from src.strategy.signal import Signal
 logger = logging.getLogger(__name__)
 
 # Polymarket 最小下单量
-MIN_ORDER_USDC = 5.0
+MIN_ORDER_USDC = 2.5
 MIN_SHARES = 1.0
 
 
