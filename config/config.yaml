@@ -69,6 +69,9 @@ strategy:
   fv_max: 0.95                  # FV 上限
   market_consensus_threshold: 0.65  # 市场一致性门槛：mid > 65% 时禁止逆向交易（对齐实际入场价区间，放宽逆向入场）
   min_confidence: 0.65              # 最低置信度（v10: 0.70→0.65 — 放宽补充模型入场门，低波动期 conf 普遍在 0.55-0.68）
+  low_price_threshold: 0.50        # 入场价低于此值时启用严格过滤（历史数据：<0.50胜率25%，0.50-0.65胜率45%）
+  low_price_min_confidence: 0.85   # 低价入场所需最低置信度（比标准0.65高）
+  low_price_min_disp: 0.10         # 低价入场所需最低位移%（需要更强的BTC方向信号）
   min_gl_ratio: 0.0                 # GL Ratio 最低阈值（0.0=不过滤，>0=要求期望收益率不对称性）
 
   # v9: 窗口内 mid 漂移封锁（防止全错窗口连续入场同方向错误信号）

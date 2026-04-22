@@ -131,6 +131,10 @@ class SignalAggregator:
         self.market_consensus_threshold = strat.get("market_consensus_threshold", 0.65)
         # 最低置信度（v9: 0.35→0.70 — conf<0.40段准确率60%，conf>0.70段69-78%）
         self.min_confidence = strat.get("min_confidence", 0.70)
+        # 低价入场严格过滤（入场价 < low_price_threshold 时需更强证据）
+        self.low_price_threshold = strat.get("low_price_threshold", 0.50)
+        self.low_price_min_confidence = strat.get("low_price_min_confidence", 0.85)
+        self.low_price_min_disp = strat.get("low_price_min_disp", 0.10)
 
         # v9: 窗口内 mid 漂移封锁
         self.mid_drift_threshold = strat.get("mid_drift_threshold", 0.12)
@@ -824,6 +828,28 @@ class SignalAggregator:
             )
             action = "NONE"
             direction = "NONE"
+
+        # ====== 低价入场严格过滤 ======
+        # 历史数据：入场价<0.50 胜率25%，0.50-0.65 胜率45%，均低于盈亏平衡线
+        # 低价 = 逆市场共识，需要更强的 conf + 位移 才能入场
+        if action == "BUY":
+            entry_ask = ask_up if direction == "UP" else ask_down
+            if entry_ask < self.low_price_threshold:
+                blocked = False
+                reason = ""
+                if confidence < self.low_price_min_confidence:
+                    blocked = True
+                    reason = f"conf={confidence:.2f} < {self.low_price_min_confidence}"
+                elif btc_displacement_pct < self.low_price_min_disp:
+                    blocked = True
+                    reason = f"disp={btc_displacement_pct:.3f}% < {self.low_price_min_disp}%"
+                if blocked:
+                    logger.info(
+                        f"低价入场拦截: {direction} ask={entry_ask:.2f} < {self.low_price_threshold} "
+                        f"但 {reason} 市场={market.market_id[:16]}"
+                    )
+                    action = "NONE"
+                    direction = "NONE"
 
         # ====== v9: 窗口内 mid 漂移封锁 ======
         # 根因：BTC短暂位移触发信号后，市场 mid 已向反方向纠偏，
