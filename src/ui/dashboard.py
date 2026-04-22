@@ -63,6 +63,8 @@ def build_header(btc_feed: BtcFeed, balance: float, dry_run: bool, state: str = 
         mode_str = "[bold yellow on black] ? 按 Y 确认启动 / N 取消 [/]"
     elif state == "STOPPED":
         mode_str = "[bold red on white] ■ 已紧急停止 [/]"
+    elif state == "DAILY_STOPPED":
+        mode_str = "[bold red on yellow] ⛔ 日内亏损停机 [/]"
     else:  # OBSERVING
         mode_str = "[bold cyan]观察模式[/]"
 
@@ -264,6 +266,13 @@ def build_footer(state: str = "", dry_run: bool = True) -> Panel:
         content = (
             "[bold red] ■ 已紧急停止 — 所有挂单已撤销 [/]  "
             "[bold green] [S] 重新启动 [/]  "
+            "[bold yellow] [Ctrl+C] 退出 [/]"
+        )
+        border = "red"
+    elif state == "DAILY_STOPPED":
+        content = (
+            "[bold red] ⛔ 日内亏损停机 — 今日不再交易 [/]  "
+            "[dim]明日 UTC 00:00 自动重置[/]  "
             "[bold yellow] [Ctrl+C] 退出 [/]"
         )
         border = "red"

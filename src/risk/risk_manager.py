@@ -69,6 +69,10 @@ class RiskManager:
         self._daily_loss_date: Optional[str] = None  # "YYYY-MM-DD"
         self._daily_killed = False
 
+        # P1: 连续亏损缩量 — 连续亏损时按指数衰减 kelly
+        # streak=2 → ×0.5；streak=3 → ×0.25（通常 < $5 min，实际跳过入场）
+        self._consecutive_loss_count = 0
+
         # DrawdownController: 全局最大回撤熔断（可通过 drawdown_controller_enabled 开关）
         self.drawdown_enabled = risk_cfg.get("drawdown_controller_enabled", False)
         self.max_drawdown_pct = risk_cfg.get("max_drawdown_pct", 0.20)
@@ -133,16 +137,22 @@ class RiskManager:
             self._daily_killed = False
 
         self._daily_loss_count += 1
+        self._consecutive_loss_count += 1
         if self._daily_loss_count >= self.max_daily_losses:
             if not self._daily_killed:
                 logger.warning(
                     f"日内亏损限制触发! 已亏损 {self._daily_loss_count} 笔 >= {self.max_daily_losses} — 今日停机"
                 )
                 self._daily_killed = True
+        if self._consecutive_loss_count >= 2:
+            logger.warning(
+                f"连续亏损 {self._consecutive_loss_count} 笔 — "
+                f"下单缩量×{'0.25' if self._consecutive_loss_count >= 3 else '0.5'}"
+            )
 
     def record_win(self) -> None:
-        """记录一笔盈利交易（不重置亏损计数，但保持追踪）。"""
-        pass
+        """记录一笔盈利交易，重置连续亏损计数。"""
+        self._consecutive_loss_count = 0
 
     @property
     def is_daily_killed(self) -> bool:
@@ -267,6 +277,21 @@ class RiskManager:
         allowed = min(requested_size, remaining_market, remaining_total)
         if allowed < 5.0:
             return False, 0.0, "允许金额不足 5 USDC（Polymarket 最小下单量）"
+
+        # P1: 连续亏损缩量（streak≥2 → ×0.5；streak≥3 → ×0.25）
+        # 缩量后的最低限额用 2.0 USDC（Polymarket平台最小），不使用 5.0 USDC 标准限
+        # 实际行为：连亏2笔 → $5×0.5=$2.50（继续交易，半仓）
+        #           连亏3笔 → $5×0.25=$1.25 < $2.0 → 跳过入场
+        if self._consecutive_loss_count >= 2:
+            streak_mult = 0.25 if self._consecutive_loss_count >= 3 else 0.5
+            scaled = allowed * streak_mult
+            streak_min = 2.0  # 缩量时允许低至 $2（Polymarket平台实际最小值约 $1）
+            if scaled < streak_min:
+                return False, 0.0, (
+                    f"连续亏损{self._consecutive_loss_count}笔缩量×{streak_mult}: "
+                    f"有效额度${scaled:.1f} < ${streak_min:.0f}，跳过入场"
+                )
+            allowed = scaled
 
         return True, allowed, "OK"
 

@@ -132,6 +132,9 @@ class TradingEngine:
         # 复盘（2023023）：OB降级结束后 5s 立即入场，OB数据还不稳定，BTC反向雪崩
         self._last_ob_degraded: dict[str, float] = {}
 
+        # Q2: 日内停机 TUI 通知标记（防止重复 set_state）
+        self._daily_stopped_notified = False
+
         # 交易状态机
         if self.dry_run:
             self._state = STATE_TRADING  # 纸交易直接进入交易状态
@@ -573,6 +576,14 @@ class TradingEngine:
         self._signals = {}
         can_trade = self.is_trading
 
+        # Q2: 日内停机首次触发时更新 TUI 状态，让用户看到停机原因
+        if self.risk_mgr.is_daily_killed and not self._daily_stopped_notified:
+            self._daily_stopped_notified = True
+            logger.warning(
+                f"[TUI] 日内亏损停机 — dashboard 切换至 DAILY_STOPPED 状态"
+            )
+            self.dashboard.set_state("DAILY_STOPPED")
+
         # ====== 选择当前时间窗口的唯一市场 ======
         current_market = self._select_current_market()
         # 每 30s 打印当前市场选择（避免太频繁）
@@ -927,6 +938,37 @@ class TradingEngine:
                     f"跳过新入场 市场={market.market_id[:16]}"
                 )
                 continue
+
+            # P2: OB降级入场门槛 — 无本地OB数据时要求更高 edge，且禁止 mean_reversion
+            # 复盘（2035756）：OB降级切换15min市场后以 mean_reversion+edge=0.10 入场，BTC贝叶斯翻转亏损
+            if _ob_fallback_active:
+                _ob_fb_min_edge = self.config["execution"].get("ob_fallback_min_edge", 0.15)
+                if sig.edge < _ob_fb_min_edge:
+                    logger.info(
+                        f"[OB降级门槛] edge={sig.edge:.4f} < {_ob_fb_min_edge} 跳过 市场={market.market_id[:16]}"
+                    )
+                    continue
+                if getattr(sig, "strategy", "") == "mean_reversion":
+                    logger.info(
+                        f"[OB降级门槛] 禁止mean_reversion入场 市场={market.market_id[:16]}"
+                    )
+                    continue
+
+            # P0: lag反向拦截二次门 — 防止补充模型（Chainlink/Displacement）绕过主信号过滤
+            # 复盘（2035865）：主信号被lag拦截后，DisplacementModel重新置 action=BUY 绕过拦截 → -$4.41
+            _btc_chg_30s_gate = self.btc_feed.price_change_pct(30) or 0.0
+            if abs(_btc_chg_30s_gate) > 0.02:
+                _lag_opposes_entry = (
+                    (sig.direction == "UP" and mid_up < 0.50) or
+                    (sig.direction == "DOWN" and mid_up > 0.50)
+                )
+                if _lag_opposes_entry:
+                    logger.info(
+                        f"[lag拦截-最终门] {sig.direction} mid={mid_up:.3f} "
+                        f"btc_30s={_btc_chg_30s_gate:+.3f}% 策略={getattr(sig,'strategy','')} "
+                        f"市场={market.market_id[:16]}"
+                    )
+                    continue
 
             # 风控
             order_size = sig.kelly_size_usdc if sig.kelly_size_usdc > 0 else self.config["execution"]["order_size_usdc"]
