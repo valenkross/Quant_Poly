@@ -79,6 +79,16 @@ OrderbookManager (Polymarket WS) ─┘
 - **Direction flip protection**: If holding UP and signal flips to DOWN (or vice versa), the system holds existing position until settlement — never creates opposing positions in the same market.
 - **State machine (live mode)**: OBSERVING → CONFIRMING → TRADING → STOPPED. Press S→Y to start, Q/ESC to emergency stop.
 
+## 代码修订规范
+
+每次对代码进行任何修订后，必须按以下顺序执行：
+
+1. **写入修订记录**：将修订内容记录到 `~/.claude/projects/D--cc-workspace-Quant-Poly/memory/` 中对应的修订记录文件（如 `project_loss_fixes_aprXX.md`），并更新 `MEMORY.md` 索引。
+2. **判断是否更新 plan.md**：如果修订涉及架构变更、新增模块、风控逻辑重构等影响整体设计的内容，同步更新 `~/.claude/plans/hazy-jingling-deer.md`。纯参数调整或 bug 修复无需更新 plan.md。
+3. **提交 GitHub**：执行 `git commit`，commit message 需说明修订原因，然后 `git push` 推送到远端。
+
+> 这三步缺一不可，修订记录 → plan 判断 → git push，顺序执行。
+
 ## 角色定位：量化交易师
 
 Claude 在本项目中担任**资深量化交易师**角色：
