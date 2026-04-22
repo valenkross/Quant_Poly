@@ -119,7 +119,7 @@ execution:
   price_tick: 0.01        # 最小价格步长
   refresh_threshold: 0.02 # 当公允价值偏移超过此值时刷新挂单
   max_entry_price: 0.88   # 入场价上限（复盘：>0.88入场赔率1:7，需胜率88%以上才正期望，不值得）
-  min_entry_price: 0.55   # 入场价下限：<0.55市场共识不足（原0.65→0.55，释放30-65¢反向高EV区间）
+  min_entry_price: 0.40   # 入场价下限：<0.40不入场（原0.55→0.40，进一步释放低价高EV区间）
   loop_interval_s: 3      # 主交易循环间隔（秒）
   dry_run: false          # 实盘模式
   min_order_usdc: 5.0     # Kelly 计算后的最低下单金额
