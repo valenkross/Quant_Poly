@@ -1007,7 +1007,8 @@ class TradingEngine:
             if self.order_mgr.entry_mode == "gtc" and not _is_force_fak:
                 logger.info(
                     f">>> GTC 入场: {sig.direction} 市场={market.market_id[:16]} "
-                    f"size=${allowed_size:.2f} edge={sig.edge:.4f} conf={sig.combined_score:.2f}"
+                    f"size=${allowed_size:.2f} edge={sig.edge:.4f} "
+                    f"confidence={sig.confidence:.2f} score={sig.combined_score:.2f}"
                 )
                 await self.order_mgr.place_gtc_entry(sig, market, allowed_size)
             else:
@@ -1015,7 +1016,8 @@ class TradingEngine:
                 logger.info(
                     f">>> {mode_label} 入场: {sig.direction} 市场={market.market_id[:16]} "
                     f"size=${allowed_size:.2f} kelly=${sig.kelly_size_usdc:.2f} "
-                    f"edge={sig.edge:.4f} conf={sig.combined_score:.2f}"
+                    f"edge={sig.edge:.4f} "
+                    f"confidence={sig.confidence:.2f} score={sig.combined_score:.2f}"
                 )
                 # 记录 FAK 尝试时间（冷却防重复）
                 self._last_fak_attempt[market.market_id] = _time_mod.time()
