@@ -471,9 +471,12 @@ class PositionManager:
                     )
                     completed.append(ct)
 
-        # 加上还未平仓的 BUY（无 SELL/SETTLE）
+        # 加上还未平仓的 BUY（无 SELL/SETTLE）— 仅限内存中仍有活跃持仓的市场
+        # 若 _positions 中无记录（外部成交/结算但系统未捕获），跳过，不显示为"持仓中"
         for mid, buy_rec in buys.items():
             pos = self._positions.get(mid)
+            if pos is None:
+                continue  # 孤立BUY：token已在外部处置，避免TUI残留显示
             slug = buy_rec.slug or (pos.slug if pos else "") or mid[:10]
             ct = CompletedTrade(
                 slug=slug,
