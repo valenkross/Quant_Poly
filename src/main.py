@@ -852,6 +852,16 @@ class TradingEngine:
                                     f"[ChainlinkModel] 补充入场置信度不足: conf={cl_sig.confidence:.2f} "
                                     f"< {_min_conf:.2f}，跳过 市场={market.market_id}"
                                 )
+                            elif (
+                                (cl_sig.direction == "DOWN" and sig.market_mid_up > _consensus_thresh if hasattr(sig, 'market_mid_up') else False) or
+                                (cl_sig.direction == "UP"   and (1 - sig.market_mid_up) > _consensus_thresh if hasattr(sig, 'market_mid_up') else False)
+                            ):
+                                _mid_cl = sig.market_mid_up if hasattr(sig, 'market_mid_up') else 0.5
+                                logger.info(
+                                    f"[ChainlinkModel] 补充入场逆市场共识: "
+                                    f"方向={cl_sig.direction} mid_up={_mid_cl:.3f} 阈值={_consensus_thresh:.2f}，"
+                                    f"跳过 市场={market.market_id[:16]}"
+                                )
                             else:
                                 sig.action = "BUY"
                                 sig.direction = cl_sig.direction

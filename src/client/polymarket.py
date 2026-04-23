@@ -592,6 +592,16 @@ class PolymarketClient:
                 sm = order_data.get("size_matched") or order_data.get("sizeMatched", "0")
                 matched = float(sm)
                 if matched > 0:
+                    # 修复：CLOB 对低价 token（tick=0.001）返回 ×10 精度单位
+                    # 若 matched 约为请求量的 10 倍，修正回真实份额
+                    if fallback_size > 0 and matched > fallback_size * 5:
+                        adjusted = matched / 10.0
+                        if abs(adjusted - fallback_size) / fallback_size < 0.15:
+                            logger.warning(
+                                f"size_matched={matched} 疑似×10精度单位，修正为 {adjusted:.2f} "
+                                f"(请求={fallback_size:.2f}) order={order_id[:16]}"
+                            )
+                            return adjusted
                     return matched
                 if attempt < 2:
                     await asyncio.sleep(0.5)
