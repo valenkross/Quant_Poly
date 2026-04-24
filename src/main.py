@@ -1012,6 +1012,40 @@ class TradingEngine:
             # 真正的矛盾检测应检查方向与得分符号是否一致（但由构造恒一致，无需检查）
             # conf/edge/min_entry_price 过滤已足够，此处不再重复拦截
 
+            # ====== REST ask一致性校验：防止WS快照陈旧导致基于错误定价入场 ======
+            # 复盘（2058489）：OB降级后REST补偿数据bid=0.510被用于信号mid，
+            # 冷却期22s >20s通过，实际市场SELL时REST bid=0.34，差0.17。
+            # 根本修复：每次入场前强制查询REST ask，与WS ask比对，偏差过大则拦截。
+            # fail-open：REST查询失败时不阻断入场，避免网络抖动误杀信号。
+            if not self.client.dry_run:
+                _entry_token = market.token_id_up if sig.direction == "UP" else market.token_id_down
+                _ws_ask = sig.ask_up if sig.direction == "UP" else sig.ask_dn
+                _rest_ask_max_div = self.config["execution"].get("entry_rest_max_ask_divergence", 0.05)
+                try:
+                    _rest_ob = self.client.get_order_book(_entry_token)
+                    _rest_asks = getattr(_rest_ob, "asks", None) or []
+                    if _rest_asks:
+                        _rest_ask = min(
+                            (float(getattr(a, "price", 0) or 0) for a in _rest_asks
+                             if float(getattr(a, "price", 0) or 0) > 0),
+                            default=None
+                        )
+                        if _rest_ask is not None:
+                            _ask_div = abs(_rest_ask - _ws_ask)
+                            if _ask_div > _rest_ask_max_div:
+                                logger.warning(
+                                    f"[REST入场校验] WS ask={_ws_ask:.3f} REST ask={_rest_ask:.3f} "
+                                    f"偏差={_ask_div:.3f} > {_rest_ask_max_div} 拦截入场 "
+                                    f"{sig.direction} 市场={market.market_id[:16]}"
+                                )
+                                continue
+                            logger.debug(
+                                f"[REST入场校验] WS ask={_ws_ask:.3f} REST ask={_rest_ask:.3f} "
+                                f"偏差={_ask_div:.3f} OK 市场={market.market_id[:16]}"
+                            )
+                except Exception as _rest_chk_e:
+                    logger.debug(f"[REST入场校验] 查询失败，跳过校验: {_rest_chk_e}")
+
             # ====== 入场下单：根据 entry_mode 分流 ======
             # _is_force_fak / _will_use_fak 已在上方冷却检查中计算
             if self.order_mgr.entry_mode == "gtc" and not _is_force_fak:
