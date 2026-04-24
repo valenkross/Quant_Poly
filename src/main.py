@@ -642,13 +642,20 @@ class TradingEngine:
             book = self.ob_manager.get_book(token_id)
             return book is not None and not book.from_rest
 
+        def _has_any_ob(token_id: str) -> bool:
+            """任意OB数据（WS或REST）都算有效，用于决定是否需要OB降级"""
+            book = self.ob_manager.get_book(token_id)
+            return book is not None and book.best_ask is not None
+
         _ob_fallback_active = False
         if current_market is not None:
-            _cur_has_ob = (
-                _has_live_ob(current_market.token_id_up)
-                or _has_live_ob(current_market.token_id_down)
+            # 只有当前市场完全无OB数据（WS和REST都没有）时才触发降级
+            # 有REST OB时保留5min作为current_market，入场时由REST ask一致性校验把关
+            _cur_has_any_ob = (
+                _has_any_ob(current_market.token_id_up)
+                or _has_any_ob(current_market.token_id_down)
             )
-            if not _cur_has_ob:
+            if not _cur_has_any_ob:
                 _fb_now = datetime.now(timezone.utc)
                 _original_cm_id = current_market.market_id  # 记录原始市场ID用于冷却追踪
                 for _fm in self._active_markets:
