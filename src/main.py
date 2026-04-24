@@ -613,14 +613,18 @@ class TradingEngine:
                 book_dn = self.ob_manager.get_book(current_market.token_id_down)
                 books_with_data = sum(
                     1 for b in self.ob_manager._books.values()
-                    if b.bids or b.asks
+                    if (b.bids or b.asks) and not b.from_rest  # 只统计WS活跃书
                 )
+                def _ob_status(b) -> str:
+                    if b is None: return "无"
+                    if b.from_rest: return "REST"  # 有数据但来自快照
+                    return "WS"
                 logger.info(
                     f"当前窗口市场: {current_market.market_id[:16]} "
                     f"剩余{current_market.seconds_remaining:.0f}s "
                     f"开盘价=${current_market.start_price:,.2f} "
-                    f"OB_UP={'有' if book_up else '无'} OB_DN={'有' if book_dn else '无'} "
-                    f"总有数据={books_with_data}/{len(self.ob_manager._books)} "
+                    f"OB_UP={_ob_status(book_up)} OB_DN={_ob_status(book_dn)} "
+                    f"WS活跃={books_with_data}/{len(self.ob_manager._books)} "
                     f"token_up={current_market.token_id_up[:16]}"
                 )
             else:
@@ -632,11 +636,17 @@ class TradingEngine:
         # 修复：若当前市场双边 OB 均为空，从活跃市场中找有数据的替代市场
         # ★ OB降级后 current_market 替换为15min市场，正常入场逻辑保持有效
         #    原5min市场由 line 857 的非当前窗口检查自动跳过，无需额外阻断
+        # OB活跃数据检测：只认WS流数据（from_rest=False），REST补偿快照不算"有OB"
+        # 原则：用N市场OB计算的信号只能用于N市场入场；5min REST补偿数据≠5min活跃OB
+        def _has_live_ob(token_id: str) -> bool:
+            book = self.ob_manager.get_book(token_id)
+            return book is not None and not book.from_rest
+
         _ob_fallback_active = False
         if current_market is not None:
             _cur_has_ob = (
-                self.ob_manager.get_book(current_market.token_id_up) is not None
-                or self.ob_manager.get_book(current_market.token_id_down) is not None
+                _has_live_ob(current_market.token_id_up)
+                or _has_live_ob(current_market.token_id_down)
             )
             if not _cur_has_ob:
                 _fb_now = datetime.now(timezone.utc)
@@ -649,12 +659,11 @@ class TradingEngine:
                     _fw_start = _fm.resolution_time - timedelta(seconds=_fm.interval_minutes * 60)
                     if not (_fw_start <= _fb_now <= _fm.resolution_time):
                         continue
-                    if (self.ob_manager.get_book(_fm.token_id_up) is not None
-                            or self.ob_manager.get_book(_fm.token_id_down) is not None):
+                    if (_has_live_ob(_fm.token_id_up) or _has_live_ob(_fm.token_id_down)):
                         logger.info(
-                            f"[OB降级] {current_market.market_id[:16]} 无OB数据 → "
+                            f"[OB降级] {current_market.market_id[:16]} 无WS活跃OB → "
                             f"切换至 {_fm.market_id[:16]}({_fm.interval_minutes}min) "
-                            f"[允许在15min市场开仓]"
+                            f"[允许在{_fm.interval_minutes}min市场开仓]"
                         )
                         current_market = _fm
                         _ob_fallback_active = True

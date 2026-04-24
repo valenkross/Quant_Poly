@@ -28,7 +28,8 @@ class OrderBook:
     token_id: str
     bids: list[Level] = field(default_factory=list)  # 排序后降序: [best_bid, ..., 0.01]
     asks: list[Level] = field(default_factory=list)  # 排序后升序: [best_ask, ..., 0.99]
-    last_update: float = 0.0  # 最近一次收到 WS 数据的时间戳
+    last_update: float = 0.0  # 最近一次收到数据的时间戳
+    from_rest: bool = False   # True=仅来自REST补偿快照，False=已收到WS活跃数据
 
     @property
     def best_bid(self) -> Optional[float]:
@@ -217,6 +218,7 @@ class OrderbookManager:
                                     book.bids.sort(key=lambda l: -l.price)
                                     book.asks.sort(key=lambda l: l.price)
                                     book.last_update = _t.time()
+                                    book.from_rest = True   # 标记为REST快照，非WS活跃数据
                                     logger.info(
                                         f"[REST补偿] {tid[:20]}... "
                                         f"bids={len(book.bids)} asks={len(book.asks)} "
@@ -469,6 +471,7 @@ class OrderbookManager:
             book.bids.sort(key=lambda l: -l.price)
             book.asks.sort(key=lambda l: l.price)
             book.last_update = _t.time()
+            book.from_rest = False  # WS快照 → 活跃数据
             logger.debug(
                 f"订单簿快照: asset={asset_id[:20]}... "
                 f"bids={len(book.bids)} asks={len(book.asks)} "
@@ -483,6 +486,7 @@ class OrderbookManager:
                 size = float(update.get("size", 0))
                 self._apply_update(book, side, price, size)
             book.last_update = _t.time()
+            book.from_rest = False  # WS增量 → 活跃数据
 
     def _process_price_changes(self, changes: list) -> None:
         """处理无顶层 asset_id 的 price_change 消息。"""
