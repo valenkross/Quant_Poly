@@ -586,10 +586,14 @@ class TradingEngine:
         import time as _time_bal
         if not self.dry_run and (_time_bal.time() - self._last_balance_refresh_ts >= 30):
             try:
-                self._balance = await asyncio.to_thread(self.poly_client.get_balance)
-                self._last_balance_refresh_ts = _time_bal.time()
-                # 更新最大回撤熔断控制器
-                self.risk_manager.update_balance(self._balance)
+                _new_bal = await asyncio.to_thread(self.poly_client.get_balance)
+                if _new_bal >= 0:  # -1.0 表示查询失败，保留上次有效值
+                    self._balance = _new_bal
+                    self._last_balance_refresh_ts = _time_bal.time()
+                    self.risk_manager.update_balance(self._balance)
+                else:
+                    # 查询失败：不更新余额，30s后重试（不更新时间戳）
+                    logger.debug("余额查询返回无效值，保留上次值")
             except Exception:
                 pass
 

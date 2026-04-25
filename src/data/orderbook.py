@@ -499,6 +499,7 @@ class OrderbookManager:
             price = float(change.get("price", 0))
             size = float(change.get("size", 0))
             self._apply_update(book, side, price, size)
+            book.from_rest = False  # WS批量更新 → 活跃数据，清除REST标记
 
     def _parse_levels(self, raw_levels: list) -> list[Level]:
         levels = []
