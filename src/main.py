@@ -34,9 +34,12 @@ from src.execution.position_manager import PositionManager
 from src.risk.risk_manager import RiskManager
 from src.strategy.arbitrage import ArbitrageDetector
 from src.strategy.signal import Signal, SignalAggregator
-from src.ui.dashboard import Dashboard
+from src.ui.dashboard import Dashboard, LogBuffer
 
 load_dotenv()
+
+
+_log_buffer = LogBuffer(maxlen=30)
 
 
 def setup_logging(level: str) -> None:
@@ -45,6 +48,7 @@ def setup_logging(level: str) -> None:
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         handlers=[
             logging.FileHandler("logs/system.log", encoding="utf-8"),
+            _log_buffer,
         ],
     )
 
@@ -111,7 +115,7 @@ class TradingEngine:
         self.model_registry.set_chainlink_feed(self.chainlink_feed)
 
         self.dashboard = Dashboard(
-            self.btc_feed, self.pos_mgr, self.order_mgr, self.dry_run
+            self.btc_feed, self.pos_mgr, self.order_mgr, self.dry_run, _log_buffer
         )
 
         self._active_markets: list[Market] = []

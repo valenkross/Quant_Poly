@@ -3,6 +3,8 @@ Rich TUI 仪表盘：实时显示交易状态、持仓、信号和 P&L。
 每秒刷新一次，使用 rich.Live + Layout。
 """
 
+import logging
+from collections import deque
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -14,6 +16,24 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 from rich import box
+
+
+class LogBuffer(logging.Handler):
+    """捕获最近 N 条日志记录，供 TUI 面板读取。"""
+
+    def __init__(self, maxlen: int = 30):
+        super().__init__()
+        self._records: deque[logging.LogRecord] = deque(maxlen=maxlen)
+        # 过滤掉 httpx 等噪音 logger
+        self._skip_prefixes = ("httpx", "hpack", "h2", "urllib3")
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if any(record.name.startswith(p) for p in self._skip_prefixes):
+            return
+        self._records.append(record)
+
+    def recent(self) -> list[logging.LogRecord]:
+        return list(self._records)
 
 from src.data.btc_feed import BtcFeed
 from src.execution.position_manager import PositionManager, TradeRecord, CompletedTrade
@@ -243,6 +263,35 @@ def build_trades_panel(pos_mgr: PositionManager) -> Panel:
     return Panel(table, title="[bold]交易记录[/]", border_style="blue")
 
 
+def build_log_panel(log_buffer: LogBuffer) -> Panel:
+    table = Table(box=box.SIMPLE, show_header=False, expand=True, padding=(0, 1))
+    table.add_column("时间",  no_wrap=True, min_width=8,  style="dim")
+    table.add_column("级别",  no_wrap=True, min_width=5)
+    table.add_column("消息",  no_wrap=False)
+
+    _level_style = {
+        "DEBUG":    "dim",
+        "INFO":     "white",
+        "WARNING":  "bold yellow",
+        "ERROR":    "bold red",
+        "CRITICAL": "bold red reverse",
+    }
+
+    for record in log_buffer.recent():
+        ts  = datetime.fromtimestamp(record.created, tz=timezone.utc).strftime("%H:%M:%S")
+        lvl = record.levelname
+        msg = record.getMessage()
+        # 截断过长消息
+        if len(msg) > 80:
+            msg = msg[:77] + "..."
+        style = _level_style.get(lvl, "white")
+        lvl_text = Text(lvl[:4], style=style)
+        msg_text = Text(msg,     style=style if lvl != "INFO" else "white")
+        table.add_row(ts, lvl_text, msg_text)
+
+    return Panel(table, title="[bold]系统日志[/]", border_style="blue")
+
+
 def build_footer(state: str = "", dry_run: bool = True) -> Panel:
     """底部快捷键提示栏，根据状态显示不同操作。"""
     if dry_run:
@@ -298,11 +347,13 @@ class Dashboard:
         pos_mgr: PositionManager,
         order_mgr: OrderManager,
         dry_run: bool = True,
+        log_buffer: Optional[LogBuffer] = None,
     ):
         self.btc_feed = btc_feed
         self.pos_mgr = pos_mgr
         self.order_mgr = order_mgr
         self.dry_run = dry_run
+        self._log_buffer = log_buffer or LogBuffer()
         self._balance: float = 0.0
         self._markets: list[Market] = []
         self._signals: dict[str, Signal] = {}
@@ -343,6 +394,12 @@ class Dashboard:
             self._live.update(self._render())
 
     def _render(self) -> Layout:
+        bottom = Layout(name="bottom", ratio=4)
+        bottom.split_row(
+            Layout(build_trades_panel(self.pos_mgr), name="trades"),
+            Layout(build_log_panel(self._log_buffer), name="log"),
+        )
+
         layout = Layout()
         layout.split_column(
             Layout(
@@ -358,7 +415,7 @@ class Dashboard:
                 name="markets",
             ),
             Layout(build_stats_panel(self.pos_mgr, self.order_mgr), size=3, name="stats"),
-            Layout(build_trades_panel(self.pos_mgr), ratio=4, name="trades"),
+            bottom,
             Layout(build_footer(self.state, self.dry_run), size=3, name="footer"),
         )
         return layout
