@@ -358,6 +358,7 @@ class TradingEngine:
                 # 未开窗市场的 CLOB token 可能尚未激活，订阅会导致 WS 中毒
                 now_dt = datetime.now(timezone.utc)
                 eligible = []
+                early_window = []   # 已开窗但 <60s，预注册供 REST 补偿提前抓取
                 for m in sorted(markets, key=lambda m: m.resolution_time):
                     if m.seconds_remaining <= 0:
                         continue
@@ -371,13 +372,22 @@ class TradingEngine:
                         time_since_open = (now_dt - window_start).total_seconds()
                         if time_since_open >= 60:
                             eligible.append(m)
+                        else:
+                            early_window.append(m)
+                # 早期开窗市场：预注册 token 让 REST 补偿轮询提前拉取快照（不触发 WS 订阅）
+                if early_window:
+                    early_ids = []
+                    for m in early_window:
+                        early_ids.extend([m.token_id_up, m.token_id_down])
+                    self.ob_manager.pre_register_for_rest(early_ids)
                 all_token_ids = []
                 for m in eligible:
                     all_token_ids.extend([m.token_id_up, m.token_id_down])
+                # cleanup_stale 使用全部活跃 token（包括早期开窗），避免误清理预注册数据
+                all_active_ids = all_token_ids + (early_ids if early_window else [])
                 if all_token_ids:
                     await self.ob_manager.subscribe(all_token_ids)
-                    # 清理过期 token 订阅，防止 WS 重连时订阅列表过大
-                    self.ob_manager.cleanup_stale(set(all_token_ids))
+                self.ob_manager.cleanup_stale(set(all_active_ids))
 
                 # ====== 自动结算检测 ======
                 # 方式1：上一轮存在、本轮消失的市场 → 已结算

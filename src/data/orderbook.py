@@ -154,6 +154,14 @@ class OrderbookManager:
             return None
         return book
 
+    def pre_register_for_rest(self, token_ids: list[str]) -> None:
+        """预注册 token 到 _books，让 REST 补偿轮询提前抓取快照。
+        不触发 WS 订阅（避免开窗早期的 INVALID OPERATION）。
+        """
+        for tid in token_ids:
+            if tid not in self._books:
+                self._books[tid] = OrderBook(token_id=tid)
+
     def cleanup_stale(self, active_token_ids: set[str]) -> None:
         """清理过期 token 的订阅和订单簿数据，防止累积。"""
         stale = self._subscribed - active_token_ids
@@ -165,6 +173,10 @@ class OrderbookManager:
                 self._invalid_tokens.pop(tid, None)
                 self._invalid_retry_counts.pop(tid, None)
             logger.debug(f"清理 {len(stale)} 个过期 token 订阅")
+        # 同时清理 REST 预注册但已过期的 token（未进入 _subscribed）
+        rest_only_stale = set(self._books.keys()) - active_token_ids - self._subscribed
+        for tid in rest_only_stale:
+            self._books.pop(tid, None)
 
     def get_imbalance(self, token_id: str, depth: int = 5) -> float:
         book = self._books.get(token_id)
