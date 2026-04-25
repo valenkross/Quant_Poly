@@ -135,7 +135,8 @@ class OrderbookManager:
         for tid in token_ids:
             if tid not in self._subscribed:
                 self._subscribed.add(tid)
-                self._books[tid] = OrderBook(token_id=tid)
+                if tid not in self._books:  # 保留 pre_register_for_rest 已填入的 REST 数据
+                    self._books[tid] = OrderBook(token_id=tid)
                 new_tokens = True
             elif tid in self._books and not self._books[tid].bids and not self._books[tid].asks:
                 # 已订阅但无数据 — 可能需要重新订阅
