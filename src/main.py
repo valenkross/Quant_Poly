@@ -128,9 +128,8 @@ class TradingEngine:
         # 防止交易循环每 4s 对同一市场重复触发 FAK（FAK 模式无挂单 guard）
         self._last_fak_attempt: dict[str, float] = {}
 
-        # OB 降级追踪：market_id → 上次进入 OB降级 的时间戳
-        # 复盘（2023023）：OB降级结束后 5s 立即入场，OB数据还不稳定，BTC反向雪崩
-        self._last_ob_degraded: dict[str, float] = {}
+        # OB等待追踪：market_id → 首次发现无OB的时间戳（用于超时判断）
+        self._ob_no_data_since: dict[str, float] = {}
 
         # Q2: 日内停机 TUI 通知标记（防止重复 set_state）
         self._daily_stopped_notified = False
@@ -630,54 +629,33 @@ class TradingEngine:
             else:
                 logger.info("当前无活跃窗口市场")
 
-        # ====== OB 数据降级：当前市场无 OB 数据时，提升有数据的兄弟市场 ======
-        # 场景：新 5min 市场 token 尚未激活（INVALID），OB 无数据
-        # 同期 15min 市场有 OB 数据且信号强烈，但被"非当前窗口"规则拦截
-        # 修复：若当前市场双边 OB 均为空，从活跃市场中找有数据的替代市场
-        # ★ OB降级后 current_market 替换为15min市场，正常入场逻辑保持有效
-        #    原5min市场由 line 857 的非当前窗口检查自动跳过，无需额外阻断
-        # OB活跃数据检测：只认WS流数据（from_rest=False），REST补偿快照不算"有OB"
-        # 原则：用N市场OB计算的信号只能用于N市场入场；5min REST补偿数据≠5min活跃OB
-        def _has_live_ob(token_id: str) -> bool:
-            book = self.ob_manager.get_book(token_id)
-            return book is not None and not book.from_rest
+        # ====== 当前市场OB数据等待 ======
+        # 新token激活有延迟，持续等待；超时后跳过本市场入场，不切换兄弟市场
+        import time as _t_ob
 
         def _has_any_ob(token_id: str) -> bool:
-            """任意OB数据（WS或REST）都算有效，用于决定是否需要OB降级"""
             book = self.ob_manager.get_book(token_id)
             return book is not None and book.best_ask is not None
 
-        _ob_fallback_active = False
+        _current_market_has_ob = False
         if current_market is not None:
-            # 只有当前市场完全无OB数据（WS和REST都没有）时才触发降级
-            # 有REST OB时保留5min作为current_market，入场时由REST ask一致性校验把关
-            _cur_has_any_ob = (
+            _cur_has_ob = (
                 _has_any_ob(current_market.token_id_up)
                 or _has_any_ob(current_market.token_id_down)
             )
-            if not _cur_has_any_ob:
-                _fb_now = datetime.now(timezone.utc)
-                _original_cm_id = current_market.market_id  # 记录原始市场ID用于冷却追踪
-                for _fm in self._active_markets:
-                    if _fm.market_id == current_market.market_id:
-                        continue
-                    if self.pos_mgr.is_settled(_fm.market_id):
-                        continue
-                    _fw_start = _fm.resolution_time - timedelta(seconds=_fm.interval_minutes * 60)
-                    if not (_fw_start <= _fb_now <= _fm.resolution_time):
-                        continue
-                    if (_has_live_ob(_fm.token_id_up) or _has_live_ob(_fm.token_id_down)):
-                        logger.info(
-                            f"[OB降级] {current_market.market_id[:16]} 无WS活跃OB → "
-                            f"切换至 {_fm.market_id[:16]}({_fm.interval_minutes}min) "
-                            f"[允许在{_fm.interval_minutes}min市场开仓]"
-                        )
-                        current_market = _fm
-                        _ob_fallback_active = True
-                        # 记录降级时间：OB恢复后需等待冷却期再入场
-                        import time as _t
-                        self._last_ob_degraded[_original_cm_id] = _t.time()
-                        break
+            if _cur_has_ob:
+                self._ob_no_data_since.pop(current_market.market_id, None)
+                _current_market_has_ob = True
+            else:
+                _ob_wait_s = self.config["execution"].get("ob_wait_timeout_s", 60)
+                _first_no_ob = self._ob_no_data_since.setdefault(
+                    current_market.market_id, _t_ob.time()
+                )
+                _elapsed = _t_ob.time() - _first_no_ob
+                logger.info(
+                    f"[OB等待] {current_market.market_id[:16]} 无OB数据 "
+                    f"已等待{_elapsed:.0f}s / 超时{_ob_wait_s}s"
+                )
 
         # ====== 阶段 0：套利扫描（已禁用）======
         # 套利模块在快到期市场买入便宜 token 但结算归零，导致亏损
@@ -918,6 +896,14 @@ class TradingEngine:
                         f"(当前={current_market.market_id[:16] if current_market else 'None'})"
                     )
                 continue  # 非当前窗口市场不入场
+            if not _current_market_has_ob:
+                _ob_wait_s = self.config["execution"].get("ob_wait_timeout_s", 60)
+                _elapsed = _t_ob.time() - self._ob_no_data_since.get(market.market_id, _t_ob.time())
+                if _elapsed > _ob_wait_s:
+                    logger.warning(
+                        f"[OB超时] {market.market_id[:16]} 超过{_ob_wait_s}s无OB，跳过本轮入场"
+                    )
+                continue  # 无OB数据，无论是否超时都不入场（等待下次循环）
             if sig.action != "BUY":
                 # GTC 模式：即使本轮无 BUY 信号，已挂的 GTC 由上方 lifecycle 管理
                 continue
@@ -956,19 +942,6 @@ class TradingEngine:
                 if (_time_mod.time() - _last_fak) < _fak_cooldown_s:
                     continue
 
-            # ====== OB恢复冷却期：防止OB刚恢复后立即入场 ======
-            # 复盘（2023023）：OB降级结束5s后 FAK入场，OB数据刚恢复时不稳定，BTC反向雪崩
-            import time as _time_mod2
-            _ob_cooldown_s = self.config["execution"].get("ob_recovery_cooldown_s", 60)
-            _last_degraded = self._last_ob_degraded.get(market.market_id, 0.0)
-            _since_degraded = _time_mod2.time() - _last_degraded
-            if _last_degraded > 0 and _since_degraded < _ob_cooldown_s:
-                logger.info(
-                    f"[OB恢复冷却] 距上次降级 {_since_degraded:.0f}s < {_ob_cooldown_s}s，"
-                    f"跳过入场 市场={market.market_id[:16]}"
-                )
-                continue
-
             # ====== 方案A：流动性截止门 ======
             # T < min_entry_remaining_s 时不发起新入场单：
             #   - 早入场窗口（T=120-240s）：Displacement/Bayesian 应已挂好 GTC
@@ -981,21 +954,6 @@ class TradingEngine:
                     f"跳过新入场 市场={market.market_id[:16]}"
                 )
                 continue
-
-            # P2: OB降级入场门槛 — 无本地OB数据时要求更高 edge，且禁止 mean_reversion
-            # 复盘（2035756）：OB降级切换15min市场后以 mean_reversion+edge=0.10 入场，BTC贝叶斯翻转亏损
-            if _ob_fallback_active:
-                _ob_fb_min_edge = self.config["execution"].get("ob_fallback_min_edge", 0.15)
-                if sig.edge < _ob_fb_min_edge:
-                    logger.info(
-                        f"[OB降级门槛] edge={sig.edge:.4f} < {_ob_fb_min_edge} 跳过 市场={market.market_id[:16]}"
-                    )
-                    continue
-                if getattr(sig, "strategy", "") == "mean_reversion":
-                    logger.info(
-                        f"[OB降级门槛] 禁止mean_reversion入场 市场={market.market_id[:16]}"
-                    )
-                    continue
 
             # P0: lag反向拦截二次门 — 防止补充模型（Chainlink/Displacement）绕过主信号过滤
             # 复盘（2035865）：主信号被lag拦截后，DisplacementModel重新置 action=BUY 绕过拦截 → -$4.41
