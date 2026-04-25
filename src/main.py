@@ -35,6 +35,7 @@ from src.risk.risk_manager import RiskManager
 from src.strategy.arbitrage import ArbitrageDetector
 from src.strategy.signal import Signal, SignalAggregator
 from src.ui.dashboard import Dashboard, LogBuffer
+from src.monitoring.network_monitor import NetworkMonitor
 
 load_dotenv()
 
@@ -114,8 +115,13 @@ class TradingEngine:
         self.model_registry = ModelRegistry(config)
         self.model_registry.set_chainlink_feed(self.chainlink_feed)
 
+        self.net_mon = NetworkMonitor()
+        self.net_mon.btc_feed = self.btc_feed
+        self.net_mon.ob_manager = self.ob_manager
+
         self.dashboard = Dashboard(
-            self.btc_feed, self.pos_mgr, self.order_mgr, self.dry_run, _log_buffer
+            self.btc_feed, self.pos_mgr, self.order_mgr, self.dry_run, _log_buffer,
+            net_mon=self.net_mon,
         )
 
         self._active_markets: list[Market] = []
@@ -282,6 +288,9 @@ class TradingEngine:
 
         # 撤销所有挂单
         await self.order_mgr.cancel_all()
+
+        # 关闭网络监控
+        await self.net_mon.stop()
 
         # 关闭数据源 + aiohttp session
         await self.btc_feed.stop()
@@ -1142,6 +1151,7 @@ class TradingEngine:
         """主入口：并发运行所有循环（含键盘监听）。"""
         await self.start()
 
+        await self.net_mon.start()
         try:
             await asyncio.gather(
                 self.run_scan_loop(),

@@ -38,6 +38,7 @@ class LogBuffer(logging.Handler):
 from src.data.btc_feed import BtcFeed
 from src.execution.position_manager import PositionManager, TradeRecord, CompletedTrade
 from src.execution.order_manager import OrderManager
+from src.monitoring.network_monitor import NetworkMonitor, EndpointStatus
 from src.strategy.signal import Signal
 from src.discovery.market_scanner import Market
 
@@ -170,22 +171,31 @@ def build_markets_table(
     return Panel(table, title="[bold]活跃市场[/]", border_style="blue")
 
 
-def build_stats_panel(pos_mgr: PositionManager, order_mgr: OrderManager) -> Panel:
+def _fmt_endpoint(st: EndpointStatus) -> Text:
+    """格式化单个 HTTP 端点状态：● 延迟ms 或 ✕ 连续失败数。"""
+    if st.last_check == 0.0:
+        return Text("...", style="dim")
+    if st.ok:
+        ms = st.latency_ms
+        style = "bold green" if ms < 300 else "yellow" if ms < 800 else "bold red"
+        return Text(f"●{ms:.0f}ms", style=style)
+    return Text(f"✕{st.fail_streak}", style="bold red")
+
+
+def build_stats_panel(
+    pos_mgr: PositionManager,
+    order_mgr: OrderManager,
+    net_mon: Optional[NetworkMonitor] = None,
+) -> Panel:
     active_orders = len(order_mgr.all_active_orders())
     exposure = pos_mgr.total_exposure()
     pnl = pos_mgr.total_pnl
     win_rate = pos_mgr.win_rate
     trades = pos_mgr.trade_count
 
-    content = (
-        f"挂单数: [bold]{active_orders}[/]  "
-        f"总敞口: [bold]${exposure:.2f}[/]  "
-        f"累计P&L: {_fmt_pnl(pnl).__str__()}  "  # noqa
-        f"胜率: [bold]{win_rate:.0%}[/] ({trades}笔)"
-    )
-    # 重新构建以使用 rich markup
+    # 行1：交易统计
     stats = Text()
-    stats.append(f"挂单数: ", style="dim")
+    stats.append("挂单数: ", style="dim")
     stats.append(f"{active_orders}", style="bold white")
     stats.append("  总敞口: ", style="dim")
     stats.append(f"${exposure:.2f}", style="bold white")
@@ -194,6 +204,26 @@ def build_stats_panel(pos_mgr: PositionManager, order_mgr: OrderManager) -> Pane
     stats.append("  胜率: ", style="dim")
     win_style = "bold green" if win_rate >= 0.5 else "bold red"
     stats.append(f"{win_rate:.0%} ({trades}笔)", style=win_style)
+
+    # 行2：网络状态
+    if net_mon is not None:
+        stats.append("\n")
+        stats.append("网络: ", style="dim")
+        for name in ("CLOB", "Gamma"):
+            st = net_mon.http_status(name)
+            stats.append(f"{name} ", style="dim")
+            stats.append_text(_fmt_endpoint(st))
+            stats.append("  ")
+        stats.append("│ BTC-WS: ", style="dim")
+        src = net_mon.btc_ws_source()
+        stats.append(src, style="bold cyan" if src != "—" else "dim")
+        stats.append("  OB-WS: ", style="dim")
+        connected, sub_n, inv_n = net_mon.ob_ws_info()
+        ob_style = "bold green" if connected else "bold red"
+        stats.append("●" if connected else "✕", style=ob_style)
+        stats.append(f" {sub_n}订阅", style="dim")
+        if inv_n:
+            stats.append(f" {inv_n}无效", style="yellow")
 
     return Panel(stats, title="[bold]统计[/]", border_style="blue")
 
@@ -348,12 +378,14 @@ class Dashboard:
         order_mgr: OrderManager,
         dry_run: bool = True,
         log_buffer: Optional[LogBuffer] = None,
+        net_mon: Optional[NetworkMonitor] = None,
     ):
         self.btc_feed = btc_feed
         self.pos_mgr = pos_mgr
         self.order_mgr = order_mgr
         self.dry_run = dry_run
         self._log_buffer = log_buffer or LogBuffer()
+        self._net_mon = net_mon
         self._balance: float = 0.0
         self._markets: list[Market] = []
         self._signals: dict[str, Signal] = {}
@@ -414,7 +446,7 @@ class Dashboard:
                 ratio=3,
                 name="markets",
             ),
-            Layout(build_stats_panel(self.pos_mgr, self.order_mgr), size=3, name="stats"),
+            Layout(build_stats_panel(self.pos_mgr, self.order_mgr, self._net_mon), size=5, name="stats"),
             bottom,
             Layout(build_footer(self.state, self.dry_run), size=3, name="footer"),
         )
