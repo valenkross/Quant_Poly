@@ -79,6 +79,17 @@ OrderbookManager (Polymarket WS) ─┘
 - **Direction flip protection**: If holding UP and signal flips to DOWN (or vice versa), the system holds existing position until settlement — never creates opposing positions in the same market.
 - **State machine (live mode)**: OBSERVING → CONFIRMING → TRADING → STOPPED. Press S→Y to start, Q/ESC to emergency stop.
 
+## 长对话压缩时保留的内容
+
+当对话被自动压缩时，按优先级保留以下信息：
+
+1. **架构决策及理由** — 为什么这样设计（约束、权衡、踩过的坑）
+2. **改过哪些文件、改了什么** — 文件路径 + 改动摘要（不需要完整 diff，一句话说清楚改了什么）
+3. **当前进展状态** — 系统是否正常、最近一次实盘/干跑结果、余额、P&L
+4. **还没做完的 TODO** — 明确列出，不要遗漏
+
+> 压缩摘要写在 session summary 里；不要把临时调试信息、正常运行日志、已解决的错误堆栈当作关键信息保留。
+
 ## 代码修订规范
 
 每次对代码进行任何修订后，必须按以下顺序执行：
