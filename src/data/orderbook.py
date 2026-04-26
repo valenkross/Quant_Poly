@@ -224,11 +224,22 @@ class OrderbookManager:
                 tid for tid, book in self._books.items()
                 if not book.bids and not book.asks
             ]
+            # INVALID期间REST快照会变陈旧：WS被拒绝，市场却在快速移动
+            # 对 INVALID+from_rest 的token每15s重刷一次，防止lag信号基于过期定价触发
+            _INVALID_REST_TTL = 15.0
+            tokens_stale_rest = [
+                tid for tid, book in self._books.items()
+                if tid not in tokens_no_data  # 已有数据
+                and book.from_rest            # 数据来自REST（WS未推送）
+                and tid in self._invalid_tokens  # WS仍然INVALID
+                and (_t.time() - book.last_update) > _INVALID_REST_TTL
+            ]
+            tokens_to_fetch = tokens_no_data + tokens_stale_rest
 
-            if tokens_no_data:
+            if tokens_to_fetch:
                 try:
                     async with aiohttp.ClientSession() as session:
-                        for tid in tokens_no_data:
+                        for tid in tokens_to_fetch:
                             if not self._running:
                                 break
                             try:
@@ -253,8 +264,9 @@ class OrderbookManager:
                                     book.asks.sort(key=lambda l: l.price)
                                     book.last_update = _t.time()
                                     book.from_rest = True   # 标记为REST快照，非WS活跃数据
+                                    _tag = "[REST刷新]" if tid in tokens_stale_rest else "[REST补偿]"
                                     logger.info(
-                                        f"[REST补偿] {tid[:20]}... "
+                                        f"{_tag} {tid[:20]}... "
                                         f"bids={len(book.bids)} asks={len(book.asks)} "
                                         f"bid={book.best_bid:.3f} ask={book.best_ask:.3f}"
                                     )
