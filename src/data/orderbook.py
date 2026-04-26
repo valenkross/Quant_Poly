@@ -93,9 +93,11 @@ class OrderbookManager:
         self._rest_task: Optional[asyncio.Task] = None
         self._ws: Optional[websockets.WebSocketClientProtocol] = None
         self._needs_reconnect = asyncio.Event()      # 信号: 需要重连以更新订阅
+        self._rest_wakeup: Optional[asyncio.Event] = None  # 信号: 立即触发REST补偿
 
     async def start(self) -> None:
         self._running = True
+        self._rest_wakeup = asyncio.Event()
         self._ws_task = asyncio.create_task(self._run(), name="orderbook_ws")
         self._rest_task = asyncio.create_task(self._rest_poll_loop(), name="orderbook_rest_poll")
         logger.info("订单簿 WebSocket 管理器启动")
@@ -148,6 +150,9 @@ class OrderbookManager:
         if need_sub and new_tokens:
             logger.info(f"需要热订阅 {len(need_sub)} 个新 token（通知 recv_loop）")
             self._needs_reconnect.set()
+        # 新增空book时立即唤醒REST补偿，不等20s轮询周期
+        if new_tokens and self._rest_wakeup:
+            self._rest_wakeup.set()
 
     def get_book(self, token_id: str) -> Optional[OrderBook]:
         book = self._books.get(token_id)
@@ -159,9 +164,13 @@ class OrderbookManager:
         """预注册 token 到 _books，让 REST 补偿轮询提前抓取快照。
         不触发 WS 订阅（避免开窗早期的 INVALID OPERATION）。
         """
+        added = False
         for tid in token_ids:
             if tid not in self._books:
                 self._books[tid] = OrderBook(token_id=tid)
+                added = True
+        if added and self._rest_wakeup:
+            self._rest_wakeup.set()  # 立即触发REST补偿，无需等待轮询周期
 
     def cleanup_stale(self, active_token_ids: set[str]) -> None:
         """清理过期 token 的订阅和订单簿数据，防止累积。"""
@@ -187,18 +196,28 @@ class OrderbookManager:
 
     async def _rest_poll_loop(self) -> None:
         """
-        REST 补偿轮询：当 WS 无推送（静态订单簿）或 INVALID 时，
+        REST 补偿轮询：当 WS 无推送（INVALID / 热订阅延迟）时，
         通过 REST API 获取快照填充订单簿，避免错过有效市场。
 
-        触发条件：token 已跟踪但 bids/asks 均为空。
-        轮询间隔：20s（第一次在启动 5s 后，避免冷启动阻塞）。
+        触发条件：
+          - token 已跟踪但 bids/asks 均为空
+          - _rest_wakeup 被 set（INVALID / 新token注册时立即唤醒）
+        轮询：事件驱动，最多等 5s（不再固定 20s 周期）。
         """
         import aiohttp
 
         REST_BOOK_URL = "https://clob.polymarket.com/book"
-        await asyncio.sleep(5)  # 冷启动：等 WS 先建连
+        await asyncio.sleep(2)  # 冷启动：稍等 WS 先建连
 
         while self._running:
+            # 等待唤醒信号或超时（最多5s）
+            if self._rest_wakeup:
+                try:
+                    await asyncio.wait_for(self._rest_wakeup.wait(), timeout=5)
+                    self._rest_wakeup.clear()
+                except asyncio.TimeoutError:
+                    pass
+
             tokens_no_data = [
                 tid for tid, book in self._books.items()
                 if not book.bids and not book.asks
@@ -241,8 +260,6 @@ class OrderbookManager:
                                 continue
                 except Exception as e:
                     logger.debug(f"REST 轮询会话异常: {e}")
-
-            await asyncio.sleep(20)
 
     async def _run(self) -> None:
         retry_delay = 2.0
@@ -344,6 +361,8 @@ class OrderbookManager:
                         f"(已标记 {len(self._invalid_tokens)} 个, {wait_s:.0f}s后重试, 第{retry_n+1}次)"
                     )
                     _cur_hot = None
+                    if self._rest_wakeup:
+                        self._rest_wakeup.set()  # INVALID后立即拉取REST数据，不等轮询周期
                     # 排水：消费热订阅 INVALID 后可能紧随的延迟 INVALID，
                     # 避免误判为"运行时 INVALID"触发额外重连
                     _drain_end = asyncio.get_event_loop().time() + 1.0
