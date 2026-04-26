@@ -1018,12 +1018,12 @@ class TradingEngine:
             # 冷却期22s >20s通过，实际市场SELL时REST bid=0.34，差0.17。
             # 根本修复：每次入场前强制查询REST ask，与WS ask比对，偏差过大则拦截。
             # fail-open：REST查询失败时不阻断入场，避免网络抖动误杀信号。
-            if not self.client.dry_run:
+            if not self.poly_client.dry_run:
                 _entry_token = market.token_id_up if sig.direction == "UP" else market.token_id_down
                 _ws_ask = sig.ask_up if sig.direction == "UP" else sig.ask_dn
                 _rest_ask_max_div = self.config["execution"].get("entry_rest_max_ask_divergence", 0.05)
                 try:
-                    _rest_ob = self.client.get_order_book(_entry_token)
+                    _rest_ob = self.poly_client.get_order_book(_entry_token)
                     _rest_asks = getattr(_rest_ob, "asks", None) or []
                     if _rest_asks:
                         _rest_ask = min(
