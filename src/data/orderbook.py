@@ -105,6 +105,8 @@ class OrderbookManager:
     async def stop(self) -> None:
         self._running = False
         self._needs_reconnect.set()  # 唤醒等待中的 recv_loop
+        if self._rest_wakeup:
+            self._rest_wakeup.set()  # 唤醒 rest_poll_loop，让它检测 _running=False 后退出
         for task in [self._ws_task, self._rest_task]:
             if task:
                 task.cancel()
