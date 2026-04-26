@@ -178,7 +178,7 @@ arbitrage:
 markets:
   btc_5min: true
   btc_15min: true          # 启用 15min 市场（M5 跨市场模型需要）
-  scan_interval_s: 30      # 市场扫描间隔（秒）
+  scan_interval_s: 10      # 市场扫描间隔（秒）
 
 logging:
   trade_log: "logs/trades.csv"
