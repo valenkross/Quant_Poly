@@ -16,14 +16,11 @@ from py_clob_client.client import ClobClient
 from py_clob_client.clob_types import (
     AssetType,
     BalanceAllowanceParams,
-    OrderArgs,
-    MarketOrderArgs,
     OpenOrderParams,
     OrderType,
     RequestArgs,
 )
 from py_clob_client.headers.headers import create_level_2_headers
-from py_clob_client.utilities import order_to_json
 from py_clob_client.order_builder.constants import BUY, SELL
 from py_clob_client.exceptions import PolyApiException
 
@@ -449,19 +446,12 @@ class PolymarketClient:
         dry_run 模式下只打印不实际下单。
         """
         side_const = BUY if side.upper() == "BUY" else SELL
-        # CLOB 要求: maker_amount 最多 2 位小数
         # BUY: shares 取整确保 int × price ≤ 2 位小数
         # SELL: 保留 2 位小数（用实际持仓量，不能截断）
         if side.upper() == "BUY":
             rounded_size = max(1, int(size))
         else:
             rounded_size = round(size, 2)
-        order_args = OrderArgs(
-            price=round(price, 2),
-            size=rounded_size,
-            side=side_const,
-            token_id=token_id,
-        )
 
         if self.dry_run:
             # GTC dry-run: 不假定立即成交，返回 LIVE 状态
