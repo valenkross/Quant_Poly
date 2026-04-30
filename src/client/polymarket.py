@@ -150,7 +150,7 @@ class PolymarketClient:
             side_int, maker_amt, taker_amt = 1, int(raw_maker * 1_000_000), int(raw_taker * 1_000_000)
 
         salt = random.randint(1, 2**128)
-        ts_ms = int(_t.time() * 1000)
+        ts = int(_t.time())  # 秒级 Unix 时间戳（合约 block.timestamp 单位）
         proxy = self._client.builder.funder
         eoa   = self._client.signer.address()
         logger.info(f"[V2签名] proxy={proxy} eoa={eoa} exchange={exchange} neg_risk={neg_risk} side={side_str} p={p} maker={maker_amt} taker={taker_amt}")
@@ -186,7 +186,7 @@ class PolymarketClient:
                 "takerAmount":   taker_amt,
                 "side":          side_int,
                 "signatureType": 1,  # POLY_PROXY
-                "timestamp":     ts_ms,
+                "timestamp":     ts,
                 "metadata":      bytes(32),
                 "builder":       bytes(32),
             },
@@ -205,7 +205,7 @@ class PolymarketClient:
             "takerAmount":   str(taker_amt),
             "side":          "BUY" if side_int == 0 else "SELL",
             "signatureType": 1,
-            "timestamp":     str(ts_ms),
+            "timestamp":     str(ts),
             "metadata":      "0x" + "00" * 32,
             "builder":       "0x" + "00" * 32,
             "signature":     sig,
