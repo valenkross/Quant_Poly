@@ -197,14 +197,14 @@ class PolymarketClient:
             sig = "0x" + sig
 
         return {
-            "salt":          str(salt),
+            "salt":          salt,
             "maker":         proxy,
             "signer":        eoa,
             "tokenId":       str(int(token_id)),
             "makerAmount":   str(maker_amt),
             "takerAmount":   str(taker_amt),
-            "side":          str(side_int),
-            "signatureType": "1",
+            "side":          "BUY" if side_int == 0 else "SELL",
+            "signatureType": 1,
             "timestamp":     str(ts),
             "metadata":      "0x" + "00" * 32,
             "builder":       "0x" + "00" * 32,
