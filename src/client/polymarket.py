@@ -299,45 +299,10 @@ class PolymarketClient:
             clob_bal = float(bal_raw) / 1e6 if isinstance(bal_raw, str) else float(bal_raw)
             return clob_bal
         except Exception as e:
-            logger.warning(f"CLOB 余额查询失败，回退链上查询: {e}")
-
-        # 回退：查询 proxy wallet 链上 USDC.e 余额
-        proxy = self.get_proxy_wallet()
-        if not proxy:
-            logger.error("无法获取 proxy wallet，余额查询失败")
+            # pUSD 迁移后链上 USDC.e 余额为 0，链上 fallback 已失效
+            # CLOB 查询失败时返回 -1.0，调用方保留上次有效余额，避免误判为零
+            logger.warning(f"CLOB 余额查询失败，保留上次余额: {e}")
             return -1.0
-        call_data = "0x70a08231" + proxy.lower().replace("0x", "").zfill(64)
-        payload = json.dumps({
-            "jsonrpc": "2.0",
-            "method": "eth_call",
-            "params": [{"to": USDC_E_ADDRESS, "data": call_data}, "latest"],
-            "id": 1,
-        })
-        rpcs = [
-            "https://polygon-rpc.com",
-            "https://polygon.llamarpc.com",
-            "https://polygon-bor-rpc.publicnode.com",
-            "https://rpc.ankr.com/polygon",
-            "https://polygon.gateway.tenderly.co",
-            "https://rpc-mainnet.matic.quiknode.pro",
-        ]
-        for rpc in rpcs:
-            try:
-                import urllib.request
-                req = urllib.request.Request(
-                    rpc, data=payload.encode(),
-                    headers={"Content-Type": "application/json"},
-                )
-                resp = urllib.request.urlopen(req, timeout=5)
-                result = json.loads(resp.read())
-                hex_val = result.get("result", "0x")
-                if hex_val and hex_val != "0x":
-                    logger.warning("使用链上余额作为回退（可能与 CLOB 可用余额不同）")
-                    return int(hex_val, 16) / 1e6
-            except Exception:
-                continue
-        logger.error("CLOB 和链上余额均查询失败")
-        return -1.0
 
     async def get_trades_vwap(self, order_id: str) -> float:
         """
