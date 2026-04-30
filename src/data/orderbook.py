@@ -224,14 +224,13 @@ class OrderbookManager:
                 tid for tid, book in self._books.items()
                 if not book.bids and not book.asks
             ]
-            # INVALID期间REST快照会变陈旧：WS被拒绝，市场却在快速移动
-            # 对 INVALID+from_rest 的token每15s重刷一次，防止lag信号基于过期定价触发
+            # from_rest=True 的token随市场移动会变陈旧：WS虽订阅成功但未推送增量数据
+            # 对所有 from_rest token每15s重刷一次（不限INVALID），防止内存OB冻结产生虚假价差信号
             _INVALID_REST_TTL = 15.0
             tokens_stale_rest = [
                 tid for tid, book in self._books.items()
                 if tid not in tokens_no_data  # 已有数据
-                and book.from_rest            # 数据来自REST（WS未推送）
-                and tid in self._invalid_tokens  # WS仍然INVALID
+                and book.from_rest            # 数据来自REST（WS尚未推送任何增量）
                 and (_t.time() - book.last_update) > _INVALID_REST_TTL
             ]
             tokens_to_fetch = tokens_no_data + tokens_stale_rest
