@@ -127,6 +127,92 @@ class PolymarketClient:
         self._client.set_api_creds(creds)
         logger.info("API 凭证派生成功")
 
+    def _sign_v2_order(self, token_id: str, side_str: str, price: float, size: float) -> dict:
+        """CTF Exchange V2 EIP-712 签单（绕过 py-clob-client V1 签名库）。"""
+        import time as _t, random
+        from eth_account import Account
+        from eth_account.messages import encode_typed_data
+
+        _EXCHANGE_V2  = "0xE111180000d2663C0091e4f400237545B87B996B"
+        _NEG_RISK_V2  = "0xe2222d279d744050d28e00520010520000310F59"
+
+        neg_risk = self._client.get_neg_risk(token_id)
+        tick_size = self._client.get_tick_size(token_id)
+        exchange  = _NEG_RISK_V2 if neg_risk else _EXCHANGE_V2
+
+        price_dec = max(0, len(tick_size.rstrip("0").split(".")[-1])) if "." in tick_size else 0
+        p = round(price, price_dec)
+
+        if side_str.upper() == "BUY":
+            raw_taker = round(size, 2)
+            raw_maker = round(raw_taker * p, 4)
+            side_int, maker_amt, taker_amt = 0, int(raw_maker * 1_000_000), int(raw_taker * 1_000_000)
+        else:
+            raw_maker = round(size, 2)
+            raw_taker = round(raw_maker * p, 4)
+            side_int, maker_amt, taker_amt = 1, int(raw_maker * 1_000_000), int(raw_taker * 1_000_000)
+
+        salt = random.randint(1, 2**128)
+        ts_ms = int(_t.time() * 1000)
+        proxy = self._client.funder
+        eoa   = self._client.signer.address()
+
+        signable = encode_typed_data(
+            domain_data={
+                "name": "Polymarket CTF Exchange",
+                "version": "2",
+                "chainId": self.chain_id,
+                "verifyingContract": exchange,
+            },
+            message_types={
+                "Order": [
+                    {"name": "salt",          "type": "uint256"},
+                    {"name": "maker",         "type": "address"},
+                    {"name": "signer",        "type": "address"},
+                    {"name": "tokenId",       "type": "uint256"},
+                    {"name": "makerAmount",   "type": "uint256"},
+                    {"name": "takerAmount",   "type": "uint256"},
+                    {"name": "side",          "type": "uint8"},
+                    {"name": "signatureType", "type": "uint8"},
+                    {"name": "timestamp",     "type": "uint256"},
+                    {"name": "metadata",      "type": "bytes32"},
+                    {"name": "builder",       "type": "bytes32"},
+                ]
+            },
+            message_data={
+                "salt":          salt,
+                "maker":         proxy,
+                "signer":        eoa,
+                "tokenId":       int(token_id),
+                "makerAmount":   maker_amt,
+                "takerAmount":   taker_amt,
+                "side":          side_int,
+                "signatureType": 1,  # POLY_PROXY
+                "timestamp":     ts_ms,
+                "metadata":      bytes(32),
+                "builder":       bytes(32),
+            },
+        )
+        signed = Account.sign_message(signable, private_key=self._client.signer.private_key)
+        sig = signed.signature.hex()
+        if not sig.startswith("0x"):
+            sig = "0x" + sig
+
+        return {
+            "salt":          str(salt),
+            "maker":         proxy,
+            "signer":        eoa,
+            "tokenId":       str(int(token_id)),
+            "makerAmount":   str(maker_amt),
+            "takerAmount":   str(taker_amt),
+            "side":          "BUY" if side_int == 0 else "SELL",
+            "signatureType": 1,
+            "timestamp":     str(ts_ms),
+            "metadata":      "0x" + "00" * 32,
+            "builder":       "0x" + "00" * 32,
+            "signature":     sig,
+        }
+
     @staticmethod
     def _inject_proxy(proxy_url: str) -> None:
         """替换 py-clob-client 内部的 httpx 全局客户端，注入代理（仅用于 connect/派生凭证）。"""
@@ -434,9 +520,14 @@ class PolymarketClient:
             )
 
         try:
-            # create_order 是纯 CPU 签名，无网络调用，保持同步
-            signed = self._client.create_order(order_args)
-            body_dict = order_to_json(signed, self._client.creds.api_key, order_type)
+            # CTF Exchange V2：绕过旧签名库，直接用 EIP-712 V2 格式签单
+            order_dict = self._sign_v2_order(token_id, side, round(price, 2), rounded_size)
+            body_dict = {
+                "order": order_dict,
+                "owner": self._client.creds.api_key,
+                "orderType": order_type,
+                "postOnly": False,
+            }
             body = json.dumps(body_dict, separators=(",", ":"), ensure_ascii=False)
 
             # 网络级错误重试（最多 2 次）：
