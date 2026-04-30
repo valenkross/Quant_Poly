@@ -158,7 +158,7 @@ class PolymarketClient:
         signable = encode_typed_data(
             domain_data={
                 "name": "Polymarket CTF Exchange",
-                "version": "2",
+                "version": "1",
                 "chainId": self.chain_id,
                 "verifyingContract": exchange,
             },
