@@ -830,20 +830,19 @@ class SignalAggregator:
             direction = "NONE"
 
         # ====== 低价入场严格过滤 ======
-        # 历史数据：入场价<0.50 胜率25%，0.50-0.65 胜率45%，均低于盈亏平衡线
-        # 低价 = 逆市场共识，需要更强的 conf + 位移 才能入场
+        # 低价 = 逆市场共识，需要强BTC方向信号才能入场
+        # 逻辑：conf 高 OR disp 大，有其一即可（二者都是"强方向信号"的证据）
+        # 旧逻辑（AND）导致两者很少同时满足峰值，实质封锁了所有低价入场
         if action == "BUY":
             entry_ask = ask_up if direction == "UP" else ask_down
             if entry_ask < self.low_price_threshold:
-                blocked = False
-                reason = ""
-                if confidence < self.low_price_min_confidence:
-                    blocked = True
-                    reason = f"conf={confidence:.2f} < {self.low_price_min_confidence}"
-                elif btc_displacement_pct < self.low_price_min_disp:
-                    blocked = True
-                    reason = f"disp={btc_displacement_pct:.3f}% < {self.low_price_min_disp}%"
-                if blocked:
+                has_conf = confidence >= self.low_price_min_confidence
+                has_disp = btc_displacement_pct >= self.low_price_min_disp
+                if not has_conf and not has_disp:
+                    reason = (
+                        f"conf={confidence:.2f} < {self.low_price_min_confidence} "
+                        f"且 disp={btc_displacement_pct:.3f}% < {self.low_price_min_disp}%"
+                    )
                     logger.info(
                         f"低价入场拦截: {direction} ask={entry_ask:.2f} < {self.low_price_threshold} "
                         f"但 {reason} 市场={market.market_id[:16]}"
