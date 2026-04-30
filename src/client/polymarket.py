@@ -154,8 +154,9 @@ class PolymarketClient:
 
         salt = random.randint(1, 2**128)
         ts_ms = int(_t.time() * 1000)
-        proxy = self._client.funder
+        proxy = self._client.builder.funder
         eoa   = self._client.signer.address()
+        logger.info(f"[V2签名] proxy={proxy} eoa={eoa} exchange={exchange} neg_risk={neg_risk} side={side_str} p={p} maker={maker_amt} taker={taker_amt}")
 
         signable = encode_typed_data(
             domain_data={
@@ -529,6 +530,7 @@ class PolymarketClient:
                 "postOnly": False,
             }
             body = json.dumps(body_dict, separators=(",", ":"), ensure_ascii=False)
+            logger.info(f"[V2下单] body={body[:500]}")
 
             # 网络级错误重试（最多 2 次）：
             #   - 连接失败 / SSL 握手 → 重建连接池再试
