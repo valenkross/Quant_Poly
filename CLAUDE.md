@@ -68,6 +68,7 @@ OrderbookManager (Polymarket WS) ─┘
 - Data API: `https://data-api.polymarket.com` (持仓价值、活动记录)
 - Gamma API: `https://gamma-api.polymarket.com` (市场发现、公开 profile)
 - Python SDK: `py-clob-client` (注意版本差异，方法名可能随版本变化)
+- **CTF Exchange V2 EIP-712 签名**：domain `version="2"`，`verifyingContract=0xE111...`，salt 必须 ≤ 2^32（防 JSON float64 精度丢失导致签名验证失败）；JSON 字段格式沿用 V1 约定：`salt`=整数、`side`="BUY"/"SELL"、`signatureType`=整数。
 
 ## Key Design Patterns
 
