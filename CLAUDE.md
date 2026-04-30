@@ -61,6 +61,8 @@ OrderbookManager (Polymarket WS) ─┘
 
 ## Polymarket API 参考
 
+**遇到接口、协议、合约相关问题时，必须先查官方文档/源码（GitHub、Polygonscan、docs），确认根本原因后再动手修改，禁止猜测后盲目试错。**
+
 开发 Polymarket 相关代码时，如果遇到问题（如接口不存在、参数不匹配、返回格式变化），先查看 Polymarket 官方开发文档：
 - 文档入口: https://docs.polymarket.com
 - LLM 索引: https://docs.polymarket.com/llms.txt
