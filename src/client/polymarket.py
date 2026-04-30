@@ -149,16 +149,16 @@ class PolymarketClient:
             raw_taker = round(raw_maker * p, 4)
             side_int, maker_amt, taker_amt = 1, int(raw_maker * 1_000_000), int(raw_taker * 1_000_000)
 
-        salt = random.randint(1, 2**128)
+        salt = random.randint(1, 2**32)  # JSON安全整数范围，防服务端float64精度丢失
         ts = int(_t.time())  # 秒级 Unix 时间戳（合约 block.timestamp 单位）
         proxy = self._client.builder.funder
         eoa   = self._client.signer.address()
-        logger.info(f"[V2签名] proxy={proxy} eoa={eoa} exchange={exchange} neg_risk={neg_risk} side={side_str} p={p} maker={maker_amt} taker={taker_amt}")
+        logger.info(f"[V2签名] proxy={proxy} eoa={eoa} exchange={exchange} neg_risk={neg_risk} side={side_str} p={p} maker={maker_amt} taker={taker_amt} salt={salt}")
 
         signable = encode_typed_data(
             domain_data={
                 "name": "Polymarket CTF Exchange",
-                "version": "1",
+                "version": "2",
                 "chainId": self.chain_id,
                 "verifyingContract": exchange,
             },
