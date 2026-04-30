@@ -587,6 +587,28 @@ class TradingEngine:
 
         return best
 
+    def _select_current_markets(self) -> dict:
+        """
+        每种周期类型（5min/15min）各独立选一个当前窗口市场。
+        返回 {interval_minutes: Market}，每类最多一个。
+
+        修复：旧逻辑选"最早结算"导致5min市场永远抢占15min市场；
+        现在按周期独立选，两类均可同时入场（共用风控限额）。
+        """
+        now = datetime.now(timezone.utc)
+        best: dict = {}
+        for m in self._active_markets:
+            if self.pos_mgr.is_settled(m.market_id):
+                continue
+            window_seconds = m.interval_minutes * 60
+            window_start = m.resolution_time - timedelta(seconds=window_seconds)
+            if window_start <= now <= m.resolution_time:
+                interval = m.interval_minutes
+                existing = best.get(interval)
+                if existing is None or m.resolution_time < existing.resolution_time:
+                    best[interval] = m
+        return best
+
     async def _trading_step(self) -> None:
         """
         单次交易迭代（v3 — 结构性剥削架构）。
@@ -628,31 +650,33 @@ class TradingEngine:
             self.dashboard.set_state("DAILY_STOPPED")
 
         # ====== 选择当前时间窗口的唯一市场 ======
-        current_market = self._select_current_market()
+        current_markets_dict = self._select_current_markets()
+        current_market = current_markets_dict.get(5)   # 5min市场，用于日志
+        current_market_ids = {m.market_id for m in current_markets_dict.values()}
         # 每 30s 打印当前市场选择（避免太频繁）
         import time as _time
         _now_ts = int(_time.time())
         if not hasattr(self, '_last_market_log_ts') or _now_ts - self._last_market_log_ts >= 30:
             self._last_market_log_ts = _now_ts
-            if current_market:
-                book_up = self.ob_manager.get_book(current_market.token_id_up)
-                book_dn = self.ob_manager.get_book(current_market.token_id_down)
-                books_with_data = sum(
-                    1 for b in self.ob_manager._books.values()
-                    if (b.bids or b.asks) and not b.from_rest  # 只统计WS活跃书
-                )
-                def _ob_status(b) -> str:
-                    if b is None: return "无"
-                    if b.from_rest: return "REST"  # 有数据但来自快照
-                    return "WS"
-                logger.info(
-                    f"当前窗口市场: {current_market.market_id[:16]} "
-                    f"剩余{current_market.seconds_remaining:.0f}s "
-                    f"开盘价=${current_market.start_price:,.2f} "
-                    f"OB_UP={_ob_status(book_up)} OB_DN={_ob_status(book_dn)} "
-                    f"WS活跃={books_with_data}/{len(self.ob_manager._books)} "
-                    f"token_up={current_market.token_id_up[:16]}"
-                )
+            books_with_data = sum(
+                1 for b in self.ob_manager._books.values()
+                if (b.bids or b.asks) and not b.from_rest
+            )
+            def _ob_status(b) -> str:
+                if b is None: return "无"
+                if b.from_rest: return "REST"
+                return "WS"
+            if current_markets_dict:
+                for _interval, _m in sorted(current_markets_dict.items()):
+                    _bu = self.ob_manager.get_book(_m.token_id_up)
+                    _bd = self.ob_manager.get_book(_m.token_id_down)
+                    logger.info(
+                        f"当前窗口[{_interval}min]: {_m.market_id[:16]} "
+                        f"剩余{_m.seconds_remaining:.0f}s "
+                        f"开盘价=${_m.start_price:,.2f} "
+                        f"OB_UP={_ob_status(_bu)} OB_DN={_ob_status(_bd)} "
+                        f"WS活跃={books_with_data}/{len(self.ob_manager._books)}"
+                    )
             else:
                 logger.info("当前无活跃窗口市场")
 
@@ -664,23 +688,18 @@ class TradingEngine:
             book = self.ob_manager.get_book(token_id)
             return book is not None and book.best_ask is not None
 
-        _current_market_has_ob = False
-        if current_market is not None:
+        # OB等待日志：对每个当前窗口市场，若无OB则打印等待进度
+        _ob_wait_s = self.config["execution"].get("ob_wait_timeout_s", 60)
+        for _cm in current_markets_dict.values():
             _cur_has_ob = (
-                _has_any_ob(current_market.token_id_up)
-                or _has_any_ob(current_market.token_id_down)
+                _has_any_ob(_cm.token_id_up)
+                or _has_any_ob(_cm.token_id_down)
             )
-            if _cur_has_ob:
-                self._ob_no_data_since.pop(current_market.market_id, None)
-                _current_market_has_ob = True
-            else:
-                _ob_wait_s = self.config["execution"].get("ob_wait_timeout_s", 60)
-                _first_no_ob = self._ob_no_data_since.setdefault(
-                    current_market.market_id, _t_ob.time()
-                )
+            if not _cur_has_ob:
+                _first_no_ob = self._ob_no_data_since.setdefault(_cm.market_id, _t_ob.time())
                 _elapsed = _t_ob.time() - _first_no_ob
                 logger.info(
-                    f"[OB等待] {current_market.market_id[:16]} 无OB数据 "
+                    f"[OB等待] {_cm.market_id[:16]} 无OB数据 "
                     f"已等待{_elapsed:.0f}s / 超时{_ob_wait_s}s"
                 )
 
@@ -916,21 +935,32 @@ class TradingEngine:
 
             if not can_trade:
                 continue
-            if current_market is None or market.market_id != current_market.market_id:
+            if market.market_id not in current_market_ids:
                 if sig.action == "BUY":
+                    _cur_desc = ",".join(
+                        f"{iv}min:{m.market_id[:12]}"
+                        for iv, m in sorted(current_markets_dict.items())
+                    ) or "None"
                     logger.info(
                         f"信号 BUY 但非当前窗口市场: {market.market_id[:16]} "
-                        f"(当前={current_market.market_id[:16] if current_market else 'None'})"
+                        f"(当前={_cur_desc})"
                     )
                 continue  # 非当前窗口市场不入场
-            if not _current_market_has_ob:
+            # 检查该市场的 OB 数据（5min/15min 各自独立检查）
+            _market_has_ob = (
+                _has_any_ob(market.token_id_up)
+                or _has_any_ob(market.token_id_down)
+            )
+            if not _market_has_ob:
                 _ob_wait_s = self.config["execution"].get("ob_wait_timeout_s", 60)
-                _elapsed = _t_ob.time() - self._ob_no_data_since.get(market.market_id, _t_ob.time())
+                _first_no_ob = self._ob_no_data_since.setdefault(market.market_id, _t_ob.time())
+                _elapsed = _t_ob.time() - _first_no_ob
                 if _elapsed > _ob_wait_s:
                     logger.warning(
                         f"[OB超时] {market.market_id[:16]} 超过{_ob_wait_s}s无OB，跳过本轮入场"
                     )
-                continue  # 无OB数据，无论是否超时都不入场（等待下次循环）
+                continue  # 无OB数据，等待下次循环
+            self._ob_no_data_since.pop(market.market_id, None)
             if sig.action != "BUY":
                 # GTC 模式：即使本轮无 BUY 信号，已挂的 GTC 由上方 lifecycle 管理
                 continue
