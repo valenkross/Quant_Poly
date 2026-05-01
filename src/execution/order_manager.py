@@ -1487,7 +1487,9 @@ class OrderManager:
             return state
 
         # 7. FV 漂移 → 改价（撤旧，下轮自动挂新）
-        if signal:
+        # T<90s 时跳过改价：晚窗口 GTC 要么成交要么到期，逐秒改价只会触发反复撤挂循环
+        # 根因：ChainlinkModel 每 3s 更新 fv，drift≥3c 即触发，导致同市场 4 连发入场
+        if signal and remaining >= 90:
             current_fv = signal.fair_value_up if state.direction == "UP" else 1.0 - signal.fair_value_up
             fv_drift = abs(current_fv - state.fair_value_at_create)
             if fv_drift >= self.gtc_reprice_threshold:
