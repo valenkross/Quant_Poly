@@ -225,13 +225,17 @@ class OrderbookManager:
                 if not book.bids and not book.asks
             ]
             # from_rest=True 的token随市场移动会变陈旧：WS虽订阅成功但未推送增量数据
-            # 对所有 from_rest token每15s重刷一次（不限INVALID），防止内存OB冻结产生虚假价差信号
-            _INVALID_REST_TTL = 15.0
+            # INVALID token（WS被拒）用5s快速刷新；普通from_rest token用15s刷新
+            _STALE_TTL_NORMAL = 15.0
+            _STALE_TTL_INVALID = 5.0   # INVALID期间开窗初期价格变动快，缩短刷新间隔
+            _now = _t.time()
             tokens_stale_rest = [
                 tid for tid, book in self._books.items()
                 if tid not in tokens_no_data  # 已有数据
                 and book.from_rest            # 数据来自REST（WS尚未推送任何增量）
-                and (_t.time() - book.last_update) > _INVALID_REST_TTL
+                and (_now - book.last_update) > (
+                    _STALE_TTL_INVALID if tid in self._invalid_tokens else _STALE_TTL_NORMAL
+                )
             ]
             tokens_to_fetch = tokens_no_data + tokens_stale_rest
 
