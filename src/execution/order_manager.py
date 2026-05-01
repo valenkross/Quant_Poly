@@ -899,6 +899,7 @@ class OrderManager:
         sell_shares = math.floor(shares * 0.985 * 100) / 100  # 向下取整，避免超出token余额
         balance_adjusted = False  # 是否已根据链上余额调整
         actual_sell_price = sell_price  # 默认值，循环内会覆盖
+        _override_bid: Optional[float] = None  # REST校正bid缓存：一旦设置，后续迭代优先使用，防WS覆盖
 
         # ★ 改进1: 止损退出前先用 REST 查询真实 bid
         # 规避 WS 报价滞后问题：结果趋向明朗时做市商撤单，WS 快照残留老报价，
@@ -923,14 +924,20 @@ class OrderManager:
             if self.ob_manager and not self.client.dry_run:
                 book = self.ob_manager.get_book(position.token_id)
                 if book and book.best_bid:
-                    fresh_bid = book.best_bid
-                    # 若 REST 预查显示 WS bid 高估超 5c，优先使用 REST 真实价
-                    if attempt == 0 and _rest_true_bid is not None and fresh_bid - _rest_true_bid > 0.05:
+                    ws_bid = book.best_bid
+                    # 优先使用缓存的REST校正bid（防止WS陈旧报价每轮覆盖REST修正结果）
+                    # Bug根因：continue后下一轮重读WS bid，会覆盖"no orders found"分支设置的REST价格
+                    if _override_bid is not None:
+                        fresh_bid = _override_bid
+                    elif _rest_true_bid is not None and ws_bid - _rest_true_bid > 0.05:
                         logger.info(
-                            f"SELL WS bid高估: WS={fresh_bid:.2f} REST={_rest_true_bid:.2f}，"
+                            f"SELL WS bid高估: WS={ws_bid:.2f} REST={_rest_true_bid:.2f}，"
                             f"使用REST真实bid 市场={market_id[:20]}"
                         )
                         fresh_bid = _rest_true_bid
+                        _override_bid = _rest_true_bid  # 缓存，后续迭代也用
+                    else:
+                        fresh_bid = ws_bid
                     undercut = fresh_bid - 0.01 * (attempt + 1)
                     actual_sell_price = max(undercut, min_acceptable)
                     if attempt == 0:
@@ -1016,6 +1023,7 @@ class OrderManager:
                             default=0.0,
                         )
                         if real_bid > min_acceptable:
+                            _override_bid = real_bid  # 缓存REST真实bid，防止下次迭代被WS覆盖
                             actual_sell_price = max(real_bid - 0.01, min_acceptable)
                             logger.info(
                                 f"SELL REST 刷新: 实际bid={real_bid:.3f} → 卖价={actual_sell_price:.2f} "
