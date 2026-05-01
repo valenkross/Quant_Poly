@@ -146,11 +146,25 @@ class PositionManager:
             if not data:
                 return
             count = 0
+            now_ts = __import__("time").time()
             for mid, info in data.items():
                 shares = info["shares"]
                 if shares < 0.05:
                     logger.warning(f"启动时跳过尘埃仓位: {mid[:20]} shares={shares:.4f} < 0.05")
                     continue
+                # 从 slug 提取结算时间戳（格式：btc-updown-Xm-TIMESTAMP），过期市场直接丢弃
+                slug = info.get("slug", "")
+                if slug:
+                    parts = slug.rsplit("-", 1)
+                    if len(parts) == 2 and parts[1].isdigit():
+                        resolution_ts = int(parts[1])
+                        if now_ts > resolution_ts + 300:  # 过期超过5min，市场已结算
+                            logger.warning(
+                                f"启动时丢弃过期市场残余仓位: {mid[:20]} slug={slug} "
+                                f"shares={shares:.4f} (结算时间已过{int((now_ts - resolution_ts)/60)}min)"
+                            )
+                            self._settled_ids.add(mid)
+                            continue
                 self._positions[mid] = Position(
                     market_id=info["market_id"],
                     token_id=info["token_id"],
