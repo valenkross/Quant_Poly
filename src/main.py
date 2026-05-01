@@ -468,23 +468,31 @@ class TradingEngine:
     async def _settle_with_gamma_retry(self, market_id: str, btc_now: Optional[float]) -> None:
         """后台重试 Gamma 结算，最多 4 次（每次间隔 30s）；全部失败后 fallback Chainlink。"""
         logger = logging.getLogger(__name__)
-        for attempt in range(4):
-            await asyncio.sleep(30)
-            if self.pos_mgr.is_settled(market_id):
-                return  # 已被其他路径结算，跳出
-            try:
-                outcome = await self.scanner.fetch_resolved_outcome(market_id)
-            except Exception:
-                outcome = None
-            if outcome in ("UP", "DOWN"):
-                logger.info(f"Gamma 重试成功({attempt + 1}/4): 市场={market_id[:20]} 结果={outcome}")
-                self._apply_gamma_settlement(market_id, outcome)
-                return
-            logger.info(f"Gamma 第{attempt + 1}/4次重试未就绪: 市场={market_id[:20]}")
-        # 4 次重试（共等待 120s）用完 → fallback 旧 Chainlink 判定
+        try:
+            for attempt in range(4):
+                await asyncio.sleep(30)
+                if self.pos_mgr.is_settled(market_id):
+                    return  # 已被其他路径结算，跳出
+                try:
+                    outcome = await self.scanner.fetch_resolved_outcome(market_id)
+                except Exception:
+                    outcome = None
+                if outcome in ("UP", "DOWN"):
+                    logger.info(f"Gamma 重试成功({attempt + 1}/4): 市场={market_id[:20]} 结果={outcome}")
+                    self._apply_gamma_settlement(market_id, outcome)
+                    return
+                logger.info(f"Gamma 第{attempt + 1}/4次重试未就绪: 市场={market_id[:20]}")
+            # 4 次重试（共等待 120s）用完 → fallback 旧 Chainlink 判定
+            if not self.pos_mgr.is_settled(market_id):
+                logger.warning(f"Gamma 重试耗尽(120s)，fallback Chainlink: 市场={market_id[:20]}")
+                await self._settle_expired_market(market_id, btc_now)
+        except Exception as e:
+            logger.error(f"结算重试任务异常: 市场={market_id[:20]} 错误={e}", exc_info=True)
+        # 绝对兜底：无论上方是否异常，只要持仓还在就强制清零，防止永久阻塞风控
         if not self.pos_mgr.is_settled(market_id):
-            logger.warning(f"Gamma 重试耗尽(120s)，fallback Chainlink: 市场={market_id[:20]}")
-            await self._settle_expired_market(market_id, btc_now)
+            logger.warning(f"结算兜底(强制LOSS): 市场={market_id[:20]} — Gamma/Chainlink均失败，防永久阻塞")
+            self.pos_mgr.record_settlement(market_id, False)
+            await self.order_mgr.cancel_market_orders(market_id)
 
     async def _settle_expired_market(self, market_id: str, btc_now: Optional[float]) -> None:
         """
@@ -500,12 +508,16 @@ class TradingEngine:
         # 获取该市场的开盘价
         cached_market = self.scanner.get_market(market_id)
         if cached_market is None or cached_market.start_price <= 0:
-            logger.warning(f"结算: 市场 {market_id[:20]} 无开盘价，跳过")
+            logger.warning(f"结算: 市场 {market_id[:20]} 无开盘价，强制结算为LOSS防永久阻塞")
+            self.pos_mgr.record_settlement(market_id, False)
+            await self.order_mgr.cancel_market_orders(market_id)
             return
 
         start_price = cached_market.start_price
         if btc_now is None or btc_now <= 0:
-            logger.warning(f"结算: 市场 {market_id[:20]} 无当前 BTC 价格，跳过")
+            logger.warning(f"结算: 市场 {market_id[:20]} 无当前BTC价格，强制结算为LOSS防永久阻塞")
+            self.pos_mgr.record_settlement(market_id, False)
+            await self.order_mgr.cancel_market_orders(market_id)
             return
 
         # 优先使用市场结算时刻的 Chainlink 历史价格（最接近 T=0 的记录）
