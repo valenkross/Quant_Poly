@@ -38,3 +38,11 @@ env/
 # Misc artifacts
 =*
 logswinrate_test_output.txt
+
+# SSH private keys
+*.pem
+
+# Log artifacts
+logs/*.txt
+logs/*.jsonl
+logs/*.jsonll
