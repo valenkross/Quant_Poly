@@ -83,6 +83,18 @@ class BtcFeed:
         self._ws_task: Optional[asyncio.Task] = None
         self._active_source: str = "none"
 
+        # 量能触发器
+        _vt = config.get("execution", {}).get("vol_trigger", {})
+        self._vol_trigger_enabled: bool = _vt.get("enabled", True)
+        self._vol_spike_multiplier: float = _vt.get("vol_spike_multiplier", 3.0)
+        self._bvr_flip_threshold: float = _vt.get("bvr_flip_threshold", 0.20)
+        self._trigger_cooldown_s: float = _vt.get("cooldown_s", 0.5)
+        # 近期 tick 成交量滑窗（60条），用于 spike 均值基线
+        self._vol_short_buf: deque[float] = deque(maxlen=60)
+        # 触发事件（asyncio.Event）：由 _handle_message 设置，交易循环等待
+        self.trigger_event: asyncio.Event = asyncio.Event()
+        self._last_trigger_ts: float = 0.0
+
     async def start(self) -> None:
         self._running = True
         self._ws_task = asyncio.create_task(self._run(), name="btc_feed")
@@ -142,10 +154,52 @@ class BtcFeed:
                 price, ts, volume, side = result
                 self._current_price = price
                 self._prices.append((ts, price, volume, side))
+                self._vol_short_buf.append(volume)
                 if len(self._prices) <= 3:
                     logger.debug(f"BTC tick #{len(self._prices)}: ${price:,.2f}")
+                if self._vol_trigger_enabled:
+                    self._check_volume_trigger(volume)
         except Exception:
             pass
+
+    def _check_volume_trigger(self, current_vol: float) -> None:
+        """
+        检测量能异常，满足任一条件即触发交易循环。
+
+        条件 1 — 量能 spike：单笔成交量 > vol_spike_multiplier × 近期均量
+        条件 2 — BVR 翻转：5s 买量占比 与 30s 买量占比 偏差 > bvr_flip_threshold
+                 含义：买卖方向在极短时间内发生结构性切换
+        """
+        import time as _t
+        now = _t.time()
+        if now - self._last_trigger_ts < self._trigger_cooldown_s:
+            return
+
+        # 条件1：量能 spike
+        buf = self._vol_short_buf
+        if len(buf) >= 10:
+            avg_vol = sum(list(buf)[:-1]) / (len(buf) - 1)
+            if avg_vol > 0 and current_vol > avg_vol * self._vol_spike_multiplier:
+                self._last_trigger_ts = now
+                self.trigger_event.set()
+                logger.debug(
+                    f"[量能触发] spike: {current_vol:.4f} > "
+                    f"{self._vol_spike_multiplier}× avg={avg_vol:.4f}"
+                )
+                return
+
+        # 条件2：BVR 方向翻转
+        bvr_5s = self.buy_vol_ratio(5)
+        bvr_30s = self.buy_vol_ratio(30)
+        if bvr_5s is not None and bvr_30s is not None:
+            flip = abs(bvr_5s - bvr_30s)
+            if flip > self._bvr_flip_threshold:
+                self._last_trigger_ts = now
+                self.trigger_event.set()
+                logger.debug(
+                    f"[量能触发] BVR翻转: 5s={bvr_5s:.2f} 30s={bvr_30s:.2f} "
+                    f"Δ={flip:.2f} > {self._bvr_flip_threshold}"
+                )
 
     def get_price(self) -> Optional[float]:
         """返回最新 BTC/USDT 价格。"""

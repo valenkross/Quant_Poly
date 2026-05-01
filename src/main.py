@@ -570,15 +570,35 @@ class TradingEngine:
         )
 
     async def run_trading_loop(self) -> None:
-        """主交易循环：计算信号 → 风控 → 下单。"""
+        """
+        主交易循环：计算信号 → 风控 → 下单。
+
+        触发机制（量能事件驱动）：
+          - 正常：等待 BtcFeed 量能触发事件（spike 或 BVR 翻转）后立即执行
+          - 兜底：最长等待 loop_interval_s 秒（防 WS 静默或初始化阶段）
+        """
         logger = logging.getLogger(__name__)
+        _vt_cfg = self.config.get("execution", {}).get("vol_trigger", {})
+        _fallback_s: float = _vt_cfg.get("fallback_interval_s", float(self.loop_interval))
+        _trigger_enabled: bool = _vt_cfg.get("enabled", True)
+
         while self._running:
             try:
                 await self._trading_step()
             except Exception as e:
                 logger.error(f"交易循环异常: {e}", exc_info=True)
 
-            await asyncio.sleep(self.loop_interval)
+            if _trigger_enabled and hasattr(self.btc_feed, "trigger_event"):
+                self.btc_feed.trigger_event.clear()
+                try:
+                    await asyncio.wait_for(
+                        self.btc_feed.trigger_event.wait(),
+                        timeout=_fallback_s,
+                    )
+                except asyncio.TimeoutError:
+                    pass  # 兜底定时执行
+            else:
+                await asyncio.sleep(self.loop_interval)
 
     def _select_current_market(self) -> Optional[Market]:
         """

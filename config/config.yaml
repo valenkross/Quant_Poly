@@ -125,7 +125,15 @@ execution:
   min_entry_price: 0.40   # 入场价下限：<0.40不入场（原0.55→0.40，进一步释放低价高EV区间）
   high_price_size_threshold: 0.70  # 高价缩仓门槛：入场价超过此值赔率不对称（赢$0.30/份 vs 输$0.55/份）
   high_price_size_multiplier: 0.80 # 高价区间仓位乘数（0.70-0.72区间降为80%，减少不对称风险）
-  loop_interval_s: 3      # 主交易循环间隔（秒）
+  loop_interval_s: 3      # 主交易循环间隔（秒，量能触发启用时此值仅作兜底）
+
+  # 量能事件触发器：BTC 成交量异常时立即唤醒交易循环（不等轮询）
+  vol_trigger:
+    enabled: true
+    vol_spike_multiplier: 3.0   # 单笔成交量超过近期60tick均量的倍数 → spike触发
+    bvr_flip_threshold: 0.20    # buy_vol_ratio 5s vs 30s 偏差门槛 → 方向翻转触发
+    cooldown_s: 0.5             # 触发后冷却（秒），防止单次大行情多次触发
+    fallback_interval_s: 3.0    # 无触发时最长等待（秒），防WS静默
   dry_run: false          # 实盘模式
   min_order_usdc: 5.0     # Kelly 计算后的最低下单金额
   sell_cooldown_s: 15     # 卖出后冷却期（秒），防止振荡交易，冷却后允许同市场重入
