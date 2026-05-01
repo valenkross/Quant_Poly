@@ -68,7 +68,7 @@ strategy:
   fv_min: 0.05                  # FV 下限
   fv_max: 0.95                  # FV 上限
   market_consensus_threshold: 0.65  # 市场一致性门槛：mid > 65% 时禁止逆向交易（对齐实际入场价区间，放宽逆向入场）
-  min_confidence: 0.65              # 最低置信度（v10: 0.70→0.65 — 放宽补充模型入场门，低波动期 conf 普遍在 0.55-0.68）
+  min_confidence: 0.60              # 最低置信度（v11: 0.65→0.60 — 低波动期 conf 稳定在 0.60，差一点点被拦截，edge=0.23-0.28 信号可靠）
   low_price_threshold: 0.50        # 入场价低于此值时启用严格过滤（历史数据：<0.50胜率25%，0.50-0.65胜率45%）
   low_price_min_confidence: 0.85   # 低价入场所需最低置信度（比标准0.65高）
   low_price_min_disp: 0.10         # 低价入场所需最低位移%（需要更强的BTC方向信号）
@@ -139,7 +139,7 @@ execution:
   gtc_cancel_grace_s: 15    # 信号消失后宽限期（秒），防止信心抖动引发撤单循环
 
   # Maker 退出（GTC SELL）
-  min_entry_remaining_s: 70      # 方案A: 流动性截止 — 剩余 < 70s 不发起新入场（复盘：<90s OB枯竭，保留70-90s窗口接收Chainlink信号）
+  min_entry_remaining_s: 60      # 方案A: 流动性截止 — 剩余 < 60s 不发起新入场（v2: 70→60 — 5min市场高质量信号 conf=1.43 稳定在 T=57-68s 出现）
   ob_recovery_cooldown_s: 20     # OB降级恢复后冷却期（秒）— 刚恢复的OB数据不稳定，复盘（2023023）5s后入场即亏；从60s降至20s减少错失机会
   ob_fallback_min_edge: 0.15    # P2: OB降级后最低 edge 门槛（正常≈0.10，降级时提高至0.15）且禁止 mean_reversion
   entry_rest_max_ask_divergence: 0.05  # 入场前REST ask与WS ask最大允许偏差（0.05=5c）；超出则拦截入场，防WS快照陈旧；复盘（2058489）WS=0.51 REST=0.34差0.17被漏进
