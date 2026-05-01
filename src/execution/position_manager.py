@@ -234,6 +234,18 @@ class PositionManager:
                 del self._sell_cooldown[market_id]  # 冷却完毕，允许重入
         return False
 
+    def get_expired_position_ids(self, now_ts: float, grace_s: float = 300.0) -> list[str]:
+        """返回持仓中 slug 时间戳已过期的市场 ID（供扫描循环做会话内结算补偿）。"""
+        expired = []
+        for mid, pos in self._positions.items():
+            if self.is_settled(mid):
+                continue
+            parts = pos.slug.rsplit("-", 1)
+            if len(parts) == 2 and parts[1].isdigit():
+                if now_ts > int(parts[1]) + grace_s:
+                    expired.append(mid)
+        return expired
+
     def record_fill(
         self,
         market_id: str,

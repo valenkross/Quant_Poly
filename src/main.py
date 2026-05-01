@@ -16,6 +16,7 @@ import asyncio
 import logging
 import signal
 import sys
+import time
 from pathlib import Path
 
 import yaml
@@ -315,6 +316,8 @@ class TradingEngine:
         logger = logging.getLogger(__name__)
         # 记录上一轮扫描到的市场 ID，用于检测结算
         prev_market_ids: set[str] = set()
+        # 方式3 已触发结算的市场 ID，防止重启前重复创建后台任务
+        _method3_triggered: set[str] = set()
 
         while self._running:
             try:
@@ -404,6 +407,19 @@ class TradingEngine:
                         if pos is not None:
                             logger.info(f"强制结算(时间已过): {m.market_id[:20]}")
                             await self._settle_expired_market_async(m.market_id, btc_now)
+
+                # 方式3：slug 时间戳过期的持仓 → 会话内结算补偿
+                # 防止会话内部分卖出残余仓位永久阻塞风控（不依赖重启）
+                for mid in self.pos_mgr.get_expired_position_ids(time.time()):
+                    if mid in _method3_triggered:
+                        continue
+                    _method3_triggered.add(mid)
+                    _pos = self.pos_mgr.get_position(mid)
+                    logger.warning(
+                        f"会话内过期持仓(方式3): 市场={mid[:20]} "
+                        f"shares={_pos.shares:.4f} slug={_pos.slug} — 触发结算"
+                    )
+                    await self._settle_expired_market_async(mid, btc_now)
 
             except Exception as e:
                 logger.warning(f"市场扫描异常: {e}")
