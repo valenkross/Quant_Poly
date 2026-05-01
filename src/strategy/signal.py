@@ -522,6 +522,15 @@ class SignalAggregator:
         if tick_dir == edge_direction:
             conf *= 1.1
 
+        # 6. 成交量方向确认（买量占比）
+        bvr_30 = btc_feed.buy_vol_ratio(30)
+        if bvr_30 is not None:
+            vol_buy_dir = 1 if bvr_30 > 0.55 else (-1 if bvr_30 < 0.45 else 0)
+            if vol_buy_dir == edge_direction:
+                conf *= 1.15  # 量能压力确认方向
+            elif vol_buy_dir != 0:
+                conf *= 0.80  # 量能反向：成交量在对手方向
+
         return max(0.3, min(1.5, conf))
 
     # ------------------------------------------------------------------
@@ -908,20 +917,30 @@ class SignalAggregator:
                 trending_up = all(c > self.trend_min_pct for c in chg_valid)
                 counter_trend = (direction == "UP" and trending_down) or (direction == "DOWN" and trending_up)
                 if counter_trend:
-                    required_edge = effective_min_edge * self.counter_trend_edge_mult
+                    # 量能确认趋势强度：卖压主导的下跌/买压主导的上涨 → 趋势更可信 → 提高拦截门槛
+                    _bvr_60 = btc_feed.buy_vol_ratio(60)
+                    _vol_confirms = (
+                        _bvr_60 is not None and (
+                            (trending_down and _bvr_60 < 0.45) or   # 下跌趋势+卖压主导
+                            (trending_up   and _bvr_60 > 0.55)      # 上涨趋势+买压主导
+                        )
+                    )
+                    _trend_mult = self.counter_trend_edge_mult * (1.3 if _vol_confirms else 1.0)
+                    required_edge = effective_min_edge * _trend_mult
                     trend_dir = "DOWN" if trending_down else "UP"
                     chg_str = " ".join(f"{s:.0f}s:{c:+.3f}%" for s, c in zip(self.trend_lookback_s, chg_valid))
+                    _vol_str = f" bvr60={_bvr_60:.2f}{'(量确认)' if _vol_confirms else ''}" if _bvr_60 is not None else ""
                     if abs_edge < required_edge:
                         logger.info(
-                            f"趋势感知拦截(逆{trend_dir}势): {direction} {chg_str} "
-                            f"edge={abs_edge:.4f} < 需要={required_edge:.4f} 市场={market.market_id[:16]}"
+                            f"趋势感知拦截(逆{trend_dir}势): {direction} {chg_str}{_vol_str} "
+                            f"edge={abs_edge:.4f} < 需要={required_edge:.4f}(×{_trend_mult:.1f}) 市场={market.market_id[:16]}"
                         )
                         action = "NONE"
                         direction = "NONE"
                     else:
                         logger.info(
-                            f"趋势感知(逆{trend_dir}势高edge放行): {direction} {chg_str} "
-                            f"edge={abs_edge:.4f} >= 门槛={required_edge:.4f} 市场={market.market_id[:16]}"
+                            f"趋势感知(逆{trend_dir}势高edge放行): {direction} {chg_str}{_vol_str} "
+                            f"edge={abs_edge:.4f} >= 门槛={required_edge:.4f}(×{_trend_mult:.1f}) 市场={market.market_id[:16]}"
                         )
 
         # ====== v8.2: 中期趋势软阻断（15-30min 窗口）======

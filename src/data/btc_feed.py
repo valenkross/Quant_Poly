@@ -27,9 +27,12 @@ WS_SOURCES = [
             "op": "subscribe",
             "args": [{"channel": "trades", "instId": "BTC-USDT"}]
         }),
+        # 返回 (price, ts, volume, side)；side="buy"|"sell"（taker方向）
         "parse": lambda msg: (
             float(msg["data"][0]["px"]),
-            float(msg["data"][0]["ts"]) / 1000.0
+            float(msg["data"][0]["ts"]) / 1000.0,
+            float(msg["data"][0]["sz"]),
+            msg["data"][0].get("side", "buy"),
         ) if msg.get("data") and msg.get("arg", {}).get("channel") == "trades" else None,
     },
     {
@@ -41,16 +44,22 @@ WS_SOURCES = [
         }),
         "parse": lambda msg: (
             float(msg["data"][0]["p"]),
-            float(msg["data"][0]["T"]) / 1000.0
+            float(msg["data"][0]["T"]) / 1000.0,
+            float(msg["data"][0]["v"]),
+            msg["data"][0].get("S", "Buy").lower(),  # "Buy"->"buy","Sell"->"sell"
         ) if msg.get("data") and msg.get("topic", "").startswith("publicTrade") else None,
     },
     {
         "name": "Binance",
         "url": "wss://stream.binance.com:9443/ws/btcusdt@trade",
         "subscribe": None,
+        # m=True: 买方是做市商(被动) → taker是卖方 → side="sell"
+        # m=False: 卖方是做市商(被动) → taker是买方 → side="buy"
         "parse": lambda msg: (
             float(msg["p"]),
-            float(msg["T"]) / 1000.0
+            float(msg["T"]) / 1000.0,
+            float(msg["q"]),
+            "sell" if msg.get("m", False) else "buy",
         ) if "p" in msg and "T" in msg else None,
     },
 ]
@@ -66,7 +75,8 @@ class BtcFeed:
         vol_window = config["strategy"].get("vol_window_min", 60)
         self.vol_fallback = config["strategy"].get("vol_fallback", 0.80)
         maxlen = vol_window * 60 + 60
-        self._prices: deque[tuple[float, float]] = deque(maxlen=maxlen)
+        # 每条: (timestamp, price, volume, side)  side="buy"|"sell"
+        self._prices: deque[tuple[float, float, float, str]] = deque(maxlen=maxlen)
         self._vol_window_s = vol_window * 60
         self._current_price: Optional[float] = None
         self._running = False
@@ -129,9 +139,9 @@ class BtcFeed:
             msg = json.loads(raw)
             result = parse_fn(msg)
             if result:
-                price, ts = result
+                price, ts, volume, side = result
                 self._current_price = price
-                self._prices.append((ts, price))
+                self._prices.append((ts, price, volume, side))
                 if len(self._prices) <= 3:
                     logger.debug(f"BTC tick #{len(self._prices)}: ${price:,.2f}")
         except Exception:
@@ -151,7 +161,7 @@ class BtcFeed:
         cutoff = now - window_s
 
         # 提取窗口内的价格序列
-        window_prices = [p for ts, p in self._prices if ts >= cutoff]
+        window_prices = [p for ts, p, vol, side in self._prices if ts >= cutoff]
 
         if len(window_prices) < 30:
             return self.vol_fallback
@@ -188,7 +198,7 @@ class BtcFeed:
             return []
         now = datetime.now(timezone.utc).timestamp()
         cutoff = now - seconds
-        return [(ts, px) for ts, px in self._prices if ts >= cutoff]
+        return [(ts, px) for ts, px, vol, side in self._prices if ts >= cutoff]
 
     def get_tick_imbalance(self, seconds: float = 30) -> float:
         """
@@ -255,7 +265,7 @@ class BtcFeed:
             return None
         now = datetime.now(timezone.utc).timestamp()
         cutoff = now - seconds
-        old_prices = [p for ts, p in self._prices if ts <= cutoff]
+        old_prices = [p for ts, p, vol, side in self._prices if ts <= cutoff]
         if not old_prices or self._current_price is None:
             return None
         ref_price = old_prices[-1]
@@ -265,14 +275,12 @@ class BtcFeed:
 
     def trend_slope_pct(self, seconds: float) -> Optional[float]:
         """
-        线性回归趋势强度，返回与 price_change_pct 同单位的"预估总变化%"。
+        量能加权 OLS 趋势强度，返回与 price_change_pct 同单位的"预估总变化%"。
 
         与 price_change_pct 的本质区别：
           - price_change_pct：仅比较首尾两点，中间路径信息完全丢失。
-            zigzag 后归原点 → 0%；剧烈单边跌后反弹 → 可能显示微跌。
-          - trend_slope_pct：对窗口内所有 tick 做 OLS 线性拟合，
-            用斜率乘以窗口长度得到"整体趋势预估变化"，路径信息完整保留。
-            zigzag 归原点 → 斜率≈0；单边下行 → 大负值；单边上行 → 大正值。
+          - trend_slope_pct：对窗口内所有 tick 做量能加权 WLS 线性拟合，
+            大成交量 tick 影响更大，小成交量噪声被压制。
 
         返回值 = slope(price/s) × seconds / mean_price × 100
         与 price_change_pct 量纲相同，可直接替换阈值比较。
@@ -281,25 +289,49 @@ class BtcFeed:
             return None
         now = datetime.now(timezone.utc).timestamp()
         cutoff = now - seconds
-        pts = [(ts, p) for ts, p in self._prices if ts >= cutoff]
+        pts = [(ts, p, vol) for ts, p, vol, side in self._prices if ts >= cutoff]
         if len(pts) < 10:
             return None
 
-        n = len(pts)
-        ts_arr = [ts for ts, p in pts]
-        p_arr = [p for ts, p in pts]
+        ts_arr = [ts for ts, p, vol in pts]
+        p_arr = [p for ts, p, vol in pts]
+        w_arr = [max(vol, 1e-9) for ts, p, vol in pts]  # 量能权重，避免零权重
 
-        mean_t = sum(ts_arr) / n
-        mean_p = sum(p_arr) / n
+        sw = sum(w_arr)
+        mean_t = sum(w * t for w, t in zip(w_arr, ts_arr)) / sw
+        mean_p = sum(w * p for w, p in zip(w_arr, p_arr)) / sw
         if mean_p == 0:
             return None
 
-        # OLS: slope = Σ(t-t̄)(p-p̄) / Σ(t-t̄)²
-        num = sum((t - mean_t) * (p - mean_p) for t, p in zip(ts_arr, p_arr))
-        den = sum((t - mean_t) ** 2 for t in ts_arr)
+        # WLS: slope = Σw(t-t̄)(p-p̄) / Σw(t-t̄)²
+        num = sum(w * (t - mean_t) * (p - mean_p) for w, t, p in zip(w_arr, ts_arr, p_arr))
+        den = sum(w * (t - mean_t) ** 2 for w, t in zip(w_arr, ts_arr))
         if den == 0:
             return None
 
         slope = num / den  # 单位：price/second
-        # 换算为与 price_change_pct 同单位的总预估变化%
         return slope * seconds / mean_p * 100
+
+    def buy_vol_ratio(self, seconds: float) -> Optional[float]:
+        """
+        返回最近 seconds 秒内买方成交量占比 ∈ [0, 1]。
+        > 0.5 表示买压主导（看涨）；< 0.5 表示卖压主导（看跌）。
+        数据不足（< 5 条）返回 None。
+        """
+        if not self._prices:
+            return None
+        now = datetime.now(timezone.utc).timestamp()
+        cutoff = now - seconds
+        buy_vol = 0.0
+        total_vol = 0.0
+        count = 0
+        for ts, p, vol, side in self._prices:
+            if ts < cutoff:
+                continue
+            total_vol += vol
+            if side == "buy":
+                buy_vol += vol
+            count += 1
+        if count < 5 or total_vol == 0:
+            return None
+        return buy_vol / total_vol
