@@ -118,6 +118,15 @@ class OrderManager:
         self.exit_gtc_reprice_drift = config["execution"].get("exit_gtc_reprice_drift", 0.02)
         # Fix 2: FAK空书 edge 追踪 — 记录空书时的 edge，用于后续信号质量恶化检测
         self._fak_empty_book_edge: dict[str, float] = {}  # market_id → edge at FAK空书时刻
+        # 高价缩仓：入场价超过阈值时赔率不对称（赢面窄、输面宽），按乘数缩减仓位
+        self.high_price_size_threshold = config["execution"].get("high_price_size_threshold", 0.70)
+        self.high_price_size_multiplier = config["execution"].get("high_price_size_multiplier", 0.80)
+
+    def _high_price_size_mult(self, price: float) -> float:
+        """高价入场仓位乘数：入场价超过阈值时返回缩仓比例，否则返回 1.0。"""
+        if price > self.high_price_size_threshold:
+            return self.high_price_size_multiplier
+        return 1.0
 
     def get_active_order(self, market_id: str) -> Optional[ActiveOrder]:
         return self._active_orders.get(market_id)
@@ -219,6 +228,14 @@ class OrderManager:
             size_usdc = min(kelly_usdc, allowed_size_usdc)
         else:
             size_usdc = min(self.order_size_usdc, allowed_size_usdc)
+        # 高价缩仓：入场价 > threshold 时赔率不对称，按乘数缩减仓位
+        hp_mult = self._high_price_size_mult(target_price)
+        if hp_mult < 1.0:
+            size_usdc *= hp_mult
+            logger.info(
+                f"高价缩仓(FAK): 入场价{target_price:.2f} > {self.high_price_size_threshold:.2f} "
+                f"→ 仓位×{hp_mult:.0%} ({size_usdc:.2f} USDC) 市场={market_id[:20]}"
+            )
         if size_usdc < MIN_ORDER_USDC or target_price <= 0:
             logger.debug(f"风控限制，允许金额 {allowed_size_usdc:.2f} < {MIN_ORDER_USDC} USDC，跳过下单")
             return None
@@ -1345,6 +1362,14 @@ class OrderManager:
         # USDC → shares
         kelly_usdc = getattr(signal, 'kelly_size_usdc', 0.0)
         size_usdc = min(kelly_usdc if kelly_usdc > 0 else self.order_size_usdc, allowed_size_usdc)
+        # 高价缩仓：GTC 挂单价 > threshold 时赔率不对称，按乘数缩减仓位
+        hp_mult = self._high_price_size_mult(gtc_price)
+        if hp_mult < 1.0:
+            size_usdc *= hp_mult
+            logger.info(
+                f"高价缩仓(GTC): 挂单价{gtc_price:.2f} > {self.high_price_size_threshold:.2f} "
+                f"→ 仓位×{hp_mult:.0%} ({size_usdc:.2f} USDC) 市场={market_id[:20]}"
+            )
         if size_usdc < MIN_ORDER_USDC:
             return None
         shares = int(size_usdc / gtc_price)
