@@ -898,8 +898,10 @@ class SignalAggregator:
         # ====== v8: 趋势感知过滤（防逆势入场）======
         # 若 BTC 在过去多个时间窗口持续单向运动，逆势信号需要更高 edge 才放行。
         # 动机：持续下跌时的短期反弹会触发 UP 信号，但大概率是假弹。
+        # v8.3: 改用 trend_slope_pct（OLS线性回归），替代 price_change_pct（首尾两点）。
+        #   首尾两点在大跌后反弹、zigzag 等场景下严重低估趋势强度，导致过滤失效。
         if action == "BUY" and self.trend_filter_enabled:
-            chg_list = [btc_feed.price_change_pct(s) for s in self.trend_lookback_s]
+            chg_list = [btc_feed.trend_slope_pct(s) for s in self.trend_lookback_s]
             chg_valid = [c for c in chg_list if c is not None]
             if len(chg_valid) >= 2:
                 trending_down = all(c < -self.trend_min_pct for c in chg_valid)
@@ -927,8 +929,9 @@ class SignalAggregator:
         # 修改动机：硬阻断会屏蔽真实高EV反向信号（如趋势末段回调入场）
         # 保留保护：低edge逆势仍拒绝；高edge逆势（真实结构性错价）允许穿越
         # 来源：2012527 复盘 — BTC 15min 整体上涨，系统做 DOWN，流动性崩盘 -$4.72
+        # v8.3: 同步改用 trend_slope_pct（OLS），覆盖中间路径信息
         if action == "BUY" and self.trend_filter_enabled:
-            long_chg = [btc_feed.price_change_pct(s) for s in self.long_lookback_s]
+            long_chg = [btc_feed.trend_slope_pct(s) for s in self.long_lookback_s]
             long_valid = [c for c in long_chg if c is not None]
             if len(long_valid) >= 1:
                 long_up = all(c > self.long_trend_min_pct for c in long_valid)

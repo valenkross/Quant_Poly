@@ -248,7 +248,7 @@ class BtcFeed:
 
     def price_change_pct(self, seconds: float) -> Optional[float]:
         """
-        返回过去 seconds 秒内的价格变化百分比。
+        返回过去 seconds 秒内的价格变化百分比（首尾两点比较）。
         用于动量信号。
         """
         if not self._prices:
@@ -262,3 +262,44 @@ class BtcFeed:
         if ref_price == 0:
             return None
         return (self._current_price - ref_price) / ref_price * 100
+
+    def trend_slope_pct(self, seconds: float) -> Optional[float]:
+        """
+        线性回归趋势强度，返回与 price_change_pct 同单位的"预估总变化%"。
+
+        与 price_change_pct 的本质区别：
+          - price_change_pct：仅比较首尾两点，中间路径信息完全丢失。
+            zigzag 后归原点 → 0%；剧烈单边跌后反弹 → 可能显示微跌。
+          - trend_slope_pct：对窗口内所有 tick 做 OLS 线性拟合，
+            用斜率乘以窗口长度得到"整体趋势预估变化"，路径信息完整保留。
+            zigzag 归原点 → 斜率≈0；单边下行 → 大负值；单边上行 → 大正值。
+
+        返回值 = slope(price/s) × seconds / mean_price × 100
+        与 price_change_pct 量纲相同，可直接替换阈值比较。
+        """
+        if not self._prices:
+            return None
+        now = datetime.now(timezone.utc).timestamp()
+        cutoff = now - seconds
+        pts = [(ts, p) for ts, p in self._prices if ts >= cutoff]
+        if len(pts) < 10:
+            return None
+
+        n = len(pts)
+        ts_arr = [ts for ts, p in pts]
+        p_arr = [p for ts, p in pts]
+
+        mean_t = sum(ts_arr) / n
+        mean_p = sum(p_arr) / n
+        if mean_p == 0:
+            return None
+
+        # OLS: slope = Σ(t-t̄)(p-p̄) / Σ(t-t̄)²
+        num = sum((t - mean_t) * (p - mean_p) for t, p in zip(ts_arr, p_arr))
+        den = sum((t - mean_t) ** 2 for t in ts_arr)
+        if den == 0:
+            return None
+
+        slope = num / den  # 单位：price/second
+        # 换算为与 price_change_pct 同单位的总预估变化%
+        return slope * seconds / mean_p * 100
