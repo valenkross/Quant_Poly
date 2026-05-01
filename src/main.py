@@ -1019,11 +1019,17 @@ class TradingEngine:
             # T < min_entry_remaining_s 时不发起新入场单：
             #   - 早入场窗口（T=120-240s）：Displacement/Bayesian 应已挂好 GTC
             #   - T<60s 时订单簿 asks 通常已被撤完，任何新单无法成交
-            #   - Chainlink 在此阶段仅验证已有 GTC 方向，不发起新单
+            #   - 强信号（edge≥0.30 且 conf≥0.90）放宽至45s，捕获ChainlinkModel晚窗口信号
             _min_entry_t = self.config["execution"].get("min_entry_remaining_s", 60)
-            if time_remaining < _min_entry_t:
+            _min_entry_t_strong = self.config["execution"].get("min_entry_remaining_s_strong", 45)
+            _strong_edge_thr = self.config["execution"].get("strong_signal_edge_threshold", 0.30)
+            _strong_conf_thr = self.config["execution"].get("strong_signal_conf_threshold", 0.90)
+            _is_strong_signal = sig.edge >= _strong_edge_thr and sig.confidence >= _strong_conf_thr
+            _effective_min_t = _min_entry_t_strong if _is_strong_signal else _min_entry_t
+            if time_remaining < _effective_min_t:
                 logger.info(
-                    f"[方案A] 流动性窗口关闭 T={time_remaining:.0f}s < {_min_entry_t}s，"
+                    f"[方案A] 流动性窗口关闭 T={time_remaining:.0f}s < {_effective_min_t}s"
+                    f"{'(强信号窗口)' if _is_strong_signal else ''}，"
                     f"跳过新入场 市场={market.market_id[:16]}"
                 )
                 continue
