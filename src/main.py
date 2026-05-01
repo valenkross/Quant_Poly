@@ -1102,12 +1102,21 @@ class TradingEngine:
             # ====== 入场下单：根据 entry_mode 分流 ======
             # _is_force_fak / _will_use_fak 已在上方冷却检查中计算
             if self.order_mgr.entry_mode == "gtc" and not _is_force_fak:
+                # GTC 下单冷却：place_gtc_entry 返回 None（ask超限/OB缺失等）时，
+                # 避免每 tick 重试直到方案A截止（与 FAK 冷却逻辑对称）
+                _gtc_cooldown_s = self.config["execution"].get("fak_cooldown_s", 60)
+                _last_gtc = self._last_fak_attempt.get(f"gtc_{market.market_id}", 0.0)
+                if (_time_mod.time() - _last_gtc) < _gtc_cooldown_s:
+                    continue
                 logger.info(
                     f">>> GTC 入场: {sig.direction} 市场={market.market_id[:16]} "
                     f"size=${allowed_size:.2f} edge={sig.edge:.4f} "
                     f"confidence={sig.confidence:.2f} score={sig.combined_score:.2f}"
                 )
-                await self.order_mgr.place_gtc_entry(sig, market, allowed_size)
+                _gtc_result = await self.order_mgr.place_gtc_entry(sig, market, allowed_size)
+                if _gtc_result is None:
+                    # 记录失败时间，同冷却周期内不再重试
+                    self._last_fak_attempt[f"gtc_{market.market_id}"] = _time_mod.time()
             else:
                 mode_label = "FAK(高edge)" if _is_force_fak else "FAK"
                 logger.info(
