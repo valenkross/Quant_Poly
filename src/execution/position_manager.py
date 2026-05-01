@@ -152,19 +152,17 @@ class PositionManager:
                 if shares < 0.05:
                     logger.warning(f"启动时跳过尘埃仓位: {mid[:20]} shares={shares:.4f} < 0.05")
                     continue
-                # 从 slug 提取结算时间戳（格式：btc-updown-Xm-TIMESTAMP），过期市场直接丢弃
+                # 从 slug 解析实际结算时间戳（窗口开始+间隔），过期市场直接丢弃
                 slug = info.get("slug", "")
                 if slug:
-                    parts = slug.rsplit("-", 1)
-                    if len(parts) == 2 and parts[1].isdigit():
-                        resolution_ts = int(parts[1])
-                        if now_ts > resolution_ts + 300:  # 过期超过5min，市场已结算
-                            logger.warning(
-                                f"启动时丢弃过期市场残余仓位: {mid[:20]} slug={slug} "
-                                f"shares={shares:.4f} (结算时间已过{int((now_ts - resolution_ts)/60)}min)"
-                            )
-                            self._settled_ids.add(mid)
-                            continue
+                    resolution_ts = self._slug_resolution_ts(slug)
+                    if resolution_ts > 0 and now_ts > resolution_ts + 300:  # 过期超过5min
+                        logger.warning(
+                            f"启动时丢弃过期市场残余仓位: {mid[:20]} slug={slug} "
+                            f"shares={shares:.4f} (结算时间已过{int((now_ts - resolution_ts)/60)}min)"
+                        )
+                        self._settled_ids.add(mid)
+                        continue
                 self._positions[mid] = Position(
                     market_id=info["market_id"],
                     token_id=info["token_id"],
@@ -234,16 +232,30 @@ class PositionManager:
                 del self._sell_cooldown[market_id]  # 冷却完毕，允许重入
         return False
 
+    @staticmethod
+    def _slug_resolution_ts(slug: str) -> int:
+        """从 slug 解析实际结算时间戳（窗口开始 + 间隔秒数）。
+        格式：btc-updown-{N}m-{TIMESTAMP}，TIMESTAMP 是窗口开始，非结算时间。
+        例：btc-updown-15m-1777636800 → 1777636800 + 900 = 1777637700
+        """
+        ts_parts = slug.rsplit("-", 1)
+        if len(ts_parts) != 2 or not ts_parts[1].isdigit():
+            return 0
+        window_start = int(ts_parts[1])
+        for token in slug.split("-"):
+            if token.endswith("m") and token[:-1].isdigit():
+                return window_start + int(token[:-1]) * 60
+        return window_start + 300  # fallback: 5min
+
     def get_expired_position_ids(self, now_ts: float, grace_s: float = 300.0) -> list[str]:
         """返回持仓中 slug 时间戳已过期的市场 ID（供扫描循环做会话内结算补偿）。"""
         expired = []
         for mid, pos in self._positions.items():
             if self.is_settled(mid):
                 continue
-            parts = pos.slug.rsplit("-", 1)
-            if len(parts) == 2 and parts[1].isdigit():
-                if now_ts > int(parts[1]) + grace_s:
-                    expired.append(mid)
+            res_ts = self._slug_resolution_ts(pos.slug)
+            if res_ts > 0 and now_ts > res_ts + grace_s:
+                expired.append(mid)
         return expired
 
     def record_fill(
