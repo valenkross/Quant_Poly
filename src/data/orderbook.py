@@ -326,6 +326,7 @@ class OrderbookManager:
         _hot_queue: list[str] = []      # 待热订阅的 token 队列
         _cur_hot: str | None = None     # 当前正在 INVALID 检测期的 token
         _hot_expire = 0.0               # 检测期截止时间（超时则确认成功）
+        _hot_sub_sent_at = 0.0          # 热订阅发送时刻，用于过滤 REST 预缓存数据的误确认
 
         while self._running:
             # 检查是否有新 token 需要热订阅（不断线，直接发订阅消息）
@@ -346,7 +347,8 @@ class OrderbookManager:
                 _cur_hot = _hot_queue.pop(0)
                 msg = {"type": "subscribe", "channel": "order_book", "assets_ids": [_cur_hot]}
                 await ws.send(json.dumps(msg))
-                _hot_expire = asyncio.get_event_loop().time() + 1.5
+                _hot_sub_sent_at = asyncio.get_event_loop().time()
+                _hot_expire = _hot_sub_sent_at + 1.5
                 logger.info(f"[热订阅] 发送订阅: {_cur_hot[:30]}...")
 
             try:
@@ -402,13 +404,17 @@ class OrderbookManager:
             msg_count += 1
 
             # 热订阅期间收到该 token 的 OB 数据 → 提前确认成功
+            # 必须检查 last_update > 发送时刻，避免 REST 预缓存数据触发误确认：
+            # 误确认会将 token 提前加入 _ws_subscribed，导致后续 INVALID 被误判为
+            # "运行时非热订阅 INVALID"，触发不必要的全量重连风暴。
             if _cur_hot:
                 book = self._books.get(_cur_hot)
-                if book and (book.bids or book.asks):
-                    logger.info(f"[热订阅] 收到数据确认成功: {_cur_hot[:30]}...")
+                if book and (book.bids or book.asks) and book.last_update > _hot_sub_sent_at:
+                    logger.info(f"[热订阅] 收到WS数据确认成功: {_cur_hot[:30]}...")
                     self._ws_subscribed.add(_cur_hot)
                     self._invalid_retry_counts.pop(_cur_hot, None)
                     _cur_hot = None
+                    _hot_sub_sent_at = 0.0
 
             now = _time.time()
             if now - last_report >= 60:

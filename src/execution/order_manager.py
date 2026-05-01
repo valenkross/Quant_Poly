@@ -1367,6 +1367,20 @@ class OrderManager:
             logger.info(f"GTC 价格 {gtc_price:.2f} > 上限 {self.max_entry_price:.2f}，跳过")
             return None
 
+        # Ask 偏离检查：GTC 挂单价被 max_entry_price 压低后，若当前 ask 远高于挂单价，
+        # 市场已偏离（价格大幅上涨/下跌超出入场区间），挂单永远不会成交，直接跳过。
+        _GTC_ASK_GAP_MAX = 0.10  # ask 超过 gtc_price 超过此值视为无效挂单
+        if self.ob_manager:
+            _entry_book = self.ob_manager.get_book(token_id)
+            if _entry_book and _entry_book.best_ask:
+                _ask_gap = _entry_book.best_ask - gtc_price
+                if _ask_gap > _GTC_ASK_GAP_MAX:
+                    logger.info(
+                        f"GTC 跳过: ask={_entry_book.best_ask:.2f} >> gtc={gtc_price:.2f} "
+                        f"(偏离{_ask_gap:.2f}>{_GTC_ASK_GAP_MAX:.2f}) 市场={market_id[:20]}"
+                    )
+                    return None
+
         # USDC → shares
         kelly_usdc = getattr(signal, 'kelly_size_usdc', 0.0)
         size_usdc = min(kelly_usdc if kelly_usdc > 0 else self.order_size_usdc, allowed_size_usdc)
