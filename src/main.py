@@ -1164,9 +1164,12 @@ class TradingEngine:
             return None
 
         def _make_unix_reader():
-            """Unix 非阻塞键盘读取器。"""
+            """Unix 非阻塞键盘读取器。非 tty 环境（systemd/SSH重定向）返回 None 读取器。"""
             import termios, tty, select
             fd = sys.stdin.fileno()
+            if not sys.stdin.isatty():
+                # 非交互终端（systemd/后台运行）：键盘循环静默休眠
+                return lambda: None, lambda: None
             old = termios.tcgetattr(fd)
             tty.setcbreak(fd)
 
@@ -1186,7 +1189,10 @@ class TradingEngine:
             read_key = _read_key_windows
             cleanup = lambda: None
         except ImportError:
-            read_key, cleanup = _make_unix_reader()
+            try:
+                read_key, cleanup = _make_unix_reader()
+            except Exception:
+                read_key, cleanup = lambda: None, lambda: None
 
         try:
             while self._running:
@@ -1230,9 +1236,12 @@ class TradingEngine:
         finally:
             cleanup()
 
-    async def run(self) -> None:
+    async def run(self, auto_start: bool = False) -> None:
         """主入口：并发运行所有循环（含键盘监听）。"""
         await self.start()
+
+        if auto_start and not self.dry_run:
+            self.start_trading()
 
         await self.net_mon.start()
         try:
@@ -1247,11 +1256,14 @@ class TradingEngine:
             await self.stop()
 
 
-async def async_main(config_path: str) -> None:
+async def async_main(config_path: str, auto_start: bool = False) -> None:
     config = load_config(config_path)
     setup_logging(config["logging"].get("level", "INFO"))
 
     engine = TradingEngine(config)
+    if auto_start and not engine.dry_run:
+        logger = logging.getLogger(__name__)
+        logger.info("--auto-start: 跳过观察模式，直接进入实盘交易")
 
     # 注册 Ctrl+C 信号处理
     loop = asyncio.get_running_loop()
@@ -1267,7 +1279,7 @@ async def async_main(config_path: str) -> None:
             pass
 
     try:
-        await engine.run()
+        await engine.run(auto_start=auto_start)
     except (KeyboardInterrupt, asyncio.CancelledError):
         await engine.stop()
 
@@ -1279,10 +1291,15 @@ def main() -> None:
         default="config/config.yaml",
         help="配置文件路径（默认: config/config.yaml）",
     )
+    parser.add_argument(
+        "--auto-start",
+        action="store_true",
+        help="跳过观察模式，启动后直接进入实盘交易（用于服务器无人值守部署）",
+    )
     args = parser.parse_args()
 
     try:
-        asyncio.run(async_main(args.config))
+        asyncio.run(async_main(args.config, auto_start=args.auto_start))
     except KeyboardInterrupt:
         print("\n已退出")
         sys.exit(0)
