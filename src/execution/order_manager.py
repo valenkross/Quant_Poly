@@ -1081,6 +1081,9 @@ class OrderManager:
                 f"limit={actual_sell_price:.3f} 实际={real_sell_price:.3f} "
                 f"原因={signal.exit_reason} status={result.status} 市场={market_id[:20]}"
             )
+            # 部分成交后立即扫尾，防止残余仓位成为幽灵持仓
+            if actual_matched is not None:
+                await self._sweep_residual(market_id, real_sell_price, signal.exit_reason)
             return True
 
         logger.error(f"退出下单失败（8轮重试）: 市场={market_id[:20]}")
@@ -1147,6 +1150,93 @@ class OrderManager:
             f"原因={signal.exit_reason} 市场={market_id[:20]}"
         )
         return True
+
+    async def _sweep_residual(
+        self,
+        market_id: str,
+        last_sell_price: float,
+        exit_reason: str,
+    ) -> None:
+        """
+        FAK 部分成交后扫尾，防止残余仓位（>= 0.05份）成为幽灵持仓阻塞风控。
+
+        判断逻辑：
+          - 残余 × avg_price < MIN_ORDER_USDC → 价值过小无法上 CLOB，直接强制清零
+          - 残余 × avg_price >= MIN_ORDER_USDC → 一次激进 FAK（low price 底线），失败兜底清零
+        """
+        pos = self.pos_mgr.get_position(market_id)
+        if pos is None or pos.shares < 0.05:
+            return  # 尘埃清理已处理，或无残余
+
+        residual = pos.shares
+        residual_value = residual * pos.avg_price
+
+        if residual_value < MIN_ORDER_USDC:
+            # 残余价值过小，CLOB 会拒绝，直接强制清零（接受微小财务损失）
+            logger.warning(
+                f"[扫尾] 残余 {residual:.4f}份 价值≈{residual_value:.3f}USDC < {MIN_ORDER_USDC} "
+                f"无法上CLOB，强制清零 市场={market_id[:20]}"
+            )
+            self.pos_mgr.record_sell(
+                market_id=market_id,
+                sell_price=last_sell_price,
+                exit_reason=f"{exit_reason}_sweep_force",
+            )
+            return
+
+        # 价值足够 → 一次激进 FAK（比最后成交价低 3c，最低 0.02）
+        sweep_price = max(last_sell_price - 0.03, 0.02)
+        sweep_shares = math.floor(residual * 0.99 * 100) / 100
+        logger.info(
+            f"[扫尾] 残余 {residual:.4f}份 价值≈{residual_value:.3f}USDC → "
+            f"FAK@{sweep_price:.2f} 市场={market_id[:20]}"
+        )
+        try:
+            sweep_result = await self.client.place_limit_order(
+                token_id=pos.token_id,
+                side="SELL",
+                price=sweep_price,
+                size=sweep_shares,
+            )
+            if sweep_result is not None:
+                real_price = sweep_result.avg_fill_price if sweep_result.avg_fill_price > 0 else sweep_price
+                matched = sweep_result.size_matched if sweep_result.size_matched > 0 else None
+                self.pos_mgr.record_sell(
+                    market_id=market_id,
+                    sell_price=real_price,
+                    exit_reason=f"{exit_reason}_sweep",
+                    sold_shares=matched,
+                )
+                logger.info(
+                    f"[扫尾] 成功: {residual:.4f}份@{real_price:.3f} 市场={market_id[:20]}"
+                )
+            else:
+                logger.warning(
+                    f"[扫尾] FAK失败（无流动性），强制清零残余 {residual:.4f}份 市场={market_id[:20]}"
+                )
+                self.pos_mgr.record_sell(
+                    market_id=market_id,
+                    sell_price=last_sell_price,
+                    exit_reason=f"{exit_reason}_sweep_force",
+                )
+        except Exception as e:
+            logger.error(f"[扫尾] 异常，强制清零: {e} 市场={market_id[:20]}")
+            self.pos_mgr.record_sell(
+                market_id=market_id,
+                sell_price=last_sell_price,
+                exit_reason=f"{exit_reason}_sweep_force",
+            )
+        # 若仍有残余（极低概率二次部分成交），最终强制清零
+        pos2 = self.pos_mgr.get_position(market_id)
+        if pos2 is not None and pos2.shares >= 0.05:
+            logger.warning(
+                f"[扫尾] 二次残余 {pos2.shares:.4f}份，最终强制清零 市场={market_id[:20]}"
+            )
+            self.pos_mgr.record_sell(
+                market_id=market_id,
+                sell_price=last_sell_price,
+                exit_reason=f"{exit_reason}_sweep_force2",
+            )
 
     @staticmethod
     def _parse_balance_from_error(err_msg: str) -> Optional[float]:
