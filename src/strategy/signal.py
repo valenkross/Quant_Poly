@@ -130,8 +130,8 @@ class SignalAggregator:
         self.fv_max = strat.get("fv_max", 0.95)           # FV 上限
         # 市场一致性门槛：mid > 此值视为市场强方向信号
         self.market_consensus_threshold = strat.get("market_consensus_threshold", 0.65)
-        # 最低置信度（v9: 0.35→0.70 — conf<0.40段准确率60%，conf>0.70段69-78%）
-        self.min_confidence = strat.get("min_confidence", 0.70)
+        # 最低置信度（v11: 0.70→0.60 — S5量能信号加入后confidence仅衡量价格质量，门槛适度放宽）
+        self.min_confidence = strat.get("min_confidence", 0.60)
         # 低价入场严格过滤（入场价 < low_price_threshold 时需更强证据）
         self.low_price_threshold = strat.get("low_price_threshold", 0.50)
         self.low_price_min_confidence = strat.get("low_price_min_confidence", 0.85)
@@ -486,7 +486,9 @@ class SignalAggregator:
             has_recent_move = True
 
         if not has_recent_move:
-            conf *= 0.6  # 无明显 BTC 波动，edge 可能是订单簿噪音
+            # S5 volume 信号可能在价格移动前触发（吸筹/出货先于价格），
+            # 从 ×0.60 放宽到 ×0.75，避免 volume spike 在价格静止期被完全压制。
+            conf *= 0.75
 
         # 2. 多窗口趋势一致性检查
         # 统计 5s/15s/30s/60s 中有多少个和 edge_direction 一致/矛盾
@@ -501,13 +503,15 @@ class SignalAggregator:
                     trend_oppose += 1
 
         if trend_confirm >= 3:
-            conf *= 1.3  # 多窗口一致确认 → 强趋势，大幅提升信心
+            conf *= 1.3   # 多窗口一致确认 → 强趋势
         elif trend_confirm >= 2 and trend_oppose == 0:
             conf *= 1.15  # 趋势确认
         elif trend_oppose >= 3:
-            conf *= 0.3  # 多窗口一致反对 → 逆趋势，几乎否决
+            # S5 前：0.30（几乎否决）。S5 后：confidence 仅衡量价格信号质量，
+            # 方向判断已有 30% 来自 volume。用 0.45 保留明显压力但不硬性封锁。
+            conf *= 0.45
         elif trend_oppose >= 2:
-            conf *= 0.5  # 趋势矛盾 → 大幅降低（防假反弹）
+            conf *= 0.65  # 趋势矛盾（原 0.50），同理适度放宽
 
         # 3. 急跌/急涨后微弱反弹检测
         # 60s 跌了很多，但 5s 微微反弹 → 这种"假反弹"不可靠
