@@ -1658,11 +1658,12 @@ class OrderManager:
         return 0.0
 
     async def _cancel_gtc(self, state: GtcOrderState, reason: str) -> None:
-        """撤销 GTC 挂单。撤单前先查成交，防止丢失已成交的份额。"""
+        """撤销 GTC 挂单。撤单前后各查一次成交，防止竞争条件下成交被丢失。"""
         if state.status == "LIVE":
             if state.order_id and not state.order_id.startswith("dry"):
-                await self._poll_gtc_fill(state)  # 更新 size_filled
+                await self._poll_gtc_fill(state)  # 撤单前：更新 size_filled
                 await self.client.cancel_order(state.order_id)
+                await self._poll_gtc_fill(state)  # 撤单后：捕获竞争条件下的成交
             state.status = "CANCELLED"
 
         # 如果撤单时已有部分成交，必须记录到持仓（否则成为幽灵持仓）
