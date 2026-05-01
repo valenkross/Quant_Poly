@@ -33,9 +33,16 @@ strategy:
 
   # v4 多策略融合权重（Lognormal + Markov-MC + 多信号组合）
   fusion:
-    w_lognormal: 0.40       # Lognormal FV 权重（始终可用，作为锚）
-    w_markov: 0.30          # Markov-MC 路径模拟权重（数据不足时自动降权）
-    w_combiner: 0.30        # 多弱信号组合引擎权重（数据不足时自动降权）
+    w_lognormal: 0.25       # S1 Lognormal FV 权重（始终可用，作为锚）
+    w_markov: 0.25          # S3 Markov-MC 路径模拟权重（数据不足时自动降权）
+    w_combiner: 0.20        # S4 多弱信号组合引擎权重（数据不足时自动降权）
+    w_volume: 0.30          # S5 量能方向策略权重（核心信号，数据不足时自动降权）
+
+  # S5 量能方向策略参数
+  volume_signal:
+    sigmoid_k: 8.0          # sigmoid 陡峭度：BVR=0.65→P(Up)≈0.75，BVR=0.35→P(Up)≈0.25
+    momentum_weight: 0.30   # 量能动量（5s vs 60s BVR偏差）在复合得分中的权重
+    min_windows: 2          # 至少需要多少个 BVR 窗口有数据才输出信号
 
   # Markov-MC 参数 (0xMovez 框架)
   markov_mc:

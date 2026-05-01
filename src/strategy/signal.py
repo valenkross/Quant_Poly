@@ -38,6 +38,7 @@ from src.execution.position_manager import Position
 from src.strategy.markov_mc import MarkovMCEstimator
 from src.strategy.obi import OBISignal
 from src.strategy.signal_combiner import SignalCombiner
+from src.strategy.volume_signal import VolumeSignal
 
 logger = logging.getLogger(__name__)
 
@@ -158,11 +159,14 @@ class SignalAggregator:
         self.markov_estimator = MarkovMCEstimator(config)
         # S4: 多弱信号组合引擎
         self.signal_combiner = SignalCombiner(config)
+        # S5: 量能方向策略（核心信号）
+        self.volume_signal = VolumeSignal(config)
         # 策略融合权重（数据不足时自动降权）
         fusion_cfg = strat.get("fusion", {})
-        self.w_lognormal = fusion_cfg.get("w_lognormal", 0.40)
-        self.w_markov = fusion_cfg.get("w_markov", 0.30)
-        self.w_combiner = fusion_cfg.get("w_combiner", 0.30)
+        self.w_lognormal = fusion_cfg.get("w_lognormal", 0.25)
+        self.w_markov = fusion_cfg.get("w_markov", 0.25)
+        self.w_combiner = fusion_cfg.get("w_combiner", 0.20)
+        self.w_volume = fusion_cfg.get("w_volume", 0.30)
         # 提前退出 spread 门槛：spread > 此值时禁止卖出（持仓到结算）
         self.exit_max_spread = strat.get("exit_max_spread", 0.12)
 
@@ -338,6 +342,8 @@ class SignalAggregator:
         markov_conf: float,
         fv_combiner: float | None,
         combiner_conf: float,
+        fv_volume: float | None = None,
+        volume_conf: float = 0.0,
     ) -> float:
         """
         加权融合多个策略的 P(Up) 估计。
@@ -345,11 +351,13 @@ class SignalAggregator:
         策略数据不足时自动降权，将权重重新分配给有数据的策略。
 
         Args:
-            fv_lognormal: Lognormal 模型 P(Up)（始终可用）
-            fv_markov: Markov-MC P(Up)（可能为 None）
+            fv_lognormal: S1 Lognormal 模型 P(Up)（始终可用）
+            fv_markov: S3 Markov-MC P(Up)（可能为 None）
             markov_conf: Markov-MC 置信度 [0, 1]
-            fv_combiner: 多信号组合 P(Up)（可能为 None）
+            fv_combiner: S4 多信号组合 P(Up)（可能为 None）
             combiner_conf: 多信号组合置信度 [0, 1]
+            fv_volume: S5 量能方向 P(Up)（可能为 None，需足够 tick 数据）
+            volume_conf: 量能信号置信度 [0, 1]
 
         Returns:
             融合后的 P(Up) ∈ [fv_min, fv_max]
@@ -370,6 +378,11 @@ class SignalAggregator:
         if fv_combiner is not None and combiner_conf > 0.2:
             weights["combiner"] = self.w_combiner * combiner_conf
             values["combiner"] = fv_combiner
+
+        # S5: 量能方向（核心信号，按置信度缩放权重）
+        if fv_volume is not None and volume_conf > 0.2:
+            weights["volume"] = self.w_volume * volume_conf
+            values["volume"] = fv_volume
 
         # 归一化权重
         total_w = sum(weights.values())
@@ -656,8 +669,23 @@ class SignalAggregator:
         except Exception as e:
             logger.debug(f"SignalCombiner 异常: {e}")
 
+        # --- S5: 量能方向（核心信号）---
+        fv_volume = None
+        volume_conf = 0.0
+        try:
+            vol_est = self.volume_signal.estimate(btc_feed)
+            if vol_est is not None:
+                fv_volume = vol_est.p_up
+                volume_conf = vol_est.confidence
+        except Exception as e:
+            logger.debug(f"VolumeSignal 异常: {e}")
+
         # --- 融合：加权平均（缺失策略自动降权）---
-        fv_up = self._fuse_estimates(fv_lognormal, fv_markov, markov_conf, fv_combiner, combiner_conf)
+        fv_up = self._fuse_estimates(
+            fv_lognormal, fv_markov, markov_conf,
+            fv_combiner, combiner_conf,
+            fv_volume, volume_conf,
+        )
 
         # Post-fusion 平盘区过滤（v5 — 对所有策略生效，不只是 lognormal）
         # CL 典型偏差 $15-30 = 0.02-0.04%，位移低于此时所有模型的方向判断都不可靠
