@@ -182,7 +182,7 @@ class BtcFeed:
             if avg_vol > 0 and current_vol > avg_vol * self._vol_spike_multiplier:
                 self._last_trigger_ts = now
                 self.trigger_event.set()
-                logger.debug(
+                logger.info(
                     f"[量能触发] spike: {current_vol:.4f} > "
                     f"{self._vol_spike_multiplier}× avg={avg_vol:.4f}"
                 )
@@ -196,7 +196,7 @@ class BtcFeed:
             if flip > self._bvr_flip_threshold:
                 self._last_trigger_ts = now
                 self.trigger_event.set()
-                logger.debug(
+                logger.info(
                     f"[量能触发] BVR翻转: 5s={bvr_5s:.2f} 30s={bvr_30s:.2f} "
                     f"Δ={flip:.2f} > {self._bvr_flip_threshold}"
                 )

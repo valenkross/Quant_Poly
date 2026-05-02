@@ -101,7 +101,7 @@ class VolumeSignal:
         signal_strength = min(1.0, abs(composite - 0.5) / 0.10)
         confidence = coverage * (0.4 + 0.6 * signal_strength)
 
-        logger.debug(
+        logger.info(
             f"[VolumeSignal] pressure={buy_pressure:.3f} momentum={vol_momentum:+.3f} "
             f"composite={composite:.3f} p_up={p_up:.3f} conf={confidence:.2f} "
             f"windows={list(bvr_by_sec.keys())}"
