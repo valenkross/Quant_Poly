@@ -685,12 +685,14 @@ class SignalAggregator:
             fv_volume, volume_conf,
         )
 
-        # Post-fusion 平盘区过滤（v5 — 对所有策略生效，不只是 lognormal）
-        # CL 典型偏差 $15-30 = 0.02-0.04%，位移低于此时所有模型的方向判断都不可靠
-        if btc_displacement_pct < 0.02:
-            fv_up = 0.50  # CL 偏差区内，强制中性
-        elif btc_displacement_pct < 0.05:
-            blend = (btc_displacement_pct - 0.02) / (0.05 - 0.02)
+        # Post-fusion 平盘区过滤（v6 — 阈值放宽，让 S5 量能信号在低波动期也能驱动）
+        # 原 0.02/0.05 是 v5 为 S1 Lognormal 设计（位移小→价格方向不可信）。
+        # 但 S5（量能 60% 权重）不依赖位移而依赖 taker 流方向，原阈值锁死了 S5。
+        # 复盘（2026-05-02 07:11）：BTC 在 0.013% 区间窄震荡时 S5_p_up=0.94 被压成 fv=0.50。
+        if btc_displacement_pct < 0.005:
+            fv_up = 0.50  # 极度静止才强制中性（约 $4 位移）
+        elif btc_displacement_pct < 0.02:
+            blend = (btc_displacement_pct - 0.005) / (0.02 - 0.005)
             fv_up = 0.50 + blend * (fv_up - 0.50)
 
         fv_down = 1.0 - fv_up
@@ -717,11 +719,10 @@ class SignalAggregator:
                 )
                 edge_down = _sell_up_edge
 
-        # Flat zone 时 edge 强制归零（v5.1 修复）
+        # Flat zone 时 edge 强制归零（v6 — 阈值随 fv_up 平盘区一致放宽到 0.005）
         # fv=0.50 是被平盘区过滤器强制设定的中性态，不是交易信号
         # 此时 edge = 0.50 - ask 是虚假 edge（来自市场 ask 偏低，不是我们有方向判断）
-        # 例: fv=0.50, ask_down=0.30 → edge=0.20 是假象，实际无方向信号
-        if btc_displacement_pct < 0.02:
+        if btc_displacement_pct < 0.005:
             edge_up = 0.0
             edge_down = 0.0
 
@@ -754,11 +755,11 @@ class SignalAggregator:
         # ====== 信心系数 ======
         confidence = self._compute_confidence(edge_direction, btc_feed, obi_raw)
 
-        # ====== 偏移幅度对信心的调节 ======
-        # 偏移 0.005%-0.02% 是"灰色地带"，适度降低信心
-        # 偏移 > 0.02% 即有方向性意义（BTC ~$14 变动）
-        if btc_displacement_pct < 0.02:
-            displacement_penalty = max(0.7, btc_displacement_pct / 0.02)
+        # ====== 偏移幅度对信心的调节（v6 — 阈值放宽到 0.005）======
+        # 偏移 < 0.005% 是"极度静止"，适度降低信心；
+        # 偏移 ≥ 0.005% 即有方向性意义（约 $4 BTC 变动），不再硬性扣分。
+        if btc_displacement_pct < 0.005:
+            displacement_penalty = max(0.7, btc_displacement_pct / 0.005)
             confidence *= displacement_penalty
 
         # ====== Bellman 入场期权价值调节 ======
