@@ -687,6 +687,21 @@ class SignalAggregator:
             fv_volume, volume_conf,
         )
 
+        # v7: Pre-entry momentum prior（Garfield-inspired）
+        # 用最近 60 秒 BTC 价格 velocity 做"方向先验修正"，max ±15% shift。
+        # 复盘（2026-05-02）：S5 量能多窗口 BVR 在小窗口里被单笔大单主导，
+        # 5s/30s 翻转幅度高达 0.96-1.00，导致 fv_up 秒级摆动 + bayesian_flip 闪退。
+        # 价格 velocity 比 BVR 平滑（连续而非离散），作为 prior 更稳定。
+        # Garfield 公式：shift = atan(velocity × 50) / (π/2) × 0.15
+        #   velocity=0.001 (0.1%) → shift≈+0.07
+        #   velocity=0.005 (0.5%) → shift≈+0.13
+        #   velocity=-0.005 → shift≈-0.13
+        _velocity_60s_pct = btc_feed.price_change_pct(60)
+        if _velocity_60s_pct is not None:
+            _vel_frac = _velocity_60s_pct / 100.0  # pct → fraction
+            _momentum_shift = math.atan(_vel_frac * 50.0) / (math.pi / 2.0) * 0.15
+            fv_up = max(0.05, min(0.95, fv_up + _momentum_shift))
+
         # Post-fusion 平盘区过滤（v6 — 阈值放宽，让 S5 量能信号在低波动期也能驱动）
         # 原 0.02/0.05 是 v5 为 S1 Lognormal 设计（位移小→价格方向不可信）。
         # 但 S5（量能 60% 权重）不依赖位移而依赖 taker 流方向，原阈值锁死了 S5。
@@ -1268,11 +1283,19 @@ class SignalAggregator:
         pnl_pct = _pnl_provisional
 
 
-        # ====== 0.7 贝叶斯翻转止损 ======
-        # 当对手方向的 edge 超过阈值时，说明模型后验已翻转到对手侧。
-        # 此时继续持仓的期望值 < 当前 bid，应立即退出。
-        # 仅在 T > exit_time_s 时检查（最后 30s 交给时间退出逻辑）。
-        if current_btc and market.start_price > 0 and time_remaining > self.exit_time_s:
+        # ====== 0.7 贝叶斯翻转止损 ======（v7: 已禁用）
+        # 移除原因（2026-05-02 复盘）：
+        #   1) S5 量能信号 BVR 翻转幅度 0.96-1.00 频繁出现，导致 fv_up 秒级摆动
+        #   2) bayesian_flip 用 fv_up 实时计算对手 edge，被 fv_up 噪音放大
+        #   3) 实测：100% 入场后 5-23 秒触发 flip，闪退率 100%
+        # Garfield 引擎根本不做 post-entry signal-flip 退出——只用价格止盈/止损/时间退出。
+        # 我们改用：
+        #   - pre-entry momentum prior 修正（line 690+）让入场决策更稳健
+        #   - 保留 chainlink_stop / reversal_stop / closing_loss_stop / target_hit / time_exit
+        # 通过环境变量 BAYESIAN_FLIP_ENABLED=true 可重新启用（用于 A/B 对比）
+        import os as _os_bay
+        _bayes_enabled = _os_bay.getenv("BAYESIAN_FLIP_ENABLED", "false").lower() == "true"
+        if _bayes_enabled and current_btc and market.start_price > 0 and time_remaining > self.exit_time_s:
             fv_up_now = self._calc_fair_value_up(current_btc, market.start_price, time_remaining, vol)
             if position.direction == "UP":
                 # 持 UP → 检查 DOWN 是否出现正 edge
