@@ -1238,18 +1238,34 @@ class SignalAggregator:
                         exit_reason="closing_loss_stop", edge=0.0
                     )
 
+        # 预先计算 P&L（用于动态 spread gate）
+        _pnl_provisional = (
+            (sell_price - position.avg_price) / position.avg_price
+            if (sell_price > 0 and position.avg_price > 0)
+            else 0.0
+        )
+
+        # 动态 spread gate（v6.1）：盈利时放宽 spread 容忍，避免错失锁利窗口
+        # 复盘（2026-05-02 14min hold trade #2131260）：spread > 12c 阻断了所有
+        # Bellman target_hit，只能靠 chainlink_stop 救场（运气）。
+        # 盈利越多，让一点 spread 给做市商也划算。亏损时不放宽（避免低 bid 加大亏损）。
+        # 例：P&L=0% → max=12c；P&L=10% → max=13.2c；P&L=20% → max=14.4c
+        _spread_factor = max(1.0, 1.0 + _pnl_provisional)
+        _dynamic_max_spread = self.exit_max_spread * _spread_factor
+
         # 无法获取卖价 或 spread 太大 → 持有到结算
-        if sell_price <= 0 or spread > self.exit_max_spread:
+        if sell_price <= 0 or spread > _dynamic_max_spread:
             # 但如果连 sell_price 都没有，Chainlink 止损也无法执行
-            if spread > self.exit_max_spread:
+            if spread > _dynamic_max_spread:
                 logger.debug(
-                    f"退出检查: spread={spread:.3f} > {self.exit_max_spread} "
-                    f"→ 持仓到结算 市场={market.market_id[:20]}"
+                    f"退出检查: spread={spread:.3f} > {_dynamic_max_spread:.3f}"
+                    f"(基线{self.exit_max_spread:.2f}×{_spread_factor:.2f}) "
+                    f"P&L={_pnl_provisional:+.1%} → 持仓到结算 市场={market.market_id[:20]}"
                 )
             return self._hold_signal(market, position, vol, time_remaining)
 
         # P&L 计算（基于 bid，仅在 spread 合理时才有意义）
-        pnl_pct = (sell_price - position.avg_price) / position.avg_price if position.avg_price > 0 else 0
+        pnl_pct = _pnl_provisional
 
 
         # ====== 0.7 贝叶斯翻转止损 ======
