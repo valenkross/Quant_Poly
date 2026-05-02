@@ -95,11 +95,27 @@ class VolumeSignal:
         p_up = 1.0 / (1.0 + math.exp(-self.sigmoid_k * (composite - 0.5)))
         p_up = max(0.05, min(0.95, p_up))
 
-        # 置信度：数据覆盖率 × 信号偏离中性程度
+        # 置信度：数据覆盖率 × 信号强度 × 窗口一致性
         coverage = len(bvr_by_sec) / len(self._WINDOWS)
         # 偏离 0.5 超过 0.10 才算有效信号，超过 0.20 为强信号
         signal_strength = min(1.0, abs(composite - 0.5) / 0.10)
-        confidence = coverage * (0.4 + 0.6 * signal_strength)
+
+        # 窗口一致性检测：5s/15s/60s BVR 互相打架时降低置信度
+        # 复盘（2026-05-02 09:16）：BVR翻转幅度 0.96-1.00 高频出现，
+        # S5 在 5s 卖压主导 + 60s 买压主导矛盾态下输出"满信心 DOWN"，
+        # 导致 100% bayesian_flip 闪退 + 大额 reversal_stop 亏损。
+        # 例：5s=0.15, 60s=0.89 → std≈0.37 → window_agreement≈0.26 → conf 大幅降低
+        bvr_values = list(bvr_by_sec.values())
+        if len(bvr_values) >= 2:
+            bvr_mean = sum(bvr_values) / len(bvr_values)
+            bvr_var = sum((x - bvr_mean) ** 2 for x in bvr_values) / len(bvr_values)
+            bvr_std = math.sqrt(bvr_var)
+            # std=0 → 完全一致 → factor=1.0；std≥0.5 → 极度分歧 → factor=0
+            window_agreement = max(0.0, 1.0 - bvr_std * 2.0)
+        else:
+            window_agreement = 0.5  # 单窗口数据不可靠
+
+        confidence = coverage * (0.4 + 0.6 * signal_strength) * window_agreement
 
         logger.info(
             f"[VolumeSignal] pressure={buy_pressure:.3f} momentum={vol_momentum:+.3f} "

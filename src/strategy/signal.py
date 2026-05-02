@@ -108,6 +108,8 @@ class SignalAggregator:
         self.exit_time_s = exec_cfg.get("exit_time_s", 30)
         # 贝叶斯翻转止损：对手方向 edge 超过此值 → 后验已翻转 → 退出
         self.exit_bayesian_threshold = exec_cfg.get("exit_bayesian_flip_threshold", 0.05)
+        # 入场后最小持仓时长（秒）— 避免 5-10 秒级闪退，给信号验证窗口
+        self.bayesian_flip_min_hold_s = exec_cfg.get("bayesian_flip_min_hold_s", 30)
         # Bellman 超价退出：bid 超过公允价值此幅度时市场溢价收购 → 止盈
         self.bellman_overpriced_margin = exec_cfg.get("bellman_overpriced_margin", 0.06)
         # 临近结算亏损止损：T<90s 且 BTC 方向确认 且亏损超过此值 → 强制FAK（忽略spread）
@@ -1264,12 +1266,17 @@ class SignalAggregator:
                     opp_ask = 1.0 - market_mid_up if market_mid_up else None
                 if opp_ask is not None:
                     edge_opp = (1.0 - fv_up_now) - opp_ask  # DOWN 方向 edge
-                    if edge_opp > self.exit_bayesian_threshold and sell_price >= position.avg_price * 0.15:
+                    # 入场后冷却：30s 内不允许 bayesian_flip，给信号验证时间
+                    import time as _t_bay
+                    _hold_s = _t_bay.time() - position.entry_ts if position.entry_ts > 0 else 999
+                    if (edge_opp > self.exit_bayesian_threshold
+                            and sell_price >= position.avg_price * 0.15
+                            and _hold_s >= self.bayesian_flip_min_hold_s):
                         logger.info(
                             f"贝叶斯翻转止损: 持 UP 但 DOWN edge={edge_opp:.3f} > {self.exit_bayesian_threshold} "
                             f"fv_up={fv_up_now:.3f} opp_ask={opp_ask:.3f} "
                             f"P&L={pnl_pct:.1%} sell@{sell_price:.3f} T={time_remaining:.0f}s "
-                            f"市场={market.market_id[:20]}"
+                            f"hold={_hold_s:.0f}s 市场={market.market_id[:20]}"
                         )
                         return self._sell_signal(
                             market, position, sell_price, vol, time_remaining,
@@ -1283,12 +1290,17 @@ class SignalAggregator:
                     opp_ask = market_mid_up
                 if opp_ask is not None:
                     edge_opp = fv_up_now - opp_ask  # UP 方向 edge
-                    if edge_opp > self.exit_bayesian_threshold and sell_price >= position.avg_price * 0.15:
+                    # 入场后冷却：30s 内不允许 bayesian_flip
+                    import time as _t_bay
+                    _hold_s = _t_bay.time() - position.entry_ts if position.entry_ts > 0 else 999
+                    if (edge_opp > self.exit_bayesian_threshold
+                            and sell_price >= position.avg_price * 0.15
+                            and _hold_s >= self.bayesian_flip_min_hold_s):
                         logger.info(
                             f"贝叶斯翻转止损: 持 DOWN 但 UP edge={edge_opp:.3f} > {self.exit_bayesian_threshold} "
                             f"fv_up={fv_up_now:.3f} opp_ask={opp_ask:.3f} "
                             f"P&L={pnl_pct:.1%} sell@{sell_price:.3f} T={time_remaining:.0f}s "
-                            f"市场={market.market_id[:20]}"
+                            f"hold={_hold_s:.0f}s 市场={market.market_id[:20]}"
                         )
                         return self._sell_signal(
                             market, position, sell_price, vol, time_remaining,
