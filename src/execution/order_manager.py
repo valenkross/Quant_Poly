@@ -1502,6 +1502,22 @@ class OrderManager:
             logger.debug(f"SELL UP bid 深度不足: {available_bid:.1f} 市场={market_id[:20]}")
             return None
 
+        # Inventory 检查：必须持有足够 UP token 份额才能 SELL
+        # 否则 Polymarket 返回 400 "balance: 0"。复盘（2026-05-02 06:23）：
+        # 系统持仓为空时走 SELL UP 路径，下单被拒，污染日志且错过真实 DOWN 入场机会。
+        up_inv = self.client.get_token_balance(up_token)
+        if up_inv < 0:
+            logger.warning(
+                f"SELL UP token 余额查询失败，保守跳过 市场={market_id[:20]}"
+            )
+            return None
+        if int(up_inv) < shares:
+            logger.info(
+                f"SELL UP 跳过: UP token 持仓不足 {up_inv:.1f} < 需要 {shares} 份 "
+                f"市场={market_id[:20]}"
+            )
+            return None
+
         result = await self.client.place_limit_order(
             token_id=up_token,
             side="SELL",

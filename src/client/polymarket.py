@@ -364,6 +364,26 @@ class PolymarketClient:
         eoa = self._client.get_address()
         return self._fetch_proxy_wallet(eoa)
 
+    def get_token_balance(self, token_id: str) -> float:
+        """返回指定 conditional token 的可用余额（份额数）。
+
+        用于 SELL UP 路径下检查 UP token 持仓，避免空仓发 SELL 被 Polymarket 拒
+        （400 "balance: 0"）。CLOB 返回 6 位精度，除以 1e6 得份额数。
+        查询失败返回 -1.0（调用方应保守跳过下单）。
+        """
+        try:
+            params = BalanceAllowanceParams(
+                asset_type=AssetType.CONDITIONAL,
+                token_id=token_id,
+            )
+            resp = self._client.get_balance_allowance(params)
+            bal_raw = resp.get("balance", 0)
+            bal = float(bal_raw) / 1e6 if isinstance(bal_raw, str) else float(bal_raw)
+            return bal
+        except Exception as e:
+            logger.warning(f"token 余额查询失败 token={token_id[:16]}... err={e}")
+            return -1.0
+
     def get_balance(self) -> float:
         """返回 CLOB 可用担保余额（即实际可下单金额）。
 
