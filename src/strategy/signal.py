@@ -1243,6 +1243,67 @@ class SignalAggregator:
                     exit_reason="chainlink_stop", edge=0.0
                 )
 
+        # ====== 0.4: BTC 反转 + 持仓亏损 联合止损（chainlink_stop 兜底）======
+        # 复盘（2026-05-02 14:35 #2132857, -$3.40）：
+        # 持仓 9 分钟，BTC 从 +0.04% → -0.05%（完全反转），但 chainlink_stop 阈值 0.05%-0.15%
+        # 全程没触发。UP token 从 0.70 跌到 0.02 时才被动出场。
+        # 修复: BTC 已进入对手方向 + 持仓亏 5%+ + 持仓 60s+ → 立即止损
+        if (current_btc and market.start_price > 0 and sell_price > 0
+                and position.entry_ts > 0):
+            import time as _t_brl
+            _hold_s_brl = _t_brl.time() - position.entry_ts
+            pos_wants_up_brl = (position.direction == "UP")
+            ex_says_up_brl = (current_btc >= market.start_price)
+            ex_disp_pct_brl = abs(current_btc - market.start_price) / market.start_price * 100
+            pnl_brl = (sell_price - position.avg_price) / position.avg_price if position.avg_price > 0 else 0.0
+
+            if (ex_says_up_brl != pos_wants_up_brl
+                    and ex_disp_pct_brl > 0.02
+                    and pnl_brl < -0.05
+                    and _hold_s_brl > 60):
+                logger.info(
+                    f"BTC反转亏损止损: {position.direction} "
+                    f"BTC偏移={ex_disp_pct_brl:.4f}%(对手方向) "
+                    f"P&L={pnl_brl:.1%} hold={_hold_s_brl:.0f}s "
+                    f"sell@{sell_price:.3f} T={time_remaining:.0f}s "
+                    f"市场={market.market_id[:20]}"
+                )
+                return self._sell_signal(
+                    market, position, sell_price, vol, time_remaining,
+                    exit_reason="btc_reversal_loss_stop", edge=0.0
+                )
+
+        # ====== 0.45: 模型严重反转主动退出 ======
+        # 复盘（2026-05-02 14:42 #2132857）：模型 fv_up 从 0.78 跌到 0.18，
+        # 但持有 UP 头寸的我们没有"模型反转 → 主动退出"机制，错失止损时机。
+        # 修复: 持仓 60s+ 且模型严重反转（fv 反向偏离 > 0.20）→ 立即退出
+        # 与原 bayesian_flip 不同：这里看 fv_up 绝对值（不是对手 edge），更直接
+        if (current_btc and market.start_price > 0 and time_remaining > 60
+                and position.entry_ts > 0):
+            import time as _t_mr
+            _hold_s_mr = _t_mr.time() - position.entry_ts
+            if _hold_s_mr > 60:
+                fv_up_now_mr = self._calc_fair_value_up(
+                    current_btc, market.start_price, time_remaining, vol
+                )
+                # 持 UP 但模型 fv_up < 0.30（极度看跌）→ 退出
+                # 持 DOWN 但模型 fv_up > 0.70（极度看涨）→ 退出
+                model_reversed = (
+                    (position.direction == "UP" and fv_up_now_mr < 0.30) or
+                    (position.direction == "DOWN" and fv_up_now_mr > 0.70)
+                )
+                if model_reversed and sell_price > 0:
+                    logger.info(
+                        f"模型反转止损: {position.direction} "
+                        f"fv_up_now={fv_up_now_mr:.3f}(应该利我但已反转) "
+                        f"hold={_hold_s_mr:.0f}s sell@{sell_price:.3f} "
+                        f"T={time_remaining:.0f}s 市场={market.market_id[:20]}"
+                    )
+                    return self._sell_signal(
+                        market, position, sell_price, vol, time_remaining,
+                        exit_reason="model_reversal_stop", edge=0.0
+                    )
+
         # ====== 0.5: BTC 快速移动预警退出（Chainlink 跳空预防）======
         # Chainlink 偏差触发阈值 0.5%，更新延迟 1-3min。
         # 若 BTC 现货 3min 内已移动 > cl_warn_pct（默认0.35%，逼近触发线），

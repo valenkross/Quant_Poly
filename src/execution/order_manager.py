@@ -696,7 +696,10 @@ class OrderManager:
 
         # 时间充足且非 dry_run → GTC maker 退出（止损类紧急退出直接 FAK，不挂 GTC）
         remaining = getattr(market, 'seconds_remaining', 0)
-        _urgent_exit_reasons = {"bayesian_flip", "chainlink_stop", "reversal_stop"}
+        _urgent_exit_reasons = {
+            "bayesian_flip", "chainlink_stop", "reversal_stop",
+            "btc_reversal_loss_stop", "model_reversal_stop",  # 2026-05-02 新增
+        }
         is_urgent = getattr(signal, 'exit_reason', '') in _urgent_exit_reasons
         if not self.client.dry_run and remaining > self.exit_gtc_fallback_time_s and not is_urgent:
             status = await self._place_exit_gtc(signal, market, position)
@@ -880,7 +883,11 @@ class OrderManager:
         # API 返回 "not enough balance" 后应立即用实际余额重试
         # 同时 OB 数据可能过时（WS 频繁重连），bid 不可靠
         # 止损类退出允许火速甩卖到极低价，目标价类退出维持正常底线
-        _stop_reasons = {"chainlink_stop", "bayesian_flip", "reversal_stop", "time_exit", "closing_loss_stop"}
+        _stop_reasons = {
+            "chainlink_stop", "bayesian_flip", "reversal_stop", "time_exit",
+            "closing_loss_stop",
+            "btc_reversal_loss_stop", "model_reversal_stop",  # 2026-05-02 新增
+        }
         is_stop_exit = signal.exit_reason in _stop_reasons
         is_sell_up = getattr(position, 'entry_side', 'BUY') == "SELL"
 
