@@ -64,6 +64,9 @@ class ArbitrageDetector:
         self.min_profit_pct = arb_cfg.get("min_profit_pct", 0.005)  # 0.5%
         self.max_order_usdc = arb_cfg.get("max_order_usdc", 50.0)
         self.enabled = arb_cfg.get("enabled", True)
+        # 距结算时间下限（秒）：太临近结算时一腿成交另一腿失败 → 单边持仓 → 50% 概率全亏
+        # 历史复盘：30s 阈值在快到期市场亏过钱，安全值至少 120s
+        self.min_seconds_remaining = arb_cfg.get("min_seconds_remaining", 120)
 
     def scan(
         self,
@@ -78,8 +81,8 @@ class ArbitrageDetector:
 
         opportunities = []
         for market in markets:
-            if market.seconds_remaining <= 30:
-                continue  # 太临近结算，执行风险高
+            if market.seconds_remaining <= self.min_seconds_remaining:
+                continue  # 太临近结算，执行风险高（单腿失败 + 结算归零）
 
             opp = self._check_market(market, ob_manager)
             if opp is not None:

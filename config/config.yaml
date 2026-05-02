@@ -191,10 +191,12 @@ risk:
 
 arbitrage:
   enabled: true              # 启用无套利检测
+  log_only: true             # ★ 仅 log 不执行（验证 detector 准确性后再设 false）
   fee_rate: 0.02             # Polymarket 赢方手续费（保守 2%）
   min_profit_usdc: 0.05      # 最小净利润（USDC），低于此不执行（覆盖单腿失败风险）
   min_profit_pct: 0.02       # 最小净利率（2.0%），确保期望值为正
-  max_order_usdc: 50.0       # 单次套利最大金额
+  max_order_usdc: 5.0        # 单次套利最大金额（小额验证阶段，原 50 太激进）
+  min_seconds_remaining: 120 # 距结算 < 120s 不套利（避免一腿成交一腿失败 + 结算归零亏损）
 
 markets:
   btc_5min: true

@@ -751,18 +751,42 @@ class TradingEngine:
                     f"已等待{_elapsed:.0f}s / 超时{_ob_wait_s}s"
                 )
 
-        # ====== 阶段 0：套利扫描（已禁用）======
-        # 套利模块在快到期市场买入便宜 token 但结算归零，导致亏损
-        # 待修复：限制仅在 seconds_remaining > 120s 时执行
-        # if can_trade and current_market:
-        #     arb_opps = self.arb_detector.scan([current_market], self.ob_manager)
-        #     for opp in arb_opps:
-        #         order_size = opp.max_executable
-        #         allowed, allowed_size, reason = self.risk_mgr.check_order(
-        #             opp.market_id, order_size
-        #         )
-        #         if allowed:
-        #             self.order_mgr.execute_arbitrage(opp, current_market, allowed_size)
+        # ====== 阶段 0：套利扫描（v7 — 启用 + log_only 模式验证）======
+        # 修复点（vs v6 禁用前）：
+        #   1) min_seconds_remaining 从 30 → 120s（避免一腿失败 + 结算归零）
+        #   2) max_order_usdc 从 50 → 5（小额验证）
+        #   3) log_only 默认 true（先验证 detector 准确性，后开执行）
+        # 触发条件: ask_up + ask_down < 1.0 - fees - min_profit
+        # 来源: Roan 文章 #5 + Polymarket mint/merge 机制保证 P(YES)+P(NO)=$1
+        _arb_log_only = self.config.get("arbitrage", {}).get("log_only", True)
+        if can_trade and self._active_markets:
+            arb_opps = self.arb_detector.scan(self._active_markets, self.ob_manager)
+            for opp in arb_opps:
+                if _arb_log_only:
+                    logger.info(
+                        f"[ARB-DETECT] {opp.question[:40]} | "
+                        f"Up@{opp.ask_up:.3f} + Down@{opp.ask_down:.3f} = {opp.total_cost:.3f} | "
+                        f"净利={opp.net_profit:+.3f}USDC ({opp.net_profit_pct:.1%}) | "
+                        f"可执行=${opp.max_executable:.2f} | "
+                        f"市场={opp.market_id[:16]} (LOG_ONLY 不执行)"
+                    )
+                else:
+                    order_size = opp.max_executable
+                    allowed, allowed_size, reason = self.risk_mgr.check_order(
+                        opp.market_id, order_size
+                    )
+                    if allowed:
+                        # 找到对应 market 对象（execute_arbitrage 需要）
+                        _arb_market = next(
+                            (m for m in self._active_markets if m.market_id == opp.market_id),
+                            None,
+                        )
+                        if _arb_market:
+                            await self.order_mgr.execute_arbitrage(opp, _arb_market, allowed_size)
+                        else:
+                            logger.warning(f"[ARB] 找不到 market 对象 {opp.market_id[:16]}")
+                    else:
+                        logger.info(f"[ARB] 风控拦截: {reason}")
 
         # VPIN 检查
         all_token_ids = []
