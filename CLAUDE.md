@@ -153,3 +153,42 @@ python -m tests.validate_4_paper          # 纸交易
 python -m tests.validate_5_live_small     # 小额实盘
 python -m tests.validate_6_winrate        # 胜率统计
 ```
+
+## 分层协作模式（Opus 决策 + Sonnet 执行）
+
+### Opus（主会话，决策层）
+- 分析 `logs/trades.csv` / `logs/system.log`，按信号类型/时间段/市场拆解胜率、P&L
+- 识别策略弱点（亏损模式、特征误判、参数失配）
+- **定调整方向**：参数 / 阈值 / 权重 / 过滤逻辑 / 模型结构
+- **审查 subagent 的改动**，确认符合意图
+- 部署到服务器、监控、回收数据，进入下一轮
+
+### Sonnet Subagent（执行层）
+通过 Agent 工具调用，承担机械实施工作：
+- 按精确 diff 描述修改代码
+- 跑单元测试 / `validate_6_winrate`
+- 提交 commit + push
+
+### Subagent Prompt 必须包含的 6 项
+1. 改什么文件、改哪几行
+2. 改之前的逻辑（粘贴当前代码片段）
+3. 改之后的逻辑（精确写出）
+4. 改的原因（一句话，不让它判断）
+5. 验证方式（跑什么测试、看什么日志）
+6. 回报格式（diff + 测试输出）
+
+### 禁区（Subagent 不得自主修改，必须 Opus 亲自操刀）
+- `src/risk/risk_manager.py` — 风控错误会被放大成大额亏损
+- `src/execution/order_manager.py` — 下单逻辑出错直接亏钱
+- `.env` / API 凭证 / 密钥相关
+
+### 适合调用的 Subagent 类型
+| 场景 | Subagent |
+|---|---|
+| 简单参数调整、config 改动 | `general-purpose` |
+| 跨模块非平凡改动（需要"想清楚再做"）| `senior-engineer-p7` |
+| 改完后的代码审查（必走）| `python-reviewer` |
+
+### 验收硬要求
+- 每次改动后必须 dry-run 验证（量化交易 bug 直接亏钱，"build green ≠ 策略正确"）
+- Subagent 不要"判断"策略调整方向 — 它没有完整市场上下文
