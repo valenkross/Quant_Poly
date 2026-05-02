@@ -676,6 +676,41 @@ class OrderManager:
         return True
 
     # ------------------------------------------------------------------
+    # P&L 记账辅助：解析真实成交价（防 limit 兜底导致虚高 P&L）
+    # ------------------------------------------------------------------
+    async def _resolve_fill_price(
+        self,
+        order_id: str,
+        avg_fill_price: float,
+        limit_fallback: float,
+        market_id: str = "",
+    ) -> float:
+        """获取真实成交价。优先级：
+        1. avg_fill_price（如果 order result 已轮询到）
+        2. VWAP from Polymarket /data/trades API（实际成交记录）
+        3. limit_fallback（最后兜底，记 warning，P&L 可能不准）
+
+        Bug 修复（2026-05-02 复盘 #2132927 -\$5.12 误差）：
+        原代码 `avg_fill_price > 0 else limit_price` 在 GTC 被反向冲击后
+        FAK 重定价场景下，记录的是过期的 limit price。导致 P&L 虚高/虚低。
+        """
+        if avg_fill_price > 0:
+            return avg_fill_price
+        if order_id:
+            try:
+                vwap = await self.client.get_trades_vwap(order_id)
+                if vwap > 0:
+                    return vwap
+            except Exception as e:
+                logger.debug(f"get_trades_vwap 失败 order={order_id[:16]}: {e}")
+        logger.warning(
+            f"P&L记账兜底用 limit price={limit_fallback:.3f} "
+            f"（avg_fill_price=0 且 VWAP 查不到，P&L 可能不准）"
+            f"市场={market_id[:20] if market_id else '?'}"
+        )
+        return limit_fallback
+
+    # ------------------------------------------------------------------
     # 主动卖出（提前退出）
     # ------------------------------------------------------------------
     async def place_exit_order(
@@ -778,7 +813,9 @@ class OrderManager:
 
         # 立即全量成交（被 taker 扫单）
         if result.size_matched >= shares:
-            real_price = result.avg_fill_price if result.avg_fill_price > 0 else exit_price
+            real_price = await self._resolve_fill_price(
+                result.order_id, result.avg_fill_price, exit_price, market_id
+            )
             # SELL UP 退出：传 1-buy_up_price 作为 DN 等价退出价，确保 P&L 计算正确
             record_exit_price = (1.0 - real_price) if is_sell_up else real_price
             self.pos_mgr.record_sell(market_id, record_exit_price, signal.exit_reason)
@@ -812,7 +849,9 @@ class OrderManager:
         await self._poll_gtc_fill(state)
 
         if state.size_filled >= state.size_shares:
-            real_price = state.avg_fill_price if state.avg_fill_price > 0 else state.price
+            real_price = await self._resolve_fill_price(
+                state.order_id, state.avg_fill_price, state.price, market_id
+            )
             exit_reason = state.slug or signal.exit_reason  # 从 slug 还原退出原因
             is_sell_up_exit = getattr(state, 'entry_side', 'BUY') == "SELL"
             record_exit_price = (1.0 - real_price) if is_sell_up_exit else real_price
@@ -1100,9 +1139,9 @@ class OrderManager:
             )
 
         if result:
-            # 实际成交价优先用 avg_fill_price（CLOB 价格改善），否则用 limit 兜底
-            real_sell_price = (
-                result.avg_fill_price if result.avg_fill_price > 0 else actual_sell_price
+            # 实际成交价：先 avg_fill_price，再 VWAP API，最后 limit 兜底（防虚高 P&L）
+            real_sell_price = await self._resolve_fill_price(
+                result.order_id, result.avg_fill_price, actual_sell_price, market_id
             )
             # FAK 部分成交：传入实际成交份额，剩余份额留仓等待结算
             actual_matched = result.size_matched if result.size_matched > 0 else None
@@ -1173,7 +1212,9 @@ class OrderManager:
             logger.warning(f"买回UP失败，持仓到结算 市场={market_id[:20]}")
             return False
 
-        real_buy_price = result.avg_fill_price if result.avg_fill_price > 0 else actual_buy_price
+        real_buy_price = await self._resolve_fill_price(
+            result.order_id, result.avg_fill_price, actual_buy_price, market_id
+        )
         # P&L：record_sell 使用等价 DN 退出价 = 1 - buy_up_price
         dn_equiv_exit = 1.0 - real_buy_price
         self.pos_mgr.record_sell(
