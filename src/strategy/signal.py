@@ -410,14 +410,24 @@ class SignalAggregator:
         self, edge: float, entry_price: float, balance: float, confidence: float = 1.0
     ) -> float:
         """
-        简化 Kelly: f* = (edge / entry_price) × kelly_fraction × confidence
+        二元市场 Kelly: f* = edge / (1 - entry_price) × kelly_fraction × confidence
+
+        推导：付 ask=entry_price 买入，赢得 $1（净赚 1-ask），输则全亏 ask
+          - 赔率 b = (1-ask)/ask
+          - p×b - q = (fv - ask) / ask = edge/ask  → 不直接是 Kelly 比例
+          - 完整 Kelly: f* = (p×b - q)/b = (p - ask)/(1 - ask) = edge/(1-ask)
+
+        Bug 修复（2026-05-02）：原公式 edge/entry_price 数学错误，
+        导致低价入场（ask<0.5）超仓 2.3×、高价入场（ask>0.5）欠仓 2.3×。
+        被 max_position_usdc=\$5 上限部分掩盖，但仓位放宽后会真亏钱。
+
         - edge 大 → 仓位大
-        - entry_price 高 → 风险大 → 仓位小
+        - entry_price 高（接近 1）→ (1-ask) 小 → 单位 edge 杠杆大 → 仓位放大
         - confidence 低 → 仓位小
         """
         if edge <= 0 or entry_price <= 0 or entry_price >= 1.0:
             return 0.0
-        kelly_pct = (edge / entry_price) * self.kelly_fraction * confidence
+        kelly_pct = (edge / (1.0 - entry_price)) * self.kelly_fraction * confidence
         size = balance * kelly_pct
         return max(0.0, min(size, self.max_order_usdc))
 
