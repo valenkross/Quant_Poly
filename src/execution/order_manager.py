@@ -888,7 +888,13 @@ class OrderManager:
             # SELL UP 空头退出：买回 UP token（平空）
             return await self._place_exit_fak_buy_up(signal, market, position, is_stop_exit)
 
-        min_acceptable = 0.02 if is_stop_exit else max(position.avg_price * 0.30, 0.05)
+        # Fix B (2026-05-02 复盘 #2132230)：SOFT exit 提高 min_acceptable
+        # 之前 soft exit 底线 = avg_price × 0.30 太低（如 0.69 entry → 底线 0.207）
+        # 导致 revert_exit 触发后 GTC 回退 FAK 时被市场扫到 0.23（接近 0.207 底线）
+        # 实际损失 -$3.22，但留住的话本可结算 WIN +$2.20（净差 $5.42）
+        # 收紧到 ×0.50 = 0.345：avoid grinding 进入大亏区域
+        # HARD exit (chainlink/bayesian/reversal/closing_loss/time_exit) 仍用 0.02 不变
+        min_acceptable = 0.02 if is_stop_exit else max(position.avg_price * 0.50, 0.05)
         result = None
         actual_sell_price = sell_price
         # ★ Fix: 以 98.5% 记录份额作为初始卖出量

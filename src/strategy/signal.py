@@ -1153,6 +1153,34 @@ class SignalAggregator:
             if book.spread is not None:
                 spread = book.spread
 
+        # Fix C (2026-05-02 复盘 #2132230)：持仓 DIAG（每 30s 打印一次）
+        # 之前 DIAG 只对'当前窗口市场'打印，导致持仓中段（中长持仓）状态完全黑盒
+        # 复盘 -$3.22 单时无法看到 DOWN 价格在 9 分钟里的演变路径
+        try:
+            import time as _diag_time
+            _diag_now_pos = int(_diag_time.time())
+            if not hasattr(self, '_pos_diag_ts'):
+                self._pos_diag_ts = {}
+            _last_pos_diag = self._pos_diag_ts.get(market.market_id, 0)
+            if _diag_now_pos - _last_pos_diag >= 30:  # 30 秒一次
+                self._pos_diag_ts[market.market_id] = _diag_now_pos
+                _pnl_diag = (
+                    (sell_price - position.avg_price) / position.avg_price * 100
+                    if (sell_price > 0 and position.avg_price > 0) else 0.0
+                )
+                _disp_diag = (
+                    (current_btc - market.start_price) / market.start_price * 100
+                    if (current_btc and market.start_price > 0) else 0.0
+                )
+                logger.info(
+                    f"[POS-DIAG] {position.direction} {market.market_id[:16]} "
+                    f"avg={position.avg_price:.3f} bid={sell_price:.3f} "
+                    f"P&L={_pnl_diag:+.1f}% spread={spread:.3f} "
+                    f"T={time_remaining:.0f}s BTC_disp={_disp_diag:+.4f}%"
+                )
+        except Exception as _e_diag:
+            logger.debug(f"POS-DIAG 异常: {_e_diag}")
+
         # ====== 0. 交易所价格止损（最高优先级，不受 spread 限制）======
         # Polymarket 结算源是 Chainlink Data Streams（亚秒更新），而非链上聚合器（每 ~27s 才更新）。
         # 两者最大可差 $100+（聚合器在 0.5% 阈值内不更新）。
@@ -1431,9 +1459,10 @@ class SignalAggregator:
         # 说明方向不再明确，应提前离场避免结算在边界
         #
         # v3.3 改进：bid 太低时不卖，持仓赌结算更优。
-        # 例: 买@0.49, bid=0.06 → 卖出回收 $0.72，亏 $5.14
-        #     持仓赌结算 → 50% 赢 $6.09, 50% 亏 $5.86 → 期望 +$0.12
-        # 只有 bid > avg_price × 0.40 时卖出才有意义（回收至少 40% 成本）
+        # v7.1（2026-05-02 复盘 #2132230, -$3.22 单）新增 EV 检查：
+        #   原逻辑触发条件 btc_disp_pct < 0.10% 包含了"BTC 完全没动" 的真 50/50 区域。
+        #   该区域下持仓 EV ≈ 0.50（半赢 $1 半输 $0），卖出 EV = sell_price - slippage。
+        #   如果 sell_price ≈ 0.49 < 0.50，强制卖出反而比持仓 EV 更差，应取消退出。
         if time_remaining <= 90 and current_btc and market.start_price > 0 and sell_price > 0:
             btc_disp_pct = abs(current_btc - market.start_price) / market.start_price * 100
             pos_direction = 1 if position.direction == "UP" else -1
@@ -1442,11 +1471,33 @@ class SignalAggregator:
             # 阈值 0.10%（≈$74）：低于此视为 BTC 回归开盘价，方向信号无效
             if btc_direction != pos_direction and btc_disp_pct < 0.10:
                 min_sell = position.avg_price * 0.40
-                if sell_price >= min_sell:
+
+                # Fix A: EV 检查 — 持仓 EV vs 卖出 EV
+                # btc_disp_pct < 0.05%: 极平区，假设 50/50 → hold_ev ≈ 0.50
+                # 0.05% < disp < 0.10%: 用 fair_value 估算 hold_ev
+                if btc_disp_pct < 0.05:
+                    hold_ev = 0.50  # 真 50/50：半赢 $1 半输 $0
+                else:
+                    fv_up_now = self._calc_fair_value_up(
+                        current_btc, market.start_price, time_remaining, vol
+                    )
+                    hold_ev = fv_up_now if position.direction == "UP" else (1.0 - fv_up_now)
+                # 卖出 EV：保守扣 5% 预期滑点
+                sell_ev = sell_price * 0.95
+                ev_advantage_required = 1.02  # 卖出至少要比持仓好 2%
+
+                if sell_ev < hold_ev * ev_advantage_required:
+                    logger.info(
+                        f"方向回归 EV 检查取消退出: {position.direction} "
+                        f"sell_ev={sell_ev:.3f} < hold_ev={hold_ev:.3f}×{ev_advantage_required} "
+                        f"BTC偏移={btc_disp_pct:.4f}% T={time_remaining:.0f}s "
+                        f"→ 持仓赌结算 市场={market.market_id[:20]}"
+                    )
+                elif sell_price >= min_sell:
                     logger.info(
                         f"方向回归退出: {position.direction} BTC偏移={btc_disp_pct:.4f}% "
-                        f"方向反转 sell@{sell_price:.3f} T={time_remaining:.0f}s "
-                        f"市场={market.market_id[:20]}"
+                        f"方向反转 sell@{sell_price:.3f} hold_ev={hold_ev:.3f} sell_ev={sell_ev:.3f} "
+                        f"T={time_remaining:.0f}s 市场={market.market_id[:20]}"
                     )
                     return self._sell_signal(
                         market, position, sell_price, vol, time_remaining,
