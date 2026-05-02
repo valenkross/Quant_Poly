@@ -31,12 +31,13 @@ strategy:
     min_btc_move_pct: 0.02          # BTC 最近 30s 最小变动%（v5: 从0.03降到0.02，约$15，更早响应）
     momentum_confirm_weight: 0.3    # 动量确认权重（信心调整系数）
 
-  # v4 多策略融合权重（Lognormal + Markov-MC + 多信号组合）
+  # 简化版融合权重（Tier 2: S1 锚 + S5 主导，S3/S4 停用）
+  # 决策依据: 33% 胜率历史显示 S3/S4 并未提供边际，砍掉减少噪音
   fusion:
-    w_lognormal: 0.25       # S1 Lognormal FV 权重（始终可用，作为锚）
-    w_markov: 0.25          # S3 Markov-MC 路径模拟权重（数据不足时自动降权）
-    w_combiner: 0.20        # S4 多弱信号组合引擎权重（数据不足时自动降权）
-    w_volume: 0.30          # S5 量能方向策略权重（核心信号，数据不足时自动降权）
+    w_lognormal: 0.40       # S1 Lognormal FV 权重（锚点，始终可用）
+    w_markov: 0.0           # S3 已停用（与 S1 高度相关，权重置零）
+    w_combiner: 0.0         # S4 已停用（6 特征本质都是动量变体，与 S5 重叠）
+    w_volume: 0.60          # S5 量能方向（主导信号，taker 流领先价格）
 
   # S5 量能方向策略参数
   volume_signal:
