@@ -703,12 +703,15 @@ class OrderManager:
                     return vwap
             except Exception as e:
                 logger.debug(f"get_trades_vwap 失败 order={order_id[:16]}: {e}")
-        logger.warning(
-            f"P&L记账兜底用 limit price={limit_fallback:.3f} "
-            f"（avg_fill_price=0 且 VWAP 查不到，P&L 可能不准）"
-            f"市场={market_id[:20] if market_id else '?'}"
+        # Phase 2 fix: 既无 avg_fill 也无 VWAP → 实际很可能没成交（CLOB 'matched' 假象）
+        # 返回 -1 让调用方知道"不要 record_sell"，避免虚假成交污染 P&L 统计。
+        # 复盘 #2132927: 系统记录 SELL DOWN 12.8 @ 0.75 但 Polymarket 实际无成交。
+        logger.error(
+            f"⚠️ FILL_VERIFY_FAIL: order={order_id[:16] if order_id else '?'} "
+            f"既无 avg_fill_price 也无 VWAP，limit={limit_fallback:.3f} 不可信。"
+            f"调用方应跳过 record_sell。市场={market_id[:20] if market_id else '?'}"
         )
-        return limit_fallback
+        return -1.0
 
     # ------------------------------------------------------------------
     # 主动卖出（提前退出）
@@ -816,6 +819,15 @@ class OrderManager:
             real_price = await self._resolve_fill_price(
                 result.order_id, result.avg_fill_price, exit_price, market_id
             )
+            # Phase 2: 虚假成交检测（real_price < 0）→ 不 record_sell，让位置保持 LIVE
+            if real_price < 0:
+                logger.error(
+                    f"虚假成交检测：跳过 record_sell，位置保持 LIVE "
+                    f"市场={market_id[:20]}"
+                )
+                state.status = "LIVE"
+                self._exit_gtc[market_id] = state
+                return "live"
             # SELL UP 退出：传 1-buy_up_price 作为 DN 等价退出价，确保 P&L 计算正确
             record_exit_price = (1.0 - real_price) if is_sell_up else real_price
             self.pos_mgr.record_sell(market_id, record_exit_price, signal.exit_reason)
@@ -852,6 +864,15 @@ class OrderManager:
             real_price = await self._resolve_fill_price(
                 state.order_id, state.avg_fill_price, state.price, market_id
             )
+            # Phase 2: 虚假成交检测 → 不 record_sell，让 GTC state 继续 poll 等真实成交
+            if real_price < 0:
+                logger.error(
+                    f"虚假成交检测（polled）：跳过 record_sell，state 保持 LIVE 等下轮 "
+                    f"市场={market_id[:20]}"
+                )
+                # state.size_filled 已被 _poll_gtc_fill 错误更新，重置避免下轮再触发
+                state.size_filled = 0
+                return False
             exit_reason = state.slug or signal.exit_reason  # 从 slug 还原退出原因
             is_sell_up_exit = getattr(state, 'entry_side', 'BUY') == "SELL"
             record_exit_price = (1.0 - real_price) if is_sell_up_exit else real_price
@@ -1143,6 +1164,13 @@ class OrderManager:
             real_sell_price = await self._resolve_fill_price(
                 result.order_id, result.avg_fill_price, actual_sell_price, market_id
             )
+            # Phase 2: 虚假成交检测 → 不 record_sell，position 保留待真实成交或结算
+            if real_sell_price < 0:
+                logger.error(
+                    f"FAK 虚假成交检测：跳过 record_sell，position 保留 "
+                    f"市场={market_id[:20]}"
+                )
+                return False
             # FAK 部分成交：传入实际成交份额，剩余份额留仓等待结算
             actual_matched = result.size_matched if result.size_matched > 0 else None
             self.pos_mgr.record_sell(
@@ -1215,6 +1243,12 @@ class OrderManager:
         real_buy_price = await self._resolve_fill_price(
             result.order_id, result.avg_fill_price, actual_buy_price, market_id
         )
+        # Phase 2: 虚假成交检测（买回 UP 路径）→ 跳过 record_sell
+        if real_buy_price < 0:
+            logger.error(
+                f"SELL UP 买回虚假成交检测：跳过 record_sell 市场={market_id[:20]}"
+            )
+            return False
         # P&L：record_sell 使用等价 DN 退出价 = 1 - buy_up_price
         dn_equiv_exit = 1.0 - real_buy_price
         self.pos_mgr.record_sell(
@@ -1252,13 +1286,18 @@ class OrderManager:
 
         if residual_value < MIN_ORDER_USDC:
             # 残余价值过小，CLOB 会拒绝，直接强制清零（接受微小财务损失）
+            # Phase 1 fix (2026-05-02 复盘 #2132927)：原代码用 last_sell_price 记账
+            # 导致虚增 P&L（残余从未真实卖出，但记录为"以 limit 价格成功卖出"）。
+            # 改为用 0 记账：保守反映"残余作废"。Trade-off: 若残余实际 settle=\$1 (WIN)，
+            # 我们误记为全损。但残余 < \$2.5，单次最大误差 \$2.5；累积统计上更准确。
             logger.warning(
                 f"[扫尾] 残余 {residual:.4f}份 价值≈{residual_value:.3f}USDC < {MIN_ORDER_USDC} "
-                f"无法上CLOB，强制清零 市场={market_id[:20]}"
+                f"无法上CLOB，按 0 强制清零（last_sell={last_sell_price:.3f} 不再用于记账）"
+                f" 市场={market_id[:20]}"
             )
             self.pos_mgr.record_sell(
                 market_id=market_id,
-                sell_price=last_sell_price,
+                sell_price=0.0,  # 保守记账：未真实卖出 → 视为零回收
                 exit_reason=f"{exit_reason}_sweep_force",
             )
             return
