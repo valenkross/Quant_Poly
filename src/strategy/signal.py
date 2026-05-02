@@ -782,9 +782,11 @@ class SignalAggregator:
         _diag_now = int(_diag_time.time())
         if not hasattr(self, '_last_diag_ts') or _diag_now - self._last_diag_ts >= 10:
             self._last_diag_ts = _diag_now
+            _s5_p_up_str = f"{fv_volume:.3f}" if fv_volume is not None else "N/A"
             logger.info(
                 f"[DIAG] phase={phase} T={time_remaining:.0f}s "
                 f"fv_up={fv_up:.3f} mid={market_mid_up:.3f} "
+                f"s5_p_up={_s5_p_up_str} s5_conf={volume_conf:.2f} "
                 f"ask_up={ask_up:.3f} ask_dn={ask_down:.3f} "
                 f"edge_up={edge_up:.4f} edge_dn={edge_down:.4f} abs={abs_edge:.4f} "
                 f"min_edge={effective_min_edge:.4f}(bellman×{_bellman_entry_mult:.2f}) "
