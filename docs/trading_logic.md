@@ -88,7 +88,8 @@ vol_momentum = BVR_5s - BVR_60s
 composite = buy_pressure + 0.30 × vol_momentum   [clip 0~1]
 P(Up) = sigmoid(8 × (composite - 0.5))            [0.05~0.95]
 
-confidence = coverage × (0.4 + 0.6 × signal_strength)
+confidence = coverage × (0.4 + 0.6 × signal_strength)   ∈ [0, 1]
+  coverage = 有效窗口数 / 3
   signal_strength = min(1.0, |composite - 0.5| / 0.10)
 ```
 
@@ -109,16 +110,19 @@ confidence = coverage × (0.4 + 0.6 × signal_strength)
 ### 置信度计算 `_compute_confidence()`（纯价格质量指标）
 
 ```
-初始 conf = 0.65
+初始 conf = 1.0
 
-Step1: 价格静止惩罚    btc_30s_change < 0.1%        → ×0.75
-Step2: 多时间窗口反对  ≥3个窗口方向与信号相反        → ×0.45
-                        ≥2个窗口方向与信号相反        → ×0.65
-Step3: 假反弹惩罚      5s反方向 但 60s同向           → ×0.40
-Step4: 高波动奖励      σ > 0.5%                      → ×1.15
-Step5: OBI奖励         |obi| > 0.3 且与方向一致      → ×1.10
+Step1: 价格静止惩罚    has_recent_move=False（5s/15s/30s 均无显著移动）  → ×0.75
+Step2: 多窗口趋势确认  trend_confirm ≥ 3                                  → ×1.3
+                        trend_confirm ≥ 2 且 trend_oppose == 0             → ×1.15
+                        trend_oppose ≥ 3                                   → ×0.45
+                        trend_oppose ≥ 2                                   → ×0.65
+                        （窗口集合：5s/15s/30s/60s，单窗口阈值 |chg| > 0.005%）
+Step3: 假反弹惩罚      60s 大幅变动反方向 + 5s 微弱同向反弹（<30%力度）   → ×0.40
+Step4: OBI 确认        OBI 方向与 edge_direction 一致                     → ×1.10
+Step5: Tick 失衡确认   tick_imbalance(15s) 方向与 edge_direction 一致     → ×1.10
 
-→ clip(0.05, 0.98)
+→ clip(0.3, 1.5)
 → 与 min_confidence(0.60) 比较，低于则不入场
 ```
 
@@ -132,8 +136,11 @@ Step5: OBI奖励         |obi| > 0.3 且与方向一致      → ×1.10
 trend_slope = btc_feed.trend_slope_pct(30s)   ← 量能加权WLS回归
 
 逆势条件:
-  UP   且 slope < -0.2%   → required_edge = min_edge × counter_trend_edge_mult(2.0)
-  DOWN 且 slope > +0.2%   → required_edge = min_edge × counter_trend_edge_mult(2.0)
+  UP   且 slope < -0.2%   → required_edge = effective_min_edge × counter_trend_edge_mult(1.8)
+  DOWN 且 slope > +0.2%   → required_edge = effective_min_edge × counter_trend_edge_mult(1.8)
+
+注: effective_min_edge = base_min_edge × time_edge_mult × session_edge_mult × bellman_entry_mult
+    （已叠加时间衰减、时段权重、Bellman 熵增等修正，不是裸的 min_edge）
 ```
 
 > 注意：S5集成后趋势过滤改为纯价格斜率，不再使用 BVR 做量能确认（避免双重计数）。
@@ -162,7 +169,7 @@ trend_slope = btc_feed.trend_slope_pct(30s)   ← 量能加权WLS回归
 | 6 | 已结算市场 | `pos_mgr.is_settled()` |
 | 7 | GTC已挂单 | 由lifecycle管理，不重复下单 |
 | 8 | FAK/GTC冷却 | 同市场60s内不重复触发 |
-| 9 | OB重定价保护 | `\|fv - mid\| ≥ 0.25` 时禁用force_fak |
+| 9 | OB重定价保护 | `\|fv - mid\| ≥ 0.25` 时禁用 force_fak（不跳过入场，强制走 GTC 等待 OB 稳定）|
 | 10 | **流动性截止门（方案A）** | T < 60s 跳过；强信号（edge≥0.30 且 conf≥0.90）放宽至 T < 45s |
 | 11 | **lag反向二次门（P0）** | BTC_30s变化>0.02% 且市场中价反对入场方向 → 拦截 |
 | 12 | **风控 `check_order()`** | 三层防御（见下） |
@@ -220,7 +227,7 @@ refresh_orders()
 
 ## 三、结算
 
-`PositionManager.check_settlement()` 每轮检查：
+`PositionManager` 每轮检查持仓结算：
 
 1. Chainlink 报价确认结果 → 判定 WIN / LOSS
 2. `risk_mgr.record_win()` / `record_loss()` — 更新连续亏损计数
@@ -252,12 +259,16 @@ Polymarket OB WS
 | 参数 | 默认值 | 说明 |
 |---|---|---|
 | `min_confidence` | 0.60 | 入场最低置信度 |
-| `counter_trend_edge_mult` | 2.0 | 逆势边际乘数 |
+| `counter_trend_edge_mult` | 1.8 | 逆势边际乘数 |
 | `max_entry_price` | 0.72 | 最高入场价（UP方向）|
 | `min_entry_remaining_s` | 60 | 普通信号流动性截止 |
 | `min_entry_remaining_s_strong` | 45 | 强信号流动性截止 |
-| `vpin_kill_threshold` | 0.60 | VPIN熔断阈值 |
-| `max_daily_losses` | 4 | 日内最大亏损笔数 |
+| `vpin_kill_threshold` | 0.95 | VPIN熔断阈值（5min 市场天然 VPIN 高，已放宽）|
+| `max_daily_losses` | 8 | 日内最大亏损笔数（原 4 → 8）|
+| `kelly_fraction` | 0.15 | Kelly 系数（1/6.7 Kelly，更保守）|
+| `max_markets` | 1 | 同时参与最大市场数（仅当前窗口 1 个）|
+| `max_position_usdc` | 5.0 | 单市场最大敞口（小额验证阶段）|
+| `low_price_min_confidence` | 0.85 | 低价入场所需更高置信度 |
 | `fak_cooldown_s` | 60 | FAK/GTC下单冷却 |
 | `entry_rest_max_ask_divergence` | 0.05 | REST校验最大偏差 |
 | `w_volume` | 0.30 | S5量能信号融合权重 |
