@@ -694,18 +694,44 @@ class OrderManager:
         原代码 `avg_fill_price > 0 else limit_price` 在 GTC 被反向冲击后
         FAK 重定价场景下，记录的是过期的 limit price。导致 P&L 虚高/虚低。
         """
-        if avg_fill_price > 0:
-            return avg_fill_price
+        # Phase 3 (2026-05-03 复盘 #2136382): 强制 VWAP 二次验证
+        # 原 Phase 2 仅在 avg_fill_price=0 时查 VWAP。但 Polymarket CLOB 会撒谎：
+        # 返回 avg_fill_price=0.52 size_matched=11.23（伪装成功），但 /data/trades 无记录
+        # → Phase 2 信任正值漏检，导致虚假 SELL 记入 trades.csv
+        # 修复：每次都查 VWAP，与 avg_fill_price 交叉验证
+        vwap = 0.0
         if order_id:
             try:
                 vwap = await self.client.get_trades_vwap(order_id)
-                if vwap > 0:
-                    return vwap
             except Exception as e:
                 logger.debug(f"get_trades_vwap 失败 order={order_id[:16]}: {e}")
-        # Phase 2 fix: 既无 avg_fill 也无 VWAP → 实际很可能没成交（CLOB 'matched' 假象）
-        # 返回 -1 让调用方知道"不要 record_sell"，避免虚假成交污染 P&L 统计。
-        # 复盘 #2132927: 系统记录 SELL DOWN 12.8 @ 0.75 但 Polymarket 实际无成交。
+
+        # 情况 1: avg_fill 和 VWAP 都有 → 一致性检查
+        if avg_fill_price > 0 and vwap > 0:
+            diff_ratio = abs(vwap - avg_fill_price) / avg_fill_price
+            if diff_ratio > 0.10:
+                logger.warning(
+                    f"FILL_PRICE_DIVERGENCE: avg_fill={avg_fill_price:.3f} vs "
+                    f"VWAP={vwap:.3f} 差 {diff_ratio*100:.1f}% > 10% → 信 VWAP "
+                    f"市场={market_id[:20] if market_id else '?'}"
+                )
+                return vwap
+            return avg_fill_price  # 一致，可信
+
+        # 情况 2: ★ 关键 — CLOB 报有 avg_fill 但 VWAP 无记录（撒谎）
+        if avg_fill_price > 0 and vwap == 0:
+            logger.error(
+                f"⚠️ FILL_LIE: order={order_id[:16] if order_id else '?'} "
+                f"CLOB 报 avg_fill={avg_fill_price:.3f} 但 VWAP=0（链上无真实交易）。"
+                f"视为虚假成交，跳过 record_sell。市场={market_id[:20] if market_id else '?'}"
+            )
+            return -1.0
+
+        # 情况 3: avg_fill 无 但 VWAP 有 → 用 VWAP
+        if avg_fill_price <= 0 and vwap > 0:
+            return vwap
+
+        # 情况 4: 双源都无 → 保留 Phase 2 原行为（虚假成交，跳过 record_sell）
         logger.error(
             f"⚠️ FILL_VERIFY_FAIL: order={order_id[:16] if order_id else '?'} "
             f"既无 avg_fill_price 也无 VWAP，limit={limit_fallback:.3f} 不可信。"

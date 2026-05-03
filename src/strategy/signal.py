@@ -1546,31 +1546,56 @@ class SignalAggregator:
             if btc_direction != pos_direction and btc_disp_pct < 0.10:
                 min_sell = position.avg_price * 0.40
 
-                # Fix A: EV 检查 — 持仓 EV vs 卖出 EV
-                # btc_disp_pct < 0.05%: 极平区，假设 50/50 → hold_ev ≈ 0.50
-                # 0.05% < disp < 0.10%: 用 fair_value 估算 hold_ev
-                if btc_disp_pct < 0.05:
-                    hold_ev = 0.50  # 真 50/50：半赢 $1 半输 $0
-                else:
-                    fv_up_now = self._calc_fair_value_up(
-                        current_btc, market.start_price, time_remaining, vol
-                    )
-                    hold_ev = fv_up_now if position.direction == "UP" else (1.0 - fv_up_now)
-                # 卖出 EV：保守扣 5% 预期滑点
-                sell_ev = sell_price * 0.95
-                ev_advantage_required = 1.02  # 卖出至少要比持仓好 2%
+                # Fix A v2 (2026-05-03 复盘 #2136382 -$4.80 全损):
+                # 原 v1: BTC 没动 → 假设 50/50 → hold_ev = 0.50 → 不卖
+                # 但 informed flow 场景下 bid 已跌到 0.05，market 知道我们 95% 输
+                # 50/50 假设错得离谱，让系统死扛到结算 = 全损
+                #
+                # v2: 优先看 market 隐含概率（sell_price ≈ bid ≈ market 给我方赢的概率）
+                # market_implied < 0.20 → market 几乎确定我方输 → 立即止损（不死扛）
+                # market_implied >= 0.20 → 仍模糊，沿用 EV 检查
 
-                if sell_ev < hold_ev * ev_advantage_required:
+                market_implied = sell_price  # bid 作为 market 隐含概率
+                MARKET_LOSS_THRESHOLD = 0.20
+
+                # 决定是否取消退出（让 position 继续持有）
+                cancel_exit = False
+                ev_log_str = ""
+
+                if market_implied < MARKET_LOSS_THRESHOLD:
+                    # 极端低：market 已定价我方输 → 不取消，让 sell_price 检查决定是否退出
+                    cancel_exit = False
+                    ev_log_str = f"market_implied={market_implied:.3f}<{MARKET_LOSS_THRESHOLD} 强制止损"
+                else:
+                    # 仍模糊：用原 EV 检查
+                    if btc_disp_pct < 0.05:
+                        hold_ev = 0.50
+                    else:
+                        fv_up_now = self._calc_fair_value_up(
+                            current_btc, market.start_price, time_remaining, vol
+                        )
+                        hold_ev = fv_up_now if position.direction == "UP" else (1.0 - fv_up_now)
+                    sell_ev = sell_price * 0.95  # 5% 滑点
+                    ev_required = 1.02
+
+                    if sell_ev < hold_ev * ev_required:
+                        cancel_exit = True
+                        ev_log_str = (
+                            f"sell_ev={sell_ev:.3f}<hold_ev={hold_ev:.3f}×{ev_required} "
+                            f"market_implied={market_implied:.3f}"
+                        )
+
+                # 执行决策
+                if cancel_exit:
                     logger.info(
-                        f"方向回归 EV 检查取消退出: {position.direction} "
-                        f"sell_ev={sell_ev:.3f} < hold_ev={hold_ev:.3f}×{ev_advantage_required} "
+                        f"方向回归 EV 取消退出: {position.direction} {ev_log_str} "
                         f"BTC偏移={btc_disp_pct:.4f}% T={time_remaining:.0f}s "
                         f"→ 持仓赌结算 市场={market.market_id[:20]}"
                     )
                 elif sell_price >= min_sell:
                     logger.info(
-                        f"方向回归退出: {position.direction} BTC偏移={btc_disp_pct:.4f}% "
-                        f"方向反转 sell@{sell_price:.3f} hold_ev={hold_ev:.3f} sell_ev={sell_ev:.3f} "
+                        f"方向回归退出: {position.direction} {ev_log_str} "
+                        f"sell@{sell_price:.3f} BTC偏移={btc_disp_pct:.4f}% "
                         f"T={time_remaining:.0f}s 市场={market.market_id[:20]}"
                     )
                     return self._sell_signal(
@@ -1581,7 +1606,7 @@ class SignalAggregator:
                     logger.info(
                         f"方向回归但 bid 太低: {position.direction} "
                         f"sell@{sell_price:.3f} < 底线{min_sell:.3f} "
-                        f"→ 持仓赌结算 T={time_remaining:.0f}s "
+                        f"({ev_log_str}) → 持仓赌结算 T={time_remaining:.0f}s "
                         f"市场={market.market_id[:20]}"
                     )
 
