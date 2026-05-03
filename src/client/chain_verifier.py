@@ -287,16 +287,42 @@ class ChainVerifier:
                         })
             return {"tx_processed": tx_processed, "tx_failed": tx_failed, "our_logs": our_logs}
 
-        try:
-            scan = await asyncio.to_thread(_scan_receipts)
-        except Exception as e:
-            logger.error(f"[ChainVerifier] verify_by_tx_hashes 异常: {e}")
-            return None
+        # Race condition 修复（2026-05-03 复盘 #2138443）：
+        # CLOB 返回 transactionsHashes 时 receipt 可能尚未完整索引（Alchemy/RPC 缓存 ~1-3s）
+        # 实测：08:20:45 production 调用返回 0 logs，30 分钟后再查返回 2 logs。
+        # 解决：retry 最多 3 次，每次间隔 1.5s（覆盖 RPC 索引追赶窗口）
+        scan = None
+        max_retries = 3
+        for attempt in range(max_retries):
+            try:
+                scan = await asyncio.to_thread(_scan_receipts)
+            except Exception as e:
+                logger.error(f"[ChainVerifier] verify_by_tx_hashes 异常 (attempt {attempt+1}): {e}")
+                if attempt < max_retries - 1:
+                    await asyncio.sleep(1.5)
+                    continue
+                return None
+            if scan["our_logs"]:
+                if attempt > 0:
+                    logger.info(
+                        f"[ChainVerifier] receipt retry 成功 attempt={attempt+1} "
+                        f"找到 {len(scan['our_logs'])} 个我方 OrderFilled"
+                    )
+                break
+            # 空查：可能 receipt 索引延迟，重试
+            if attempt < max_retries - 1:
+                logger.debug(
+                    f"[ChainVerifier] receipt 空查 attempt={attempt+1}/{max_retries} "
+                    f"tx={tx_hashes[0][:16] if tx_hashes else '?'}，1.5s 后重试"
+                )
+                await asyncio.sleep(1.5)
 
+        if scan is None:
+            return None
         our_logs = scan["our_logs"]
         if not our_logs:
             logger.warning(
-                f"[ChainVerifier] tx receipt 无我方 OrderFilled: "
+                f"[ChainVerifier] tx receipt 无我方 OrderFilled (已 retry {max_retries} 次): "
                 f"tx_count={len(tx_hashes)} processed={scan['tx_processed']} "
                 f"failed={scan['tx_failed']} proxy={proxy_wallet[:10]}.. "
                 f"→ 视为 CLOB 撒谎（虚假成交）"
