@@ -148,16 +148,6 @@ class TradingEngine:
         # 防止交易循环每 4s 对同一市场重复触发 FAK（FAK 模式无挂单 guard）
         self._last_fak_attempt: dict[str, float] = {}
 
-    def _token_to_market_id(self, token_id: str) -> str:
-        """OB recorder 用的反查：token_id → market_id（找不到返回空字符串）。"""
-        try:
-            for mid, m in self.scanner._markets.items():
-                if m.token_id_up == token_id or m.token_id_down == token_id:
-                    return mid
-        except Exception:
-            pass
-        return ""
-
         # OB等待追踪：market_id → 首次发现无OB的时间戳（用于超时判断）
         self._ob_no_data_since: dict[str, float] = {}
 
@@ -169,6 +159,16 @@ class TradingEngine:
             self._state = STATE_TRADING  # 纸交易直接进入交易状态
         else:
             self._state = STATE_OBSERVING  # 实盘默认观察模式，需手动启动
+
+    def _token_to_market_id(self, token_id: str) -> str:
+        """OB recorder 用的反查：token_id → market_id（找不到返回空字符串）。"""
+        try:
+            for mid, m in self.scanner._markets.items():
+                if m.token_id_up == token_id or m.token_id_down == token_id:
+                    return mid
+        except Exception:
+            pass
+        return ""
 
     @property
     def is_trading(self) -> bool:
