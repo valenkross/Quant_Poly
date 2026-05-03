@@ -121,6 +121,24 @@ class SignalAggregator:
         self.min_order_usdc = exec_cfg.get("min_order_usdc", 5.0)
         self.max_order_usdc = risk_cfg.get("max_position_usdc", 50.0)
 
+        # P0 风控加固（2026-05-03，借鉴 Homerun 但用 bid 不是 mid）
+        # Hard SL: bid 跌穿 entry × (1 - threshold) 立即 IOC SELL
+        hard_sl_cfg = risk_cfg.get("hard_bid_stop", {})
+        self.hard_sl_enabled = hard_sl_cfg.get("enabled", True)
+        self.hard_sl_threshold = hard_sl_cfg.get("threshold_pct", 0.20)
+        self.hard_sl_activation_s = hard_sl_cfg.get("activation_seconds", 90)
+        # Force flatten: 临近结算强退（防 #2140420 SETTLE @0 类灾难）
+        ff_cfg = risk_cfg.get("force_flatten", {})
+        self.force_flatten_enabled = ff_cfg.get("enabled", True)
+        self.force_flatten_5m_s = ff_cfg.get("min_5m_seconds", 30)
+        self.force_flatten_15m_s = ff_cfg.get("min_15m_seconds", 75)
+        self.force_flatten_max_profit_pct = ff_cfg.get("max_profit_pct", 0.01)
+        # Underwater timeout: 持仓水下 > N 分钟 + 亏损 > X% → 强退
+        uw_cfg = risk_cfg.get("underwater_timeout", {})
+        self.uw_timeout_enabled = uw_cfg.get("enabled", True)
+        self.uw_timeout_hold_s = uw_cfg.get("hold_seconds", 600)  # 10 min
+        self.uw_timeout_loss_pct = uw_cfg.get("loss_pct", 0.08)   # -8%
+
         # 微结构过滤器参数
         micro_cfg = strat.get("microstructure", {})
         self.min_btc_move_pct = micro_cfg.get("min_btc_move_pct", 0.01)
@@ -1190,6 +1208,74 @@ class SignalAggregator:
                 )
         except Exception as _e_diag:
             logger.debug(f"POS-DIAG 异常: {_e_diag}")
+
+        # ====== 0.0: P0 硬性 P&L 止损（最高优先级，先于所有其他逻辑）======
+        # 2026-05-03 加固：复盘平均 LOSS=-41.8%、最大 LOSS=-97.1%（数学期望负）
+        # 借鉴 Homerun stop_loss_pct=4% 但二元市场跌穿不归路，用 20% 硬封顶 + bid 价
+        # （Homerun 用 mid 是 bug 我们不抄）
+        # ★ 三道独立硬底，任一触发即 FAK 立即出场，防 -50%~-97% 灾难性单笔
+        if (self.hard_sl_enabled and sell_price > 0 and position.avg_price > 0
+                and position.entry_ts > 0):
+            import time as _t_hard
+            _hold_hard = _t_hard.time() - position.entry_ts
+            # 90s 激活窗内不武装（防入场即被 spread 噪音砸出）
+            if _hold_hard >= self.hard_sl_activation_s:
+                drawdown = (position.avg_price - sell_price) / position.avg_price
+                if drawdown >= self.hard_sl_threshold:
+                    logger.warning(
+                        f"💀 HARD_SL: {position.direction} 市场={market.market_id[:20]} "
+                        f"entry={position.avg_price:.3f} bid={sell_price:.3f} "
+                        f"drawdown={drawdown:.1%} ≥ {self.hard_sl_threshold:.0%} 硬底 "
+                        f"hold={_hold_hard:.0f}s T={time_remaining:.0f}s → FAK 强退"
+                    )
+                    return self._sell_signal(
+                        market, position, sell_price, vol, time_remaining,
+                        exit_reason="hard_sl", edge=0.0
+                    )
+
+        # ====== 0.05: Force flatten by timeframe（临近结算强退）======
+        # 复盘 #2140420（2026-05-03 15:02 SETTLE @0 -$4.95）：UP 持仓未及时止损
+        # 直接归零结算。借鉴 Homerun force_flatten_5m=30s / 15m=75s。
+        # 微利（profit < max_profit_pct）也强退 — 不赌结算。
+        if (self.force_flatten_enabled and sell_price > 0 and position.avg_price > 0):
+            interval_min_ff = getattr(market, "interval_minutes", 5)
+            ff_threshold = (
+                self.force_flatten_15m_s if interval_min_ff == 15
+                else self.force_flatten_5m_s
+            )
+            if 0 < time_remaining <= ff_threshold:
+                pnl_ff = (sell_price - position.avg_price) / position.avg_price
+                if pnl_ff < self.force_flatten_max_profit_pct:
+                    logger.warning(
+                        f"⏱️ FORCE_FLATTEN: {position.direction} 市场={market.market_id[:20]} "
+                        f"T={time_remaining:.0f}s ≤ {ff_threshold}s ({interval_min_ff}min窗口) "
+                        f"P&L={pnl_ff:+.1%} < {self.force_flatten_max_profit_pct:.0%} "
+                        f"sell@{sell_price:.3f} → 强退不赌结算"
+                    )
+                    return self._sell_signal(
+                        market, position, sell_price, vol, time_remaining,
+                        exit_reason="force_flatten", edge=0.0
+                    )
+
+        # ====== 0.1: Underwater timeout（持仓水下太久强退）======
+        # 修"等 BTC 反转 bid 已跌 70%"根因：仓位持仓 > 10 min 且亏损 > 8% → 不等反转
+        if (self.uw_timeout_enabled and sell_price > 0 and position.avg_price > 0
+                and position.entry_ts > 0):
+            import time as _t_uw
+            _hold_uw = _t_uw.time() - position.entry_ts
+            if _hold_uw >= self.uw_timeout_hold_s:
+                pnl_uw = (sell_price - position.avg_price) / position.avg_price
+                if pnl_uw <= -self.uw_timeout_loss_pct:
+                    logger.warning(
+                        f"⌛ UW_TIMEOUT: {position.direction} 市场={market.market_id[:20]} "
+                        f"hold={_hold_uw:.0f}s ≥ {self.uw_timeout_hold_s}s "
+                        f"P&L={pnl_uw:.1%} ≤ -{self.uw_timeout_loss_pct:.0%} "
+                        f"bid={sell_price:.3f} → 不等反转，强退"
+                    )
+                    return self._sell_signal(
+                        market, position, sell_price, vol, time_remaining,
+                        exit_reason="underwater_timeout", edge=0.0
+                    )
 
         # ====== 0. 交易所价格止损（最高优先级，不受 spread 限制）======
         # Polymarket 结算源是 Chainlink Data Streams（亚秒更新），而非链上聚合器（每 ~27s 才更新）。

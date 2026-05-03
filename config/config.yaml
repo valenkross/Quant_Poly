@@ -189,6 +189,23 @@ risk:
   max_drawdown_pct: 0.20     # DrawdownController: 余额从峰值回撤超过此比例时熔断（20%）
   drawdown_controller_enabled: false  # DrawdownController 开关（暂时关闭，积累数据后再启用）
 
+  # ====== P0 风控加固（2026-05-03，借鉴 Homerun 但用 bid 不是 mid）======
+  # 复盘：130 笔实盘平均 LOSS=-41.8%，最大 LOSS=-97.1%，数学期望负
+  # 三道独立硬底，先于其他止损（chainlink/btc_reversal）触发
+  hard_bid_stop:
+    enabled: true
+    threshold_pct: 0.20       # bid 跌穿 entry × 0.80 立即 IOC SELL（20% 硬底）
+    activation_seconds: 90    # 入场后 90s 不武装（防 spread 噪音砸出）
+  force_flatten:
+    enabled: true
+    min_5m_seconds: 30        # 5min 市场最后 30s 强退（防 SETTLE @0 灾难）
+    min_15m_seconds: 75       # 15min 市场最后 75s 强退
+    max_profit_pct: 0.01      # 微利 < 1% 也强退（不赌结算）
+  underwater_timeout:
+    enabled: true
+    hold_seconds: 600         # 10 min
+    loss_pct: 0.08            # -8%（持仓 10min+ 还亏 8%+ → 不等反转，强退）
+
 arbitrage:
   enabled: true              # 启用无套利检测
   log_only: true             # ★ 仅 log 不执行（验证 detector 准确性后再设 false）
