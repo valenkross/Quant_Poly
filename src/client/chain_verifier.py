@@ -25,7 +25,12 @@ logger = logging.getLogger(__name__)
 CTF_EXCHANGE_V2 = "0xE111180000d2663C0091e4f400237545B87B996B"
 NEG_RISK_EXCHANGE = "0xe2222d279d744050d28e00520010520000310F59"
 
-# Minimal ABI for OrderFilled event (CTF Exchange V2)
+# OrderFilled event 签名（实际链上观察值，2026-05-03 通过真实 SELL tx 0x3f4daf6c... 验证）
+# 注意：原 8-field ABI 与链上实际不一致，导致 process_receipt MismatchedABI；
+# 改用 topic-only 过滤（不依赖 data 字段顺序，对未来 ABI 微调免疫）
+ORDER_FILLED_TOPIC = "0xd543adfd945773f1a62f74f0ee55a5e3b9b1a28262980ba90b1a89f2ea84d8ee"
+
+# 旧 ABI 保留供 verify_order_filled 兼容性使用（即使 process_receipt 失败，topic 过滤仍可工作）
 ORDER_FILLED_ABI = [
     {
         "anonymous": False,
@@ -193,3 +198,115 @@ class ChainVerifier:
             # 这里我们简化：返回 False（视为未成交，保守）
             return False
         return result.get("filled_count", 0) > 0
+
+    async def verify_by_tx_hashes(
+        self,
+        tx_hashes: list,
+        proxy_wallet: str,
+    ) -> Optional[dict]:
+        """通过 CLOB 返回的 transactionsHashes 直接读 receipt 确认我方参与的成交。
+
+        相比 verify_order_filled（按 orderHash 在 60 块范围扫描）：
+        - 不依赖 RPC 索引延迟（receipt 是 tx 落块时立即可读）
+        - 不依赖 CLOB orderID == on-chain orderHash 假设（实测 ABI 不匹配）
+        - 用 topic-only 过滤，对 OrderFilled 字段顺序变化免疫
+        - 单次 receipt 查询，省 RPC quota
+
+        判定逻辑：
+        - 遍历 tx receipt 的所有 logs
+        - 过滤：address ∈ {V2, NegRisk} AND topic[0] == OrderFilled sig
+        - 我方参与：topic[2] (maker) 或 topic[3] (taker) == proxy_wallet（左 padding 到 32 字节）
+        - 至少一个匹配 → 返回成交确认；零匹配 → 返回 None（CLOB 撒谎或 tx 失败）
+
+        Args:
+            tx_hashes: CLOB 响应中 transactionsHashes 数组（hex 字符串列表）
+            proxy_wallet: 我方 proxy wallet 地址
+
+        Returns:
+            None: receipt 中无我方相关 OrderFilled（视为虚假成交）
+            dict: {filled_count, tx_processed, tx_failed, source}
+        """
+        if not self.enabled or not tx_hashes:
+            return None
+        if not proxy_wallet:
+            logger.warning("[ChainVerifier] verify_by_tx_hashes: proxy_wallet 缺失")
+            return None
+
+        proxy_topic = "0x" + "0" * 24 + proxy_wallet.lower().lstrip("0x")
+        order_filled_topic = ORDER_FILLED_TOPIC.lower()
+        v2_addr = CTF_EXCHANGE_V2.lower()
+        neg_addr = NEG_RISK_EXCHANGE.lower()
+
+        def _scan_receipts() -> dict:
+            tx_processed = 0
+            tx_failed = 0
+            our_logs = []
+            for tx_hash in tx_hashes:
+                try:
+                    tx_norm = tx_hash if str(tx_hash).startswith("0x") else f"0x{tx_hash}"
+                    receipt = self.w3.eth.get_transaction_receipt(tx_norm)
+                except Exception as e:
+                    logger.warning(
+                        f"[ChainVerifier] receipt 查询失败 tx={str(tx_hash)[:18]}: {e}"
+                    )
+                    tx_failed += 1
+                    continue
+                if int(receipt.get("status", 0)) != 1:
+                    logger.warning(
+                        f"[ChainVerifier] tx 失败 tx={str(tx_hash)[:18]} "
+                        f"status={receipt.get('status')}"
+                    )
+                    continue
+                tx_processed += 1
+                for log in receipt.logs:
+                    addr = log.address.lower()
+                    if addr != v2_addr and addr != neg_addr:
+                        continue
+                    if not log.topics:
+                        continue
+                    topic0 = log.topics[0].hex()
+                    if not topic0.startswith("0x"):
+                        topic0 = "0x" + topic0
+                    if topic0.lower() != order_filled_topic:
+                        continue
+                    if len(log.topics) < 4:
+                        continue
+                    # topic[2]=maker, topic[3]=taker
+                    maker_topic = log.topics[2].hex()
+                    taker_topic = log.topics[3].hex()
+                    if not maker_topic.startswith("0x"):
+                        maker_topic = "0x" + maker_topic
+                    if not taker_topic.startswith("0x"):
+                        taker_topic = "0x" + taker_topic
+                    if maker_topic.lower() == proxy_topic or taker_topic.lower() == proxy_topic:
+                        our_logs.append({
+                            "tx": tx_norm,
+                            "block": receipt.blockNumber,
+                            "role": "maker" if maker_topic.lower() == proxy_topic else "taker",
+                            "exchange": "v2" if addr == v2_addr else "neg_risk",
+                        })
+            return {"tx_processed": tx_processed, "tx_failed": tx_failed, "our_logs": our_logs}
+
+        try:
+            scan = await asyncio.to_thread(_scan_receipts)
+        except Exception as e:
+            logger.error(f"[ChainVerifier] verify_by_tx_hashes 异常: {e}")
+            return None
+
+        our_logs = scan["our_logs"]
+        if not our_logs:
+            logger.warning(
+                f"[ChainVerifier] tx receipt 无我方 OrderFilled: "
+                f"tx_count={len(tx_hashes)} processed={scan['tx_processed']} "
+                f"failed={scan['tx_failed']} proxy={proxy_wallet[:10]}.. "
+                f"→ 视为 CLOB 撒谎（虚假成交）"
+            )
+            return None
+
+        return {
+            "filled_count": len(our_logs),
+            "tx_processed": scan["tx_processed"],
+            "tx_failed": scan["tx_failed"],
+            "logs": our_logs,
+            "source": "polygon_chain_tx_receipt",
+        }

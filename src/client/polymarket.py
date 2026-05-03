@@ -46,6 +46,9 @@ class OrderResult:
     # balance_delta: BUY 为正（花费），SELL 为负（收入），None 表示未验证
     balance_delta: Optional[float] = None
     verified_by: str = ""  # "clob"（默认）/ "balance"（ghost-fill 兜底）/ "chain"（Phase 4 仲裁）
+    # Phase 4 长期方案：CLOB 返回的 transactionsHashes，用于 receipt 精确验证
+    # 比按 orderHash 60-block 扫描更可靠（不依赖 RPC 索引延迟和 ABI 一致性）
+    tx_hashes: list = None
 
 
 class PolymarketClient:
@@ -625,11 +628,16 @@ class PolymarketClient:
                     f"成交确认: {side} {size_matched:.2f}/{size:.2f}份 "
                     f"limit={price:.3f} 实际成交价={avg_fill:.3f} id={order_id}"
                 )
+                # 从 CLOB 响应捕获 on-chain tx hashes（Phase 4 长期方案使用）
+                tx_hashes_resp = resp.get("transactionsHashes") or []
+                if not isinstance(tx_hashes_resp, list):
+                    tx_hashes_resp = []
                 _result = OrderResult(
                     order_id=order_id, status=status, price=price,
                     size=size, side=side, token_id=token_id,
                     size_matched=size_matched, avg_fill_price=avg_fill,
                     verified_by="clob",
+                    tx_hashes=tx_hashes_resp,
                 )
                 return await self._attach_balance_delta(_result, balance_before)
 
@@ -639,6 +647,9 @@ class PolymarketClient:
             if status in ("MATCHED", "FILLED"):
                 size_matched = await self._query_size_matched(order_id, size)
                 avg_fill = self._parse_avg_fill_price(resp, size_matched, price, side)
+            tx_hashes_resp = resp.get("transactionsHashes") or []
+            if not isinstance(tx_hashes_resp, list):
+                tx_hashes_resp = []
             logger.info(
                 f"GTC 下单成功: {side} {size:.2f} @ {price:.2f} "
                 f"id={order_id} status={status} matched={size_matched:.0f} avg_fill={avg_fill:.3f}"
@@ -648,6 +659,7 @@ class PolymarketClient:
                 size=size, side=side, token_id=token_id,
                 size_matched=size_matched, avg_fill_price=avg_fill,
                 verified_by="clob",
+                tx_hashes=tx_hashes_resp,
             )
             # GTC LIVE 状态尚未成交，无需 balance verification（避免误读尚未到账）
             if size_matched > 0:
@@ -739,35 +751,28 @@ class PolymarketClient:
         result: OrderResult,
         balance_before: Optional[float],
     ) -> OrderResult:
-        """成交后写入 balance_delta（事后核对，不覆盖 size_matched/avg_fill）。"""
+        """成交后写入 balance_delta（事后核对，不覆盖 size_matched/avg_fill）。
+
+        注意（2026-05-03 实测）：CLOB get_balance_allowance 返回的 collateral 在
+        SELL/BUY 后数秒内仍是旧值（CLOB 内部撮合引擎延迟），即使 sleep 5s 也常见
+        actual=+0.000。因此本字段仅作为长期对账参考，不再作为实时 fake-fill 信号。
+        Fake-fill 检测以 Phase 4 chain receipt 为准（_chain_resolve_fill）。
+        """
         if balance_before is None:
             return result
-        # 等待 0.5s 让 CLOB 内部 settlement 反映到 collateral balance
         await asyncio.sleep(0.5)
         balance_after = await self._balance_snapshot("after")
         if balance_after is None:
             return result
-        # BUY: spent > 0；SELL: spent < 0
         spent = round(balance_before - balance_after, 4)
         result.balance_delta = spent
-        # 一致性日志（不修改 result，仅警报）：
-        # BUY 期望 spent ≈ size_matched × avg_fill（4 位小数容差 1c）
-        # SELL 期望 spent ≈ -(size_matched × avg_fill)
         try:
             sign = 1.0 if result.side.upper() == "BUY" else -1.0
             expected = sign * result.size_matched * (result.avg_fill_price or result.price)
-            diff = abs(spent - expected)
-            if diff > 0.50 and abs(expected) > 0.01:
-                logger.warning(
-                    f"[BAL_DRIFT] {result.side} order={result.order_id[:16]} "
-                    f"expected={expected:+.3f} actual={spent:+.3f} diff={diff:.3f} "
-                    f"→ Phase 4 / FILL_LIE 应介入"
-                )
-            else:
-                logger.info(
-                    f"[BAL_OK] {result.side} order={result.order_id[:16]} "
-                    f"expected={expected:+.3f} actual={spent:+.3f}"
-                )
+            logger.info(
+                f"[BAL_SNAP] {result.side} order={result.order_id[:16]} "
+                f"expected={expected:+.3f} actual={spent:+.3f}（CLOB 内部撮合延迟，仅记录）"
+            )
         except Exception:
             pass
         return result

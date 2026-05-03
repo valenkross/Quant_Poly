@@ -691,15 +691,21 @@ class OrderManager:
         avg_fill_price: float,
         limit_fallback: float,
         market_id: str = "",
+        tx_hashes: Optional[list] = None,
     ) -> float:
         """获取真实成交价。优先级：
         1. avg_fill_price（如果 order result 已轮询到）
         2. VWAP from Polymarket /data/trades API（实际成交记录）
         3. limit_fallback（最后兜底，记 warning，P&L 可能不准）
 
-        Bug 修复（2026-05-02 复盘 #2132927 -\$5.12 误差）：
+        Bug 修复（2026-05-02 复盘 #2132927 -$5.12 误差）：
         原代码 `avg_fill_price > 0 else limit_price` 在 GTC 被反向冲击后
         FAK 重定价场景下，记录的是过期的 limit price。导致 P&L 虚高/虚低。
+
+        Phase 4 长期方案（2026-05-03 复盘 #2138312 false-negative）：
+        verify_order_filled 的 ABI 不匹配导致 process_receipt 返回空 → 真成交被
+        判定为 CHAIN_CONFIRM_NO_FILL → record_sell 被跳过 → positions.json
+        与链上严重失联。改用 verify_by_tx_hashes（receipt + topic 过滤）精确验证。
         """
         # Phase 3 (2026-05-03 复盘 #2136382): 强制 VWAP 二次验证
         # 原 Phase 2 仅在 avg_fill_price=0 时查 VWAP。但 Polymarket CLOB 会撒谎：
@@ -707,7 +713,7 @@ class OrderManager:
         # → Phase 2 信任正值漏检，导致虚假 SELL 记入 trades.csv
         # 修复：每次都查 VWAP，与 avg_fill_price 交叉验证
         vwap = 0.0
-        if order_id:
+        if order_id and not order_id.startswith(("dry_", "ghost-")):
             try:
                 vwap = await self.client.get_trades_vwap(order_id)
             except Exception as e:
@@ -725,35 +731,21 @@ class OrderManager:
                 return vwap
             return avg_fill_price  # 一致，可信
 
-        # 情况 2: ★ 关键 — CLOB 报有 avg_fill 但 VWAP 无记录（撒谎）
+        # 情况 2: ★ 关键 — CLOB 报有 avg_fill 但 VWAP 无记录（撒谎或索引延迟）
         # Phase 4: 调用链上验证作为最终仲裁
         if avg_fill_price > 0 and vwap == 0:
-            # 优先问链上（如果 ChainVerifier 可用）
-            if self.chain_verifier is not None and self.chain_verifier.enabled and order_id:
-                try:
-                    chain_result = await self.chain_verifier.verify_order_filled(order_id)
-                    if chain_result is not None and chain_result.get("filled_count", 0) > 0:
-                        # 链上确实有成交 → /data/trades 索引器延迟，可信 avg_fill
-                        logger.warning(
-                            f"📡 CHAIN_OVERRIDE: order={order_id[:16]} "
-                            f"VWAP=0 但链上有 {chain_result['filled_count']} 笔成交 "
-                            f"(链上 vwap≈{chain_result['vwap_estimate']:.3f}) → "
-                            f"信 avg_fill={avg_fill_price:.3f} 市场={market_id[:20] if market_id else '?'}"
-                        )
-                        return avg_fill_price
-                    # 链上确认未成交 → 真虚假
-                    logger.error(
-                        f"⛓️ CHAIN_CONFIRM_NO_FILL: order={order_id[:16] if order_id else '?'} "
-                        f"CLOB 报 avg_fill={avg_fill_price:.3f}，VWAP=0，链上确认未成交。"
-                        f"判定虚假成交，跳过 record_sell。市场={market_id[:20] if market_id else '?'}"
-                    )
-                    return -1.0
-                except Exception as _e_chain:
-                    logger.warning(f"链上验证异常 {_e_chain}，回退 Phase 3 规则")
-            # ChainVerifier 不可用或失败，回退 Phase 3 默认行为
+            chain_resolved = await self._chain_resolve_fill(
+                tx_hashes=tx_hashes,
+                order_id=order_id,
+                avg_fill_price=avg_fill_price,
+                market_id=market_id,
+            )
+            if chain_resolved is not None:
+                return chain_resolved
+            # ChainVerifier 不可用或失败，保守视为虚假
             logger.error(
                 f"⚠️ FILL_LIE: order={order_id[:16] if order_id else '?'} "
-                f"CLOB 报 avg_fill={avg_fill_price:.3f} 但 VWAP=0（链上无真实交易）。"
+                f"CLOB 报 avg_fill={avg_fill_price:.3f} 但 VWAP=0 且链上无法核实。"
                 f"视为虚假成交，跳过 record_sell。市场={market_id[:20] if market_id else '?'}"
             )
             return -1.0
@@ -769,6 +761,74 @@ class OrderManager:
             f"调用方应跳过 record_sell。市场={market_id[:20] if market_id else '?'}"
         )
         return -1.0
+
+    async def _chain_resolve_fill(
+        self,
+        tx_hashes: Optional[list],
+        order_id: str,
+        avg_fill_price: float,
+        market_id: str,
+    ) -> Optional[float]:
+        """链上验证 fill。返回 avg_fill_price 表示链上确认成交、-1.0 表示链上确认未成交、
+        None 表示链上验证不可用（调用方按保守策略处理）。
+
+        优先级：
+        1. tx_hashes（CLOB 返回的 transactionsHashes）→ verify_by_tx_hashes
+           精确读 receipt + topic 过滤，不依赖 ABI / 索引延迟
+        2. order_id（hash 兜底）→ verify_order_filled
+           仅当 tx_hashes 缺失时尝试，可能因 ABI 不匹配返回 false negative
+        """
+        if self.chain_verifier is None or not self.chain_verifier.enabled:
+            return None
+        # 跳过非真实订单（dry_run 占位、ghost-fill 估算）
+        if order_id and order_id.startswith(("dry_", "ghost-")):
+            return None
+
+        # 优先级 1: tx_hashes receipt 验证（精确）
+        if tx_hashes:
+            try:
+                proxy = self.client.get_proxy_wallet() if hasattr(self.client, "get_proxy_wallet") else None
+                if proxy:
+                    chain = await self.chain_verifier.verify_by_tx_hashes(tx_hashes, proxy)
+                    if chain is not None and chain.get("filled_count", 0) > 0:
+                        logger.warning(
+                            f"📡 CHAIN_TX_OK: order={order_id[:16] if order_id else '?'} "
+                            f"VWAP=0 但 receipt 中我方 OrderFilled×{chain['filled_count']} "
+                            f"(tx={tx_hashes[0][:16] if tx_hashes else '?'}) → "
+                            f"信 avg_fill={avg_fill_price:.3f} 市场={market_id[:20] if market_id else '?'}"
+                        )
+                        return avg_fill_price
+                    if chain is None:
+                        # receipt 中无我方 OrderFilled → CLOB 撒谎
+                        logger.error(
+                            f"⛓️ CHAIN_CONFIRM_NO_FILL_TX: order={order_id[:16] if order_id else '?'} "
+                            f"tx={tx_hashes[0][:16] if tx_hashes else '?'} receipt 无我方 OrderFilled。"
+                            f"判定虚假成交，跳过 record_sell。市场={market_id[:20] if market_id else '?'}"
+                        )
+                        return -1.0
+            except Exception as e:
+                logger.warning(f"verify_by_tx_hashes 异常 {e}，回退 verify_order_filled")
+
+        # 优先级 2: orderHash 兜底（仅当 tx_hashes 缺失或失败时）
+        if order_id and not tx_hashes:
+            try:
+                chain_result = await self.chain_verifier.verify_order_filled(order_id)
+                if chain_result is not None and chain_result.get("filled_count", 0) > 0:
+                    logger.warning(
+                        f"📡 CHAIN_OVERRIDE: order={order_id[:16]} "
+                        f"VWAP=0 但链上有 {chain_result['filled_count']} 笔成交 → "
+                        f"信 avg_fill={avg_fill_price:.3f} 市场={market_id[:20] if market_id else '?'}"
+                    )
+                    return avg_fill_price
+                logger.error(
+                    f"⛓️ CHAIN_CONFIRM_NO_FILL: order={order_id[:16] if order_id else '?'} "
+                    f"CLOB 报 avg_fill={avg_fill_price:.3f}，VWAP=0，链上 hash 查询无果。"
+                    f"判定虚假成交，跳过 record_sell。市场={market_id[:20] if market_id else '?'}"
+                )
+                return -1.0
+            except Exception as e:
+                logger.warning(f"verify_order_filled 异常 {e}")
+        return None
 
     # ------------------------------------------------------------------
     # 主动卖出（提前退出）
@@ -874,7 +934,8 @@ class OrderManager:
         # 立即全量成交（被 taker 扫单）
         if result.size_matched >= shares:
             real_price = await self._resolve_fill_price(
-                result.order_id, result.avg_fill_price, exit_price, market_id
+                result.order_id, result.avg_fill_price, exit_price, market_id,
+                tx_hashes=result.tx_hashes,
             )
             # Phase 2 + Fix #2: 虚假成交检测 → 立刻取消订单防止重复轮询
             # 复盘 (2026-05-03 00:37): 同一 order_id 重复触发 FILL_VERIFY_FAIL 3 次,
@@ -925,8 +986,10 @@ class OrderManager:
         await self._poll_gtc_fill(state)
 
         if state.size_filled >= state.size_shares:
+            # GTC 轮询场景下没有 CLOB 直接返回的 tx_hashes，依赖 verify_order_filled 兜底
             real_price = await self._resolve_fill_price(
-                state.order_id, state.avg_fill_price, state.price, market_id
+                state.order_id, state.avg_fill_price, state.price, market_id,
+                tx_hashes=None,
             )
             # Phase 2 + Fix #2: 虚假成交检测 → 取消订单 + 清理 state 防止死循环
             # 复盘 (2026-05-03 00:37): 旧代码 state.size_filled=0 + return 让下轮 poll
@@ -1235,7 +1298,8 @@ class OrderManager:
         if result:
             # 实际成交价：先 avg_fill_price，再 VWAP API，最后 limit 兜底（防虚高 P&L）
             real_sell_price = await self._resolve_fill_price(
-                result.order_id, result.avg_fill_price, actual_sell_price, market_id
+                result.order_id, result.avg_fill_price, actual_sell_price, market_id,
+                tx_hashes=result.tx_hashes,
             )
             # Phase 2: 虚假成交检测 → 不 record_sell，position 保留待真实成交或结算
             if real_sell_price < 0:
@@ -1314,7 +1378,8 @@ class OrderManager:
             return False
 
         real_buy_price = await self._resolve_fill_price(
-            result.order_id, result.avg_fill_price, actual_buy_price, market_id
+            result.order_id, result.avg_fill_price, actual_buy_price, market_id,
+            tx_hashes=result.tx_hashes,
         )
         # Phase 2: 虚假成交检测（买回 UP 路径）→ 跳过 record_sell
         if real_buy_price < 0:
