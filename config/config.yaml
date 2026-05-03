@@ -194,7 +194,9 @@ risk:
   # 三道独立硬底，先于其他止损（chainlink/btc_reversal）触发
   hard_bid_stop:
     enabled: true
-    threshold_pct: 0.20       # bid 跌穿 entry × 0.80 立即 IOC SELL（20% 硬底）
+    threshold_pct: 0.15       # bid 跌穿 entry × 0.85 立即 IOC SELL（15% 硬底）
+                              # 2026-05-03 #2141235 实战：20% 触发但 FAK 滑点 11c
+                              # → 实际损失 33%。降 15% 给滑点留缓冲，目标实际损失 ≤ 25%
     activation_seconds: 90    # 入场后 90s 不武装（防 spread 噪音砸出）
   force_flatten:
     enabled: true
