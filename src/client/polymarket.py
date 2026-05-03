@@ -19,6 +19,7 @@ from py_clob_client.clob_types import (
     OpenOrderParams,
     OrderType,
     RequestArgs,
+    TradeParams,
 )
 from py_clob_client.headers.headers import create_level_2_headers
 from py_clob_client.order_builder.constants import BUY, SELL
@@ -421,10 +422,19 @@ class PolymarketClient:
         """
         查询指定订单的所有成交，计算 VWAP（成交金额加权平均价）。
         失败返回 0.0（调用方用 limit price 兜底）。
+
+        Bug 修复（2026-05-03 复盘 task #11）：
+        原 `_async_get('/data/trades?id=...')` 返回 401 Unauthorized（自定义
+        L2 header 签名对 query-string 路径不兼容）。改用 SDK `get_trades`
+        （内部 SDK 自己处理签名 + POLY_ADDRESS header）。
+        实测：SDK 调用对真实订单 200 OK，自定义路径全部 401。
+        副作用：SDK 是 sync API，包到 asyncio.to_thread。
         """
+        if not order_id or order_id.startswith(("dry_", "ghost-")):
+            return 0.0
         try:
-            data = await self._async_get(f"/data/trades?id={order_id}&next_cursor=MA==")
-            trades = data if isinstance(data, list) else data.get("data", [])
+            params = TradeParams(id=order_id)
+            trades = await asyncio.to_thread(self._client.get_trades, params)
             if not trades:
                 return 0.0
             total_usdc = 0.0
@@ -438,7 +448,7 @@ class PolymarketClient:
             if total_shares > 0:
                 return total_usdc / total_shares
         except Exception as e:
-            logger.warning(f"查询 trades VWAP 失败: {e}")
+            logger.warning(f"查询 trades VWAP 失败 (SDK): {e}")
         return 0.0
 
     def get_order_book(self, token_id: str) -> dict:
