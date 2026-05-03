@@ -1257,10 +1257,13 @@ class SignalAggregator:
             ex_disp_pct_brl = abs(current_btc - market.start_price) / market.start_price * 100
             pnl_brl = (sell_price - position.avg_price) / position.avg_price if position.avg_price > 0 else 0.0
 
+            # 复盘（2026-05-03 00:37）：60s 最低持仓让 position 在 60s 内暴跌
+            # 实际触发样本：所有 -12% 至 -53% 的大亏（hold=60-216s）
+            # 改为 30s 早期检测：P&L 跨过 -5% 时立即止损，避免 -30% 大亏
             if (ex_says_up_brl != pos_wants_up_brl
                     and ex_disp_pct_brl > 0.02
                     and pnl_brl < -0.05
-                    and _hold_s_brl > 60):
+                    and _hold_s_brl > 30):
                 logger.info(
                     f"BTC反转亏损止损: {position.direction} "
                     f"BTC偏移={ex_disp_pct_brl:.4f}%(对手方向) "
