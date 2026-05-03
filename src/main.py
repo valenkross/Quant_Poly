@@ -29,6 +29,7 @@ from src.client.polymarket import PolymarketClient
 from src.data.btc_feed import BtcFeed
 from src.data.chainlink_feed import ChainlinkFeed
 from src.data.orderbook import OrderbookManager
+from src.data.ob_recorder import OrderBookRecorder
 from src.discovery.market_scanner import Market, MarketScanner
 from src.execution.order_manager import OrderManager
 from src.execution.position_manager import PositionManager
@@ -92,6 +93,14 @@ class TradingEngine:
         self.btc_feed = BtcFeed(config)
         self.ob_manager = OrderbookManager()
         self.scanner = MarketScanner(config)
+        # L2 OB 录制器（Sprint 1 S1.2）— 异步背景任务，不阻塞主流程
+        # 默认 0.5s 采样 × 10 levels × 双侧，5s batch flush 到 SQLite
+        self.ob_recorder = OrderBookRecorder(
+            ob_manager=self.ob_manager,
+            market_resolver=self._token_to_market_id,
+            sample_interval_s=config.get("data", {}).get("ob_record_interval_s", 0.5),
+            n_levels=config.get("data", {}).get("ob_record_levels", 10),
+        )
         self.poly_client = PolymarketClient(config)
         self.poly_client.set_ob_manager(self.ob_manager)  # dry-run 订单簿深度检查
         self.pos_mgr = PositionManager(config)
@@ -138,6 +147,16 @@ class TradingEngine:
         # FAK 冷却追踪：market_id → 上次 FAK 尝试时间戳
         # 防止交易循环每 4s 对同一市场重复触发 FAK（FAK 模式无挂单 guard）
         self._last_fak_attempt: dict[str, float] = {}
+
+    def _token_to_market_id(self, token_id: str) -> str:
+        """OB recorder 用的反查：token_id → market_id（找不到返回空字符串）。"""
+        try:
+            for mid, m in self.scanner._markets.items():
+                if m.token_id_up == token_id or m.token_id_down == token_id:
+                    return mid
+        except Exception:
+            pass
+        return ""
 
         # OB等待追踪：market_id → 首次发现无OB的时间戳（用于超时判断）
         self._ob_no_data_since: dict[str, float] = {}
@@ -188,6 +207,8 @@ class TradingEngine:
         await self.btc_feed.start()
         await self.ob_manager.start()
         await self.chainlink_feed.start()
+        # L2 OB 录制器启动（数据源就绪后）
+        await self.ob_recorder.start()
 
         # 等待 BTC 价格就绪（60s 超时，需要至少 3 个 tick）
         for i in range(60):
@@ -292,6 +313,12 @@ class TradingEngine:
 
         # 关闭网络监控
         await self.net_mon.stop()
+
+        # 关闭 L2 OB 录制（先停录制，flush 缓冲到 SQLite）
+        try:
+            await self.ob_recorder.stop()
+        except Exception as e:
+            logging.getLogger(__name__).warning(f"OB 录制器停止异常: {e}")
 
         # 关闭数据源 + aiohttp session
         await self.btc_feed.stop()
