@@ -136,6 +136,102 @@ class PositionManager:
         except Exception as e:
             logger.warning(f"持仓持久化写入失败: {e}")
 
+    def reconcile_with_chain(self, poly_client, ob_manager=None) -> int:
+        """启动后对账：链上 token balance vs positions.json shares（task #15）。
+
+        防"重启后 stale state"场景（今天手动清 positions.json 3 次的根因）：
+        前次会话 GTC 真成交但 record_sell 被 fake-fill 拦截 → positions.json
+        说有 7.04 share 但链上只有 0.0067 → 重启后系统继续按 7.04 操作出错。
+
+        逻辑：
+        - 对每个 _positions 条目查 chain.get_token_balance()
+        - drift = local_shares - chain_balance
+        - drift > 0.5 → 链上少了，强制 record_sell 用 REST bid 或 avg_price 估价
+        - drift < -0.5 → 链上多了（罕见），warning 不自动修正
+
+        Args:
+            poly_client: PolymarketClient（需 get_token_balance 方法）
+            ob_manager: OrderbookManager（用于取 bid 作 fallback price，可选）
+
+        Returns:
+            触发对账修正的仓位数量
+        """
+        if not self._positions:
+            return 0
+        if not hasattr(poly_client, "get_token_balance"):
+            logger.warning("[STARTUP_RECON] poly_client 无 get_token_balance，跳过对账")
+            return 0
+
+        corrected = 0
+        for mid, pos in list(self._positions.items()):
+            try:
+                chain_bal = poly_client.get_token_balance(pos.token_id)
+            except Exception as e:
+                logger.warning(
+                    f"[STARTUP_RECON] 链上余额查询失败 市场={mid[:20]}: {e}"
+                )
+                continue
+            if chain_bal < 0:
+                # 查询失败标记，跳过
+                continue
+
+            drift = pos.shares - chain_bal
+            if drift > 0.5:
+                # 链上少了，前次 SELL 真成交但漏记
+                fallback_price = self._reconcile_fallback_price(pos, ob_manager)
+                logger.error(
+                    f"⚖️ STARTUP_RECON: 市场={mid[:20]} local={pos.shares:.2f} "
+                    f"chain={chain_bal:.4f} drift={drift:+.2f}份 → 强制 record_sell "
+                    f"@{fallback_price:.3f} (bid 或 avg_price fallback)"
+                )
+                try:
+                    self.record_sell(
+                        mid, fallback_price,
+                        exit_reason="startup_chain_reconcile",
+                        sold_shares=drift,
+                    )
+                    corrected += 1
+                except Exception as e:
+                    logger.error(f"[STARTUP_RECON] record_sell 失败 市场={mid[:20]}: {e}")
+            elif chain_bal - pos.shares > 0.5:
+                # 链上多了：极罕见，可能是外部交易或 unauthorized fill
+                # 不自动修正（防误删真实仓位），仅 loud warning
+                logger.warning(
+                    f"⚖️ STARTUP_RECON: 市场={mid[:20]} local={pos.shares:.2f} "
+                    f"chain={chain_bal:.4f} 链上比本地多 {chain_bal - pos.shares:+.2f}份，"
+                    f"可能是外部成交，需人工核查"
+                )
+
+        if corrected > 0:
+            logger.warning(
+                f"[STARTUP_RECON] 完成：{corrected} 个仓位被链上对账修正，"
+                f"trades.csv 已补 SELL 记录"
+            )
+        else:
+            logger.info(
+                f"[STARTUP_RECON] {len(self._positions)} 个仓位与链上一致，无需修正"
+            )
+        return corrected
+
+    @staticmethod
+    def _reconcile_fallback_price(pos, ob_manager) -> float:
+        """对账时的 fallback 卖价估计（优先级 REST bid → avg_price × 0.95 → 0.5）。"""
+        # 1. 尝试 REST bid（OrderBookManager 有缓存）
+        try:
+            if ob_manager is not None:
+                book = ob_manager.get_book(pos.token_id) if hasattr(ob_manager, "get_book") else None
+                if book is not None:
+                    bid = getattr(book, "best_bid", None)
+                    if bid is not None and bid > 0:
+                        return float(bid)
+        except Exception:
+            pass
+        # 2. 用 avg_price 的 95%（保守估计，假设有损失）
+        if pos.avg_price > 0:
+            return round(pos.avg_price * 0.95, 4)
+        # 3. 兜底 0.5（binary 中位）
+        return 0.5
+
     def _load_positions(self) -> None:
         """启动时从 JSON 文件恢复持仓。"""
         if not os.path.exists(self._positions_path):

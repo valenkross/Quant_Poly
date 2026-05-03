@@ -203,6 +203,16 @@ class TradingEngine:
             except Exception as e:
                 logging.getLogger(__name__).warning(f"孤儿订单清理失败（不影响启动）: {e}")
 
+        # 启动时持仓对账（task #15）：positions.json vs 链上 token_balance
+        # 防"重启后 stale state"：前次会话 GTC 真成交但 record_sell 漏记导致
+        # positions.json 多于链上，重启后系统按 stale shares 操作出错
+        # 注：此时 ob_manager 尚未启动，bid 不可用，fallback 用 avg_price × 0.95
+        if not self.dry_run:
+            try:
+                self.pos_mgr.reconcile_with_chain(self.poly_client, ob_manager=None)
+            except Exception as e:
+                logging.getLogger(__name__).warning(f"启动持仓对账失败（不影响启动）: {e}")
+
         # 启动数据源
         await self.btc_feed.start()
         await self.ob_manager.start()
