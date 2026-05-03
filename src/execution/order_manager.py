@@ -121,6 +121,13 @@ class OrderManager:
         # 高价缩仓：入场价超过阈值时赔率不对称（赢面窄、输面宽），按乘数缩减仓位
         self.high_price_size_threshold = config["execution"].get("high_price_size_threshold", 0.70)
         self.high_price_size_multiplier = config["execution"].get("high_price_size_multiplier", 0.80)
+        # Phase 4: Polygon RPC 链上验证（绕过 Polymarket CLOB 撒谎）
+        try:
+            from src.client.chain_verifier import ChainVerifier
+            self.chain_verifier = ChainVerifier()
+        except Exception as _e_cv:
+            logger.warning(f"ChainVerifier 初始化失败，Phase 4 不可用: {_e_cv}")
+            self.chain_verifier = None
 
     def _high_price_size_mult(self, price: float) -> float:
         """高价入场仓位乘数：入场价超过阈值时返回缩仓比例，否则返回 1.0。"""
@@ -719,7 +726,31 @@ class OrderManager:
             return avg_fill_price  # 一致，可信
 
         # 情况 2: ★ 关键 — CLOB 报有 avg_fill 但 VWAP 无记录（撒谎）
+        # Phase 4: 调用链上验证作为最终仲裁
         if avg_fill_price > 0 and vwap == 0:
+            # 优先问链上（如果 ChainVerifier 可用）
+            if self.chain_verifier is not None and self.chain_verifier.enabled and order_id:
+                try:
+                    chain_result = await self.chain_verifier.verify_order_filled(order_id)
+                    if chain_result is not None and chain_result.get("filled_count", 0) > 0:
+                        # 链上确实有成交 → /data/trades 索引器延迟，可信 avg_fill
+                        logger.warning(
+                            f"📡 CHAIN_OVERRIDE: order={order_id[:16]} "
+                            f"VWAP=0 但链上有 {chain_result['filled_count']} 笔成交 "
+                            f"(链上 vwap≈{chain_result['vwap_estimate']:.3f}) → "
+                            f"信 avg_fill={avg_fill_price:.3f} 市场={market_id[:20] if market_id else '?'}"
+                        )
+                        return avg_fill_price
+                    # 链上确认未成交 → 真虚假
+                    logger.error(
+                        f"⛓️ CHAIN_CONFIRM_NO_FILL: order={order_id[:16] if order_id else '?'} "
+                        f"CLOB 报 avg_fill={avg_fill_price:.3f}，VWAP=0，链上确认未成交。"
+                        f"判定虚假成交，跳过 record_sell。市场={market_id[:20] if market_id else '?'}"
+                    )
+                    return -1.0
+                except Exception as _e_chain:
+                    logger.warning(f"链上验证异常 {_e_chain}，回退 Phase 3 规则")
+            # ChainVerifier 不可用或失败，回退 Phase 3 默认行为
             logger.error(
                 f"⚠️ FILL_LIE: order={order_id[:16] if order_id else '?'} "
                 f"CLOB 报 avg_fill={avg_fill_price:.3f} 但 VWAP=0（链上无真实交易）。"
