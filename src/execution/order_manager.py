@@ -692,6 +692,10 @@ class OrderManager:
         limit_fallback: float,
         market_id: str = "",
         tx_hashes: Optional[list] = None,
+        token_id: str = "",
+        side: str = "",
+        position_shares_before: float = 0.0,
+        claimed_size_filled: float = 0.0,
     ) -> float:
         """获取真实成交价。优先级：
         1. avg_fill_price（如果 order result 已轮询到）
@@ -754,13 +758,99 @@ class OrderManager:
         if avg_fill_price <= 0 and vwap > 0:
             return vwap
 
-        # 情况 4: 双源都无 → 保留 Phase 2 原行为（虚假成交，跳过 record_sell）
+        # 情况 4: 双源都无（典型场景：GTC poll 时 CLOB 报 size_matched > 0 但 price_matched = 0）
+        # Phase 5 — 链上 token balance 对账救场（最强兜底，不依赖任何 CLOB 字段）
+        chain_recon = await self._chain_position_reconcile(
+            token_id=token_id, side=side,
+            position_shares_before=position_shares_before,
+            claimed_size_filled=claimed_size_filled,
+            limit_fallback=limit_fallback,
+            market_id=market_id, order_id=order_id,
+        )
+        if chain_recon is not None:
+            return chain_recon
+
+        # 双源 + chain 全失败：保守视为虚假
         logger.error(
             f"⚠️ FILL_VERIFY_FAIL: order={order_id[:16] if order_id else '?'} "
-            f"既无 avg_fill_price 也无 VWAP，limit={limit_fallback:.3f} 不可信。"
+            f"既无 avg_fill_price 也无 VWAP，链上对账也无果，limit={limit_fallback:.3f} 不可信。"
             f"调用方应跳过 record_sell。市场={market_id[:20] if market_id else '?'}"
         )
         return -1.0
+
+    async def _chain_position_reconcile(
+        self,
+        token_id: str,
+        side: str,
+        position_shares_before: float,
+        claimed_size_filled: float,
+        limit_fallback: float,
+        market_id: str,
+        order_id: str,
+    ) -> Optional[float]:
+        """Phase 5: 用链上 token balance 对账救场。
+
+        典型场景：GTC poll 时 CLOB 报 size_matched=7 但 price_matched=0 → 没有
+        avg_fill 也没有 tx_hashes 也没有可用 VWAP。此时唯一可信的真相是链上
+        token 持仓变化。
+
+        逻辑：
+        - SELL：检查链上 token 是否减少 ≥ 90% × claimed_size_filled
+        - BUY：检查链上 token 是否增加 ≥ 90% × claimed_size_filled
+        - 一致 → 真成交，返回 limit_fallback 作为估算价
+        - 不一致 → CLOB 撒谎，返回 None（保守拒绝）
+
+        Returns:
+            float: 链上确认成交，使用 limit 估算价（loud warning）
+            None: 无法对账 / 链上未确认 / 缺参数
+        """
+        if not token_id or not side:
+            return None
+        if claimed_size_filled <= 0:
+            return None
+        if not hasattr(self.client, "get_token_balance"):
+            return None
+        try:
+            chain_bal = await asyncio.to_thread(self.client.get_token_balance, token_id)
+        except Exception as e:
+            logger.debug(f"[POSITION_RECON] chain 查询异常: {e}")
+            return None
+        if chain_bal < 0:
+            return None
+
+        is_sell = side.upper() == "SELL"
+        # 至少要兑现 90% 声称量才算真实成交（容忍并发交易等小幅噪音）
+        threshold = claimed_size_filled * 0.9
+
+        if is_sell:
+            # SELL：链上应少 ≥ threshold 份额
+            actual_decrease = position_shares_before - chain_bal
+            confirmed = actual_decrease >= threshold
+            tag = "SELL"
+        else:
+            # BUY：链上应多 ≥ threshold 份额
+            actual_increase = chain_bal - position_shares_before
+            confirmed = actual_increase >= threshold
+            tag = "BUY"
+
+        if confirmed:
+            change = chain_bal - position_shares_before
+            logger.warning(
+                f"⚖️ POSITION_RECON_{tag}: order={order_id[:16] if order_id else '?'} "
+                f"链上 token={chain_bal:.4f} pre={position_shares_before:.2f} "
+                f"change={change:+.2f}份 claimed={claimed_size_filled:.2f}份 "
+                f"→ 真实成交（CLOB 未报 price），用 limit={limit_fallback:.3f} 估算 "
+                f"市场={market_id[:20] if market_id else '?'}"
+            )
+            return limit_fallback
+
+        logger.error(
+            f"⚖️ POSITION_RECON_REJECT_{tag}: order={order_id[:16] if order_id else '?'} "
+            f"链上 token={chain_bal:.4f} pre={position_shares_before:.2f} "
+            f"claimed={claimed_size_filled:.2f}份 → 链上未变化，判定虚假成交 "
+            f"市场={market_id[:20] if market_id else '?'}"
+        )
+        return None
 
     async def _chain_resolve_fill(
         self,
@@ -936,6 +1026,10 @@ class OrderManager:
             real_price = await self._resolve_fill_price(
                 result.order_id, result.avg_fill_price, exit_price, market_id,
                 tx_hashes=result.tx_hashes,
+                token_id=position.token_id,
+                side=exit_side,
+                position_shares_before=position.shares,
+                claimed_size_filled=result.size_matched,
             )
             # Phase 2 + Fix #2: 虚假成交检测 → 立刻取消订单防止重复轮询
             # 复盘 (2026-05-03 00:37): 同一 order_id 重复触发 FILL_VERIFY_FAIL 3 次,
@@ -986,10 +1080,18 @@ class OrderManager:
         await self._poll_gtc_fill(state)
 
         if state.size_filled >= state.size_shares:
-            # GTC 轮询场景下没有 CLOB 直接返回的 tx_hashes，依赖 verify_order_filled 兜底
+            # GTC 轮询场景：CLOB 不返 tx_hashes；avg_fill_price 也常为 0
+            # 优先 verify_order_filled (orderHash 兜底)；最终 Phase 5 chain token 对账
+            # state.entry_side="BUY" 表示是 SELL UP 买回 DN（异常路径）
+            # 默认 GTC 是 exit SELL（SELL token 换 USDC）
+            _gtc_side = "BUY" if state.entry_side == "SELL" else "SELL"
             real_price = await self._resolve_fill_price(
                 state.order_id, state.avg_fill_price, state.price, market_id,
                 tx_hashes=None,
+                token_id=state.token_id,
+                side=_gtc_side,
+                position_shares_before=position.shares,
+                claimed_size_filled=state.size_filled,
             )
             # Phase 2 + Fix #2: 虚假成交检测 → 取消订单 + 清理 state 防止死循环
             # 复盘 (2026-05-03 00:37): 旧代码 state.size_filled=0 + return 让下轮 poll
@@ -1300,6 +1402,10 @@ class OrderManager:
             real_sell_price = await self._resolve_fill_price(
                 result.order_id, result.avg_fill_price, actual_sell_price, market_id,
                 tx_hashes=result.tx_hashes,
+                token_id=position.token_id,
+                side=result.side or "SELL",
+                position_shares_before=position.shares,
+                claimed_size_filled=result.size_matched,
             )
             # Phase 2: 虚假成交检测 → 不 record_sell，position 保留待真实成交或结算
             if real_sell_price < 0:
@@ -1380,6 +1486,10 @@ class OrderManager:
         real_buy_price = await self._resolve_fill_price(
             result.order_id, result.avg_fill_price, actual_buy_price, market_id,
             tx_hashes=result.tx_hashes,
+            token_id=position.token_id,
+            side="BUY",
+            position_shares_before=position.shares,
+            claimed_size_filled=result.size_matched,
         )
         # Phase 2: 虚假成交检测（买回 UP 路径）→ 跳过 record_sell
         if real_buy_price < 0:
