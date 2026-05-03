@@ -819,15 +819,22 @@ class OrderManager:
             real_price = await self._resolve_fill_price(
                 result.order_id, result.avg_fill_price, exit_price, market_id
             )
-            # Phase 2: 虚假成交检测（real_price < 0）→ 不 record_sell，让位置保持 LIVE
+            # Phase 2 + Fix #2: 虚假成交检测 → 立刻取消订单防止重复轮询
+            # 复盘 (2026-05-03 00:37): 同一 order_id 重复触发 FILL_VERIFY_FAIL 3 次,
+            # 因为旧代码保留 state 让下轮 poll → CLOB 又报 matched → 又触发 FAIL → 死循环
             if real_price < 0:
                 logger.error(
-                    f"虚假成交检测：跳过 record_sell，位置保持 LIVE "
+                    f"虚假成交检测（立即）：取消订单 {result.order_id[:16]} 并放弃 "
                     f"市场={market_id[:20]}"
                 )
-                state.status = "LIVE"
-                self._exit_gtc[market_id] = state
-                return "live"
+                try:
+                    await self.client.cancel_order(result.order_id)
+                except Exception as _e_cancel:
+                    logger.warning(
+                        f"取消虚假订单失败 {result.order_id[:16]}: {_e_cancel}"
+                    )
+                # 不加入 _exit_gtc，下轮 compute_exit 会重新评估并下新单
+                return "failed"
             # SELL UP 退出：传 1-buy_up_price 作为 DN 等价退出价，确保 P&L 计算正确
             record_exit_price = (1.0 - real_price) if is_sell_up else real_price
             self.pos_mgr.record_sell(market_id, record_exit_price, signal.exit_reason)
@@ -864,14 +871,23 @@ class OrderManager:
             real_price = await self._resolve_fill_price(
                 state.order_id, state.avg_fill_price, state.price, market_id
             )
-            # Phase 2: 虚假成交检测 → 不 record_sell，让 GTC state 继续 poll 等真实成交
+            # Phase 2 + Fix #2: 虚假成交检测 → 取消订单 + 清理 state 防止死循环
+            # 复盘 (2026-05-03 00:37): 旧代码 state.size_filled=0 + return 让下轮 poll
+            # 仍然返回相同 matched 值 → 同一 order_id 重复触发 FAIL 3 次浪费配额。
+            # 现在立刻 cancel 订单清除 CLOB 端状态 + pop 本地 state，让下轮 compute_exit
+            # 重新评估并下新单（如果 position 仍需退出）。
             if real_price < 0:
                 logger.error(
-                    f"虚假成交检测（polled）：跳过 record_sell，state 保持 LIVE 等下轮 "
+                    f"虚假成交检测（polled）：取消订单 {state.order_id[:16]} 清理 state "
                     f"市场={market_id[:20]}"
                 )
-                # state.size_filled 已被 _poll_gtc_fill 错误更新，重置避免下轮再触发
-                state.size_filled = 0
+                try:
+                    await self.client.cancel_order(state.order_id)
+                except Exception as _e_cancel:
+                    logger.warning(
+                        f"取消虚假订单失败 {state.order_id[:16]}: {_e_cancel}"
+                    )
+                self._exit_gtc.pop(market_id, None)  # 清除 state 防止重复 poll
                 return False
             exit_reason = state.slug or signal.exit_reason  # 从 slug 还原退出原因
             is_sell_up_exit = getattr(state, 'entry_side', 'BUY') == "SELL"
