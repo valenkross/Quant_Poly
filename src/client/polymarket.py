@@ -42,6 +42,10 @@ class OrderResult:
     token_id: str
     size_matched: float = 0.0  # 实际成交份额（FAK 部分成交时 < size）
     avg_fill_price: float = 0.0  # 实际平均成交价 (takingAmount/makingAmount)；0 表示未知，调用方用 price 兜底
+    # gengar 模式：USDC 余额 snapshot 验证（事中拦截，与 Phase 4 链上验证互补）
+    # balance_delta: BUY 为正（花费），SELL 为负（收入），None 表示未验证
+    balance_delta: Optional[float] = None
+    verified_by: str = ""  # "clob"（默认）/ "balance"（ghost-fill 兜底）/ "chain"（Phase 4 仲裁）
 
 
 class PolymarketClient:
@@ -60,6 +64,8 @@ class PolymarketClient:
         self._ob_manager = None  # 注入后 dry-run 可检查订单簿深度
         self.last_error_msg: str = ""  # 最近一次下单错误信息（供调用方解析）
         self._session: Optional[aiohttp.ClientSession] = None  # aiohttp 连接池
+        # gengar balance snapshot 串行化锁：防 ghost-fill 3s 窗口被其他订单污染
+        self._order_lock = asyncio.Lock()
 
     def set_ob_manager(self, ob_manager) -> None:
         """注入订单簿管理器（dry-run 模拟用）。"""
@@ -530,6 +536,33 @@ class PolymarketClient:
                 size_matched=matched,
             )
 
+        # gengar 模式：实盘下单前 snapshot USDC 余额（事中拦截 fake fill 的第二道防线）
+        # 与 Phase 4 链上验证互补：链上 RPC 失败时 balance 兜底；并发多笔时 chain 精确
+        # 用 _order_lock 串行化下单 + balance 验证窗口，防多市场并发污染 snapshot
+        async with self._order_lock:
+            balance_before: Optional[float] = None
+            try:
+                _bb = await asyncio.to_thread(self.get_balance)
+                if _bb >= 0:
+                    balance_before = _bb
+            except Exception as _e_bb:
+                logger.debug(f"[BAL_SNAP] before snapshot 失败: {_e_bb}")
+            return await self._place_limit_order_locked(
+                token_id, side, price, size, order_type,
+                rounded_size, balance_before,
+            )
+
+    async def _place_limit_order_locked(
+        self,
+        token_id: str,
+        side: str,
+        price: float,
+        size: float,
+        order_type: OrderType,
+        rounded_size: float,
+        balance_before: Optional[float],
+    ) -> Optional[OrderResult]:
+        """实际下单逻辑（持有 _order_lock 期间执行）。"""
         try:
             # CTF Exchange V2：绕过旧签名库，直接用 EIP-712 V2 格式签单
             order_dict = self._sign_v2_order(token_id, side, round(price, 2), rounded_size)
@@ -592,11 +625,13 @@ class PolymarketClient:
                     f"成交确认: {side} {size_matched:.2f}/{size:.2f}份 "
                     f"limit={price:.3f} 实际成交价={avg_fill:.3f} id={order_id}"
                 )
-                return OrderResult(
+                _result = OrderResult(
                     order_id=order_id, status=status, price=price,
                     size=size, side=side, token_id=token_id,
                     size_matched=size_matched, avg_fill_price=avg_fill,
+                    verified_by="clob",
                 )
+                return await self._attach_balance_delta(_result, balance_before)
 
             # GTC: 下单成功即返回（status=LIVE），成交由调用方轮询
             size_matched = 0.0
@@ -608,14 +643,23 @@ class PolymarketClient:
                 f"GTC 下单成功: {side} {size:.2f} @ {price:.2f} "
                 f"id={order_id} status={status} matched={size_matched:.0f} avg_fill={avg_fill:.3f}"
             )
-            return OrderResult(
+            _result = OrderResult(
                 order_id=order_id, status=status, price=price,
                 size=size, side=side, token_id=token_id,
                 size_matched=size_matched, avg_fill_price=avg_fill,
+                verified_by="clob",
             )
+            # GTC LIVE 状态尚未成交，无需 balance verification（避免误读尚未到账）
+            if size_matched > 0:
+                return await self._attach_balance_delta(_result, balance_before)
+            return _result
         except Exception as e:
             self.last_error_msg = str(e)
             logger.error(f"下单失败: {e}")
+            # gengar ghost-fill 检测：API 异常但实际可能成交
+            ghost = await self._check_ghost_fill(balance_before, side, price, size, token_id)
+            if ghost is not None:
+                return ghost
             return None
 
     def _parse_avg_fill_price(
@@ -679,6 +723,109 @@ class PolymarketClient:
                     await asyncio.sleep(0.5)
         logger.warning(f"无法查询成交量，使用请求量 {fallback_size:.2f} 作为 fallback")
         return fallback_size
+
+    async def _balance_snapshot(self, label: str = "") -> Optional[float]:
+        """异步包装 sync get_balance；查询失败返回 None（不阻塞主流程）。"""
+        try:
+            bal = await asyncio.to_thread(self.get_balance)
+            if bal >= 0:
+                return bal
+        except Exception as e:
+            logger.debug(f"[BAL_SNAP {label}] 查询失败: {e}")
+        return None
+
+    async def _attach_balance_delta(
+        self,
+        result: OrderResult,
+        balance_before: Optional[float],
+    ) -> OrderResult:
+        """成交后写入 balance_delta（事后核对，不覆盖 size_matched/avg_fill）。"""
+        if balance_before is None:
+            return result
+        # 等待 0.5s 让 CLOB 内部 settlement 反映到 collateral balance
+        await asyncio.sleep(0.5)
+        balance_after = await self._balance_snapshot("after")
+        if balance_after is None:
+            return result
+        # BUY: spent > 0；SELL: spent < 0
+        spent = round(balance_before - balance_after, 4)
+        result.balance_delta = spent
+        # 一致性日志（不修改 result，仅警报）：
+        # BUY 期望 spent ≈ size_matched × avg_fill（4 位小数容差 1c）
+        # SELL 期望 spent ≈ -(size_matched × avg_fill)
+        try:
+            sign = 1.0 if result.side.upper() == "BUY" else -1.0
+            expected = sign * result.size_matched * (result.avg_fill_price or result.price)
+            diff = abs(spent - expected)
+            if diff > 0.50 and abs(expected) > 0.01:
+                logger.warning(
+                    f"[BAL_DRIFT] {result.side} order={result.order_id[:16]} "
+                    f"expected={expected:+.3f} actual={spent:+.3f} diff={diff:.3f} "
+                    f"→ Phase 4 / FILL_LIE 应介入"
+                )
+            else:
+                logger.info(
+                    f"[BAL_OK] {result.side} order={result.order_id[:16]} "
+                    f"expected={expected:+.3f} actual={spent:+.3f}"
+                )
+        except Exception:
+            pass
+        return result
+
+    async def _check_ghost_fill(
+        self,
+        balance_before: Optional[float],
+        side: str,
+        price: float,
+        size: float,
+        token_id: str,
+    ) -> Optional[OrderResult]:
+        """gengar 模式：异常路径下检测"看似失败实际成交"。
+
+        逻辑：sleep 3s 等 settlement → 再读余额 → 差额 > $1 → 视为已成交。
+        返回 ghost OrderResult（status=MATCHED 兼容下游 FAK 完成路径）或 None。
+
+        注意：3s 期间若有其他订单并发执行会污染 snapshot。本模式假设单订单串行。
+        OrderManager 不应对 status=GHOST_MATCHED 走 GTC 轮询/撤单路径。
+        """
+        if balance_before is None:
+            return None
+        await asyncio.sleep(3.0)
+        balance_after = await self._balance_snapshot("ghost")
+        if balance_after is None:
+            return None
+        spent = round(balance_before - balance_after, 4)
+        # BUY 期望 spent > 0；SELL 期望 spent < 0
+        is_buy = side.upper() == "BUY"
+        meaningful = (is_buy and spent > 1.0) or (not is_buy and spent < -1.0)
+        if not meaningful:
+            return None
+        # 反推 size_matched（用 balance_delta / price，作为粗估）
+        # BUY 用整数（CTF token 整份），SELL 保留 2 位（与 sell-back 残余一致）
+        amount_usdc = abs(spent)
+        if is_buy:
+            est_size = max(1, int(amount_usdc / max(price, 0.01)))
+        else:
+            est_size = round(amount_usdc / max(1 - price, 0.01), 2)
+        loop = asyncio.get_running_loop()
+        ghost_id = f"ghost-{int(loop.time() * 1000)}"
+        logger.warning(
+            f"👻 GHOST_FILL: {side} 报错但 USDC 余额变化 {spent:+.3f}（{balance_before:.2f}→{balance_after:.2f}）"
+            f" → 估算成交 {est_size}份 @ {price:.3f} token={token_id[:16]} "
+            f"（status=MATCHED 强制走 FAK 完成路径，避免 GTC 轮询无效 order_id）"
+        )
+        return OrderResult(
+            order_id=ghost_id,
+            status="MATCHED",  # 兼容 FAK 已成交路径，OrderManager 不会去 poll/cancel
+            price=price,
+            size=size,
+            side=side,
+            token_id=token_id,
+            size_matched=float(est_size),
+            avg_fill_price=price,  # 粗估用 limit price，Phase 3/4 验证时会修正
+            balance_delta=spent,
+            verified_by="balance",
+        )
 
     async def get_order_status(self, order_id: str) -> Optional[dict]:
         """查询 GTC 订单当前状态（实盘用，dry-run 由 OrderManager 模拟）。"""
