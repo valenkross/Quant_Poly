@@ -125,8 +125,14 @@ class SignalAggregator:
         # Hard SL: bid 跌穿 entry × (1 - threshold) 立即 IOC SELL
         hard_sl_cfg = risk_cfg.get("hard_bid_stop", {})
         self.hard_sl_enabled = hard_sl_cfg.get("enabled", True)
-        self.hard_sl_threshold = hard_sl_cfg.get("threshold_pct", 0.20)
+        self.hard_sl_threshold = hard_sl_cfg.get("threshold_pct", 0.04)
         self.hard_sl_activation_s = hard_sl_cfg.get("activation_seconds", 90)
+        # Spike protection: 5s 滚动窗口内 bid 跌 > 8% 立即退（不受 activation 限制）
+        # 防 informed flow / news / big seller 砸盘的 90s 自由下跌期
+        self.spike_window_s = hard_sl_cfg.get("spike_window_seconds", 5)
+        self.spike_drop_pct = hard_sl_cfg.get("spike_drop_pct", 0.08)
+        # bid 历史缓存：market_id → [(timestamp, bid), ...]，按 spike_window 自动清理
+        self._bid_history: dict[str, list] = {}
         # Force flatten: 临近结算强退（防 #2140420 SETTLE @0 类灾难）
         ff_cfg = risk_cfg.get("force_flatten", {})
         self.force_flatten_enabled = ff_cfg.get("enabled", True)
@@ -1209,9 +1215,39 @@ class SignalAggregator:
         except Exception as _e_diag:
             logger.debug(f"POS-DIAG 异常: {_e_diag}")
 
+        # ====== 0.0a: SPIKE protection (5s rolling window 8% drop) ======
+        # 2026-05-03 #2141320 教训：90s activation 期间 bid 直接跌 30%（informed flow）
+        # 修复：5s 内 bid 跌 8% 立即退，不依赖 activation
+        # 8% in 5s 不是 spread 噪音，必然是市场反应（news / big seller / 流动性消失）
+        if (self.hard_sl_enabled and sell_price > 0 and position.entry_ts > 0):
+            import time as _t_spike
+            _now_spike = _t_spike.time()
+            _hist = self._bid_history.setdefault(market.market_id, [])
+            _hist.append((_now_spike, sell_price))
+            # 时间窗外的旧记录清理（防 dict 无限增长）
+            _cutoff = _now_spike - self.spike_window_s
+            while _hist and _hist[0][0] < _cutoff:
+                _hist.pop(0)
+            # 至少需要 2 个数据点才能计算下跌
+            if len(_hist) >= 2:
+                _max_bid_in_win = max(b for _, b in _hist)
+                if _max_bid_in_win > 0:
+                    _spike_drop = (_max_bid_in_win - sell_price) / _max_bid_in_win
+                    if _spike_drop >= self.spike_drop_pct:
+                        logger.warning(
+                            f"⚡ HARD_SL_SPIKE: {position.direction} 市场={market.market_id[:20]} "
+                            f"max_bid_5s={_max_bid_in_win:.3f} cur_bid={sell_price:.3f} "
+                            f"drop={_spike_drop:.1%} in {self.spike_window_s}s ≥ {self.spike_drop_pct:.0%} "
+                            f"→ informed flow / news 跳水，立即 FAK 强退"
+                        )
+                        return self._sell_signal(
+                            market, position, sell_price, vol, time_remaining,
+                            exit_reason="hard_sl", edge=0.0
+                        )
+
         # ====== 0.0: P0 硬性 P&L 止损（最高优先级，先于所有其他逻辑）======
         # 2026-05-03 加固：复盘平均 LOSS=-41.8%、最大 LOSS=-97.1%（数学期望负）
-        # 借鉴 Homerun stop_loss_pct=4% 但二元市场跌穿不归路，用 20% 硬封顶 + bid 价
+        # 借鉴 Homerun stop_loss_pct=4%（v3 调优后采纳 4% — 二元市场方向错就退，不赌反弹）
         # （Homerun 用 mid 是 bug 我们不抄）
         # ★ 三道独立硬底，任一触发即 FAK 立即出场，防 -50%~-97% 灾难性单笔
         if (self.hard_sl_enabled and sell_price > 0 and position.avg_price > 0

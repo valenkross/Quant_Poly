@@ -194,10 +194,15 @@ risk:
   # 三道独立硬底，先于其他止损（chainlink/btc_reversal）触发
   hard_bid_stop:
     enabled: true
-    threshold_pct: 0.15       # bid 跌穿 entry × 0.85 立即 IOC SELL（15% 硬底）
-                              # 2026-05-03 #2141235 实战：20% 触发但 FAK 滑点 11c
-                              # → 实际损失 33%。降 15% 给滑点留缓冲，目标实际损失 ≤ 25%
-    activation_seconds: 90    # 入场后 90s 不武装（防 spread 噪音砸出）
+    # 2026-05-03 三轮调优：
+    #   v1 (20%): #2141235 触发 21.5%, 滑点 33%
+    #   v2 (15%): 给滑点留缓冲，但 90s 内快速跳水 #2141320 仍 -30%
+    #   v3 (4%): 借鉴 Homerun 哲学 — 方向错就立即退，不等"也许会反弹"
+    #   spike protection: 不受 activation 限制，5s 跌 8% 立即出（防 informed flow）
+    threshold_pct: 0.04          # bid 跌穿 entry × 0.96 立即 IOC SELL（4% 硬底）
+    activation_seconds: 90       # 入场后 90s 不武装（防 spread 噪音）
+    spike_window_seconds: 5      # 5s rolling 窗口
+    spike_drop_pct: 0.08         # 5s 内 bid 跌 8% 立即退（不等 activation）
   force_flatten:
     enabled: true
     min_5m_seconds: 30        # 5min 市场最后 30s 强退（防 SETTLE @0 灾难）
