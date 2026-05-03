@@ -2,7 +2,7 @@ network:
   chain_id: 137
   clob_host: "https://clob.polymarket.com"
   gamma_host: "https://gamma-api.polymarket.com"
-  proxy: "http://127.0.0.1:7890"   # Clash 本地 HTTP 代理（仅用于 CLOB 下单）
+  proxy: ""   # 空=直连（AWS Ireland 等海外节点）；本地中国环境改 "http://127.0.0.1:7890"
 
 strategy:
   min_edge: 0.08          # 最小入场 edge（v10: 0.10→0.08 放宽，低波动期主信号更易触发）
