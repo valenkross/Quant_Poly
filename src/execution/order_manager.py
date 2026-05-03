@@ -1306,11 +1306,29 @@ class OrderManager:
                     )
                     # 修正 position_manager 中的份额记录
                     if position.shares > actual_bal * 1.5:
-                        position.shares = actual_bal
-                        logger.warning(
-                            f"持仓份额修正: {old_shares:.2f} → {actual_bal:.4f} "
-                            f"(检测到双重记录) 市场={market_id[:20]}"
+                        # Bug 修复（2026-05-03 复盘 #2139260）:
+                        # 链上余额骤降说明前序 SELL 真成交但 record_sell 被
+                        # FILL_VERIFY_FAIL / CHAIN_CONFIRM_NO_FILL 等路径漏记。
+                        # 直接 position.shares = actual_bal 会让 trades.csv
+                        # 永远缺这笔 SELL 收入（实测 #2139260 漏记 $3.34）。
+                        # 修复：强制 record_sell 把缺失的份额记账。
+                        missing_sold = position.shares - actual_bal
+                        fallback_price = (
+                            _rest_true_bid if (_rest_true_bid and _rest_true_bid > 0)
+                            else (actual_sell_price if actual_sell_price > 0 else sell_price)
                         )
+                        logger.warning(
+                            f"持仓份额修正: {position.shares:.2f} → {actual_bal:.4f} "
+                            f"(检测到链上余额骤降，前序 SELL 真成交但漏记) "
+                            f"→ 强制 record_sell 漏掉的 {missing_sold:.2f}份 "
+                            f"@{fallback_price:.3f} 市场={market_id[:20]}"
+                        )
+                        self.pos_mgr.record_sell(
+                            market_id, fallback_price,
+                            exit_reason="chain_drift_force_record",
+                            sold_shares=missing_sold,
+                        )
+                        # record_sell 已更新 pos.shares 或删除 pos；不再手动调
                 else:
                     # 无法解析余额（API格式变化） → 保守降5%重试
                     sell_shares = round(sell_shares * 0.95, 2)
