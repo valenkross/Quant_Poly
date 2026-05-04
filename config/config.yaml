@@ -261,7 +261,7 @@ arbitrage:
   fee_rate: 0.02             # Polymarket 赢方手续费（保守 2%）
   min_profit_usdc: 0.10      # 最小净利润（USDC，0.05→0.10 收紧）— 至少 10c 净利才下单
   min_profit_pct: 0.05       # 最小净利率（2.0%→5.0% 收紧）— 只挑明显划算的机会
-  max_order_usdc: 3.0        # 单次套利最大金额（5→3 收紧）— 单笔曝险不超过 $3
+  max_order_usdc: 4.0        # 单次套利最大金额（3→4 微调，过 risk_mgr 2.5 USDC 最小下单门槛）
   min_seconds_remaining: 180 # 距结算 < 180s 不套利（120→180 收紧）— 留更多时间让两腿都成交
   cooldown_s: 60             # 同一市场冷却（30→60 收紧）— 减少同市场频次
 
