@@ -172,12 +172,12 @@ execution:
 
   # 提前退出参数（v3.1 — 混合策略：提前退出 + 持仓到结算）
   # 提前退出只在利润够大时触发（覆盖结算风险），否则持仓让结算决定
-  exit_target_pct: 0.30   # 目标利润 30%（只有大幅领先才提前锁利）
+  exit_target_pct: 0.50   # 目标利润 50%（May04 30→50：让赢单跑得更远，HARD_SL 兜底足够安全）
   exit_stop_loss_pct: 0.10  # 止损 10%（已被 spread 检查覆盖，基本不触发）
   exit_min_edge: 0.005    # Edge 低于此值时退出（市场修正完成）
   exit_time_s: 30         # 结算前 30s 有利润时退出（不赌结算）
   exit_bayesian_flip_threshold: 0.04  # 贝叶斯翻转阈值：对手 edge > 4c → 后验翻转 → 立即止损（原0.05，降低更早触发）
-  bellman_overpriced_margin: 0.06   # Bellman超价退出：bid超公允价值此幅度→止盈（覆盖2%手续费+4c缓冲）
+  bellman_overpriced_margin: 0.12   # Bellman超价退出：bid超公允价值此幅度→止盈（May04 0.06→0.12：fv 模型偏保守，需更明显溢价才退出）
   closing_loss_pct: 0.25            # 临近结算止损：T<90s + BTC确认方向 + 亏损>25% → 强制FAK（忽略spread）
 
 risk:
