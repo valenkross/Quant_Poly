@@ -24,6 +24,8 @@
 
 import logging
 import math
+import time as _t_mod
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Optional
@@ -214,9 +216,107 @@ class SignalAggregator:
         self.chainlink_direction_check = defense_cfg.get("chainlink_direction_check", True)
         self._chainlink_feed: Optional[ChainlinkFeed] = None  # 外部注入
 
+        # ====== Token 级 OB 健康分（May04 信号质量优化 P1）======
+        # 30s 内出现过 OB 不健康事件（staleness>5s 或 imbalance 极端 ≤0.02/≥0.98）的市场，
+        # 信号置信度衰减；连续 ≥3 次直接信号置零。
+        # 动机：#2146561 1min 内 13 次 OBI=1.000（一侧空），系统照常出信号。
+        ob_health_cfg = strat.get("ob_health", {})
+        self.ob_health_enabled = ob_health_cfg.get("enabled", True)
+        self.ob_health_window_s = float(ob_health_cfg.get("window_s", 30.0))
+        self.ob_health_stale_s = float(ob_health_cfg.get("stale_threshold_s", 5.0))
+        self.ob_health_extreme_imb = float(ob_health_cfg.get("extreme_imbalance", 0.02))  # 0.02/0.98
+        self.ob_health_degrade_mult = float(ob_health_cfg.get("degrade_multiplier", 0.5))
+        self.ob_health_block_count = int(ob_health_cfg.get("block_event_count", 3))
+        # market_id → deque[timestamp]（不健康事件）
+        self._ob_health_events: dict[str, deque] = {}
+
     def set_chainlink_feed(self, feed: ChainlinkFeed) -> None:
         """注入 Chainlink 喂价源（由 TradingEngine 在启动时调用）。"""
         self._chainlink_feed = feed
+
+    # ------------------------------------------------------------------
+    # Token 级 OB 健康分（May04 信号质量优化 P1）
+    # ------------------------------------------------------------------
+    def _ob_health_multiplier(
+        self,
+        market: "Market",
+        ob_manager: OrderbookManager,
+    ) -> float:
+        """
+        基于市场两侧 token 的 OB 健康度返回 confidence 乘数。
+
+        不健康判定（任一即可）：
+          - book 不存在或 last_update 为 0
+          - book 数据陈旧（now - last_update > stale_threshold_s）
+          - book.imbalance(5) 极端（≤ extreme_imb 或 ≥ 1 - extreme_imb）— 一侧深度枯竭
+
+        统计 30s 滚动窗口内的不健康事件数：
+          - 0 次 → 1.0（正常）
+          - 1-2 次 → degrade_multiplier（默认 0.5，衰减置信度）
+          - ≥ block_count 次 → 0.0（直接置零，触发 min_confidence 拦截）
+        """
+        if not self.ob_health_enabled:
+            return 1.0
+
+        now = _t_mod.time()
+        market_id = market.market_id
+        events = self._ob_health_events.setdefault(market_id, deque())
+
+        # 清理过期事件
+        cutoff = now - self.ob_health_window_s
+        while events and events[0] < cutoff:
+            events.popleft()
+
+        # 当前是否不健康
+        is_unhealthy = False
+        unhealthy_reason = ""
+        for token_id, label in (
+            (market.token_id_up, "UP"),
+            (market.token_id_down, "DOWN"),
+        ):
+            book = ob_manager.get_book(token_id)
+            if book is None:
+                is_unhealthy = True
+                unhealthy_reason = f"{label}_no_book"
+                break
+            if book.last_update <= 0:
+                is_unhealthy = True
+                unhealthy_reason = f"{label}_never_updated"
+                break
+            age = now - book.last_update
+            if age > self.ob_health_stale_s:
+                is_unhealthy = True
+                unhealthy_reason = f"{label}_stale_{age:.1f}s"
+                break
+            try:
+                imb = book.imbalance(depth=5)
+            except Exception:
+                imb = None
+            if imb is not None and (
+                imb <= self.ob_health_extreme_imb
+                or imb >= (1.0 - self.ob_health_extreme_imb)
+            ):
+                is_unhealthy = True
+                unhealthy_reason = f"{label}_imb_{imb:.3f}"
+                break
+
+        if is_unhealthy:
+            events.append(now)
+
+        n = len(events)
+        if n >= self.ob_health_block_count:
+            logger.info(
+                f"⚠️ OB_HEALTH_BLOCK 市场={market_id[:16]} "
+                f"30s内不健康事件={n} 最近原因={unhealthy_reason or 'n/a'} → conf×0"
+            )
+            return 0.0
+        if n >= 1:
+            logger.debug(
+                f"OB_HEALTH_DEGRADED 市场={market_id[:16]} "
+                f"30s内不健康事件={n} 最近原因={unhealthy_reason or 'n/a'} → conf×{self.ob_health_degrade_mult}"
+            )
+            return self.ob_health_degrade_mult
+        return 1.0
 
     # ------------------------------------------------------------------
     # 信号确认周期（wuli238 P0-a）
@@ -809,6 +909,12 @@ class SignalAggregator:
 
         # ====== 信心系数 ======
         confidence = self._compute_confidence(edge_direction, btc_feed, obi_raw)
+
+        # ====== Token 级 OB 健康分（May04 信号质量优化 P1）======
+        # 衰减或置零来自 OB 数据不稳定市场的信号置信度
+        _ob_health_mult = self._ob_health_multiplier(market, ob_manager)
+        if _ob_health_mult < 1.0:
+            confidence *= _ob_health_mult
 
         # ====== 偏移幅度对信心的调节（v6 — 阈值放宽到 0.005）======
         # 偏移 < 0.005% 是"极度静止"，适度降低信心；

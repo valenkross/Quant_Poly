@@ -77,6 +77,14 @@ class GateConfig:
     direction_guard_prob_min: float = 0.55
     obi_imbalance_max: float = 0.88
     edge_persistence_ms: int = 250
+    # 方向确认窗自适应（May04 信号质量优化 P3）
+    # edge < edge_persistence_low_edge_threshold → edge_persistence_low_edge_ms（更长等待）
+    # edge ≥ edge_persistence_high_edge_threshold → edge_persistence_ms（基础值）
+    # 中间区段线性插值
+    edge_persistence_adaptive: bool = True
+    edge_persistence_low_edge_ms: int = 1500
+    edge_persistence_low_edge_threshold: float = 0.10
+    edge_persistence_high_edge_threshold: float = 0.15
 
     # P1
     spread_widening_window_s: float = 5.0
@@ -295,30 +303,59 @@ def _check_obi_imbalance(ctx: EntryGateContext, market, signal, ob_manager, _btc
     return None
 
 
+def _required_persistence_ms(cfg: GateConfig, edge: float) -> int:
+    """
+    自适应 edge_persistence 阈值（May04 信号质量优化 P3）。
+
+    规则：
+      edge < low_edge_threshold (默认 0.10) → low_edge_ms（默认 1500ms，长确认）
+      edge ≥ high_edge_threshold (默认 0.15) → edge_persistence_ms（默认 250ms，快速跟）
+      中间区段：线性插值
+    """
+    if not cfg.edge_persistence_adaptive:
+        return cfg.edge_persistence_ms
+    base_ms = cfg.edge_persistence_ms
+    long_ms = cfg.edge_persistence_low_edge_ms
+    lo = cfg.edge_persistence_low_edge_threshold
+    hi = cfg.edge_persistence_high_edge_threshold
+    if hi <= lo:
+        return base_ms
+    e = abs(edge or 0.0)
+    if e <= lo:
+        return long_ms
+    if e >= hi:
+        return base_ms
+    # 线性插值（lo→long_ms, hi→base_ms）
+    t = (e - lo) / (hi - lo)
+    return int(round(long_ms + t * (base_ms - long_ms)))
+
+
 def _check_edge_persistence(ctx: EntryGateContext, market, signal, *_) -> Optional[tuple]:
-    """edge 必须持续 ≥ N ms 高于 min_edge — 防瞬时 spike 误入。"""
+    """edge 必须持续 ≥ N ms 高于 min_edge — 防瞬时 spike 误入。N 随 edge 大小自适应。"""
     direction = getattr(signal, "direction", "")
     if direction not in ("UP", "DOWN"):
         return None
     key = f"{market.market_id}:{direction}"
     now_ms = int(time.time() * 1000)
+    edge_val = float(getattr(signal, "edge", 0.0) or 0.0)
+    required_ms = _required_persistence_ms(ctx.config, edge_val)
     first_seen_ms = ctx.edge_first_seen.get(key)
     if first_seen_ms is None:
         # 第一次看到这个方向的 edge — 记录开始时间，不放行
         ctx.edge_first_seen[key] = now_ms
         return (
             "edge_persistence",
-            ctx.config.edge_persistence_ms,
+            required_ms,
             0,
-            "edge 首次出现，需持续验证",
+            f"edge={edge_val:.3f} 首次出现，需持续 {required_ms}ms",
         )
     persisted_ms = now_ms - first_seen_ms
-    if persisted_ms < ctx.config.edge_persistence_ms:
+    if persisted_ms < required_ms:
         return (
             "edge_persistence",
-            ctx.config.edge_persistence_ms,
+            required_ms,
             persisted_ms,
-            f"edge 已持续 {persisted_ms}ms 不足 {ctx.config.edge_persistence_ms}ms",
+            f"edge={edge_val:.3f} 已持续 {persisted_ms}ms 不足 {required_ms}ms",
         )
     return None
 
