@@ -131,8 +131,12 @@ class SignalAggregator:
         # 防 informed flow / news / big seller 砸盘的 90s 自由下跌期
         self.spike_window_s = hard_sl_cfg.get("spike_window_seconds", 5)
         self.spike_drop_pct = hard_sl_cfg.get("spike_drop_pct", 0.08)
-        # bid 历史缓存：market_id → [(timestamp, bid), ...]，按 spike_window 自动清理
+        # Medium-window SL（v4 NEW）: 30s 内跌 15% 立即退，救 5-30s 盲区
+        self.medium_window_s = hard_sl_cfg.get("medium_window_seconds", 30)
+        self.medium_drop_pct = hard_sl_cfg.get("medium_drop_pct", 0.15)
+        # bid 历史缓存：market_id → [(timestamp, bid), ...]，按最长窗口自动清理
         self._bid_history: dict[str, list] = {}
+        self._bid_history_max_age_s = max(self.spike_window_s, self.medium_window_s)
         # Force flatten: 临近结算强退（防 #2140420 SETTLE @0 类灾难）
         ff_cfg = risk_cfg.get("force_flatten", {})
         self.force_flatten_enabled = ff_cfg.get("enabled", True)
@@ -1215,30 +1219,49 @@ class SignalAggregator:
         except Exception as _e_diag:
             logger.debug(f"POS-DIAG 异常: {_e_diag}")
 
-        # ====== 0.0a: SPIKE protection (5s rolling window 8% drop) ======
-        # 2026-05-03 #2141320 教训：90s activation 期间 bid 直接跌 30%（informed flow）
-        # 修复：5s 内 bid 跌 8% 立即退，不依赖 activation
-        # 8% in 5s 不是 spread 噪音，必然是市场反应（news / big seller / 流动性消失）
+        # ====== 0.0a: SPIKE + MEDIUM protection (3 层 SL 覆盖盲区) ======
+        # 2026-05-04 v4 增加 medium-window SL（30s/15%），覆盖 5-30s 慢崩盲区
+        # 实战教训：4 笔 LOSS 全部 hold < 90s，spike 5s 太短抓不到累计崩跌
+        # 三层覆盖：5s/8%（跳水）→ 30s/15%（中速崩）→ 90s+/4%（慢性下跌）
         if (self.hard_sl_enabled and sell_price > 0 and position.entry_ts > 0):
             import time as _t_spike
             _now_spike = _t_spike.time()
             _hist = self._bid_history.setdefault(market.market_id, [])
             _hist.append((_now_spike, sell_price))
-            # 时间窗外的旧记录清理（防 dict 无限增长）
-            _cutoff = _now_spike - self.spike_window_s
-            while _hist and _hist[0][0] < _cutoff:
+            # 按最长窗口（默认 30s）清理（防 dict 无限增长）
+            _cutoff_long = _now_spike - self._bid_history_max_age_s
+            while _hist and _hist[0][0] < _cutoff_long:
                 _hist.pop(0)
-            # 至少需要 2 个数据点才能计算下跌
+
             if len(_hist) >= 2:
-                _max_bid_in_win = max(b for _, b in _hist)
-                if _max_bid_in_win > 0:
-                    _spike_drop = (_max_bid_in_win - sell_price) / _max_bid_in_win
-                    if _spike_drop >= self.spike_drop_pct:
+                # 第 1 层：SPIKE（5s 窗 / 8% 阈值，informed flow）
+                _spike_cutoff = _now_spike - self.spike_window_s
+                _spike_records = [(t, b) for t, b in _hist if t >= _spike_cutoff]
+                if _spike_records:
+                    _max_bid_5s = max(b for _, b in _spike_records)
+                    if _max_bid_5s > 0:
+                        _spike_drop = (_max_bid_5s - sell_price) / _max_bid_5s
+                        if _spike_drop >= self.spike_drop_pct:
+                            logger.warning(
+                                f"⚡ HARD_SL_SPIKE: {position.direction} 市场={market.market_id[:20]} "
+                                f"max_bid_5s={_max_bid_5s:.3f} cur_bid={sell_price:.3f} "
+                                f"drop={_spike_drop:.1%} in {self.spike_window_s}s ≥ {self.spike_drop_pct:.0%} "
+                                f"→ informed flow / news 跳水，立即 FAK 强退"
+                            )
+                            return self._sell_signal(
+                                market, position, sell_price, vol, time_remaining,
+                                exit_reason="hard_sl", edge=0.0
+                            )
+                # 第 2 层：MEDIUM（30s 窗 / 15% 阈值，BTC 反转 / 中速崩）
+                _max_bid_30s = max(b for _, b in _hist)
+                if _max_bid_30s > 0:
+                    _medium_drop = (_max_bid_30s - sell_price) / _max_bid_30s
+                    if _medium_drop >= self.medium_drop_pct:
                         logger.warning(
-                            f"⚡ HARD_SL_SPIKE: {position.direction} 市场={market.market_id[:20]} "
-                            f"max_bid_5s={_max_bid_in_win:.3f} cur_bid={sell_price:.3f} "
-                            f"drop={_spike_drop:.1%} in {self.spike_window_s}s ≥ {self.spike_drop_pct:.0%} "
-                            f"→ informed flow / news 跳水，立即 FAK 强退"
+                            f"📉 HARD_SL_MEDIUM: {position.direction} 市场={market.market_id[:20]} "
+                            f"max_bid_{self.medium_window_s}s={_max_bid_30s:.3f} cur_bid={sell_price:.3f} "
+                            f"drop={_medium_drop:.1%} in {self.medium_window_s}s ≥ {self.medium_drop_pct:.0%} "
+                            f"→ BTC 反转 / 中速崩，立即 FAK 强退"
                         )
                         return self._sell_signal(
                             market, position, sell_price, vol, time_remaining,

@@ -194,15 +194,18 @@ risk:
   # 三道独立硬底，先于其他止损（chainlink/btc_reversal）触发
   hard_bid_stop:
     enabled: true
-    # 2026-05-03 三轮调优：
-    #   v1 (20%): #2141235 触发 21.5%, 滑点 33%
-    #   v2 (15%): 给滑点留缓冲，但 90s 内快速跳水 #2141320 仍 -30%
-    #   v3 (4%): 借鉴 Homerun 哲学 — 方向错就立即退，不等"也许会反弹"
-    #   spike protection: 不受 activation 限制，5s 跌 8% 立即出（防 informed flow）
+    # 2026-05-04 v4: 三层窗口 + activation 缩短
+    #   v1-v3 (20→15→4%): 见上次 commit
+    #   v4 加 medium-window SL：30s 内跌 15% 立即退（救 90s 内的"慢崩"盲区）
+    #   v4 缩 activation 90→30：救 hold<90s 内的活动死区（4 笔 LOSS 全在 < 90s）
     threshold_pct: 0.04          # bid 跌穿 entry × 0.96 立即 IOC SELL（4% 硬底）
-    activation_seconds: 90       # 入场后 90s 不武装（防 spread 噪音）
+    activation_seconds: 30       # 30s 后武装（4% 阈值给 1.5% spread 噪音 2.5% 缓冲）
+    # 第 1 层：spike（informed flow / news）
     spike_window_seconds: 5      # 5s rolling 窗口
-    spike_drop_pct: 0.08         # 5s 内 bid 跌 8% 立即退（不等 activation）
+    spike_drop_pct: 0.08         # 5s 内跌 8%
+    # 第 2 层：medium drift（NEW，BTC 反转/中速崩，覆盖 5-30s 盲区）
+    medium_window_seconds: 30    # 30s rolling 窗口
+    medium_drop_pct: 0.15        # 30s 内跌 15%
   force_flatten:
     enabled: true
     min_5m_seconds: 30        # 5min 市场最后 30s 强退（防 SETTLE @0 灾难）
