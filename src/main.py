@@ -29,6 +29,7 @@ from src.client.polymarket import PolymarketClient
 from src.data.btc_feed import BtcFeed
 from src.data.chainlink_feed import ChainlinkFeed
 from src.data.orderbook import OrderbookManager
+from src.data.sharded_orderbook import ShardedOrderbookManager
 from src.data.ob_recorder import OrderBookRecorder
 from src.risk.entry_gates import EntryGateContext, GateConfig, check_all_gates, reset_edge_persistence
 from src.discovery.market_scanner import Market, MarketScanner
@@ -92,7 +93,14 @@ class TradingEngine:
 
         # 初始化各组件
         self.btc_feed = BtcFeed(config)
-        self.ob_manager = OrderbookManager()
+        # OB 管理器：分片版（May04，多 WS 连接降低 INVALID 影响范围）
+        # 单条 WS 订阅成功率仅 36%；分 N 条独立连接，单 INVALID 仅毁 1/N
+        # 关闭分片：config.data.ob_shards = 1（等价 OrderbookManager 行为）
+        _ob_shards = int(config.get("data", {}).get("ob_shards", 4))
+        if _ob_shards > 1:
+            self.ob_manager = ShardedOrderbookManager(num_shards=_ob_shards)
+        else:
+            self.ob_manager = OrderbookManager()
         self.scanner = MarketScanner(config)
         # L2 OB 录制器（Sprint 1 S1.2）— 异步背景任务，不阻塞主流程
         # 默认 0.5s 采样 × 10 levels × 双侧，5s batch flush 到 SQLite
