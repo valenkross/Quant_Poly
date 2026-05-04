@@ -97,10 +97,12 @@ class TradingEngine:
         # 单条 WS 订阅成功率仅 36%；分 N 条独立连接，单 INVALID 仅毁 1/N
         # 关闭分片：config.data.ob_shards = 1（等价 OrderbookManager 行为）
         _ob_shards = int(config.get("data", {}).get("ob_shards", 4))
+        _rest_prefilter = bool(config.get("data", {}).get("ob_rest_prefilter", True))
         if _ob_shards > 1:
-            self.ob_manager = ShardedOrderbookManager(num_shards=_ob_shards)
+            self.ob_manager = ShardedOrderbookManager(num_shards=_ob_shards, rest_prefilter=_rest_prefilter)
         else:
             self.ob_manager = OrderbookManager()
+            self.ob_manager.rest_prefilter_enabled = _rest_prefilter
         self.scanner = MarketScanner(config)
         # L2 OB 录制器（Sprint 1 S1.2）— 异步背景任务，不阻塞主流程
         # 默认 0.5s 采样 × 10 levels × 双侧，5s batch flush 到 SQLite

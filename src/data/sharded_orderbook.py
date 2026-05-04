@@ -42,14 +42,20 @@ class ShardedOrderbookManager:
     N=4 意味着每条连接平均 ≤3 个 token，远低于上限。
     """
 
-    def __init__(self, num_shards: int = 4) -> None:
+    def __init__(self, num_shards: int = 4, rest_prefilter: bool = True) -> None:
         if num_shards < 1:
             raise ValueError(f"num_shards 必须 ≥ 1，got {num_shards}")
         self.num_shards = num_shards
         self.shards: list[OrderbookManager] = [
             OrderbookManager() for _ in range(num_shards)
         ]
-        logger.info(f"ShardedOrderbookManager 初始化: {num_shards} 个分片")
+        # 把 rest_prefilter 开关传递到每个 shard
+        for s in self.shards:
+            s.rest_prefilter_enabled = rest_prefilter
+        logger.info(
+            f"ShardedOrderbookManager 初始化: {num_shards} 个分片, "
+            f"rest_prefilter={'on' if rest_prefilter else 'off'}"
+        )
 
     # ------------------------------------------------------------------
     # 路由

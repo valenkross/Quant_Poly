@@ -94,6 +94,9 @@ class OrderbookManager:
         self._ws: Optional[websockets.WebSocketClientProtocol] = None
         self._needs_reconnect = asyncio.Event()      # 信号: 需要重连以更新订阅
         self._rest_wakeup: Optional[asyncio.Event] = None  # 信号: 立即触发REST补偿
+        # REST 预筛开关（May04 短期方案）：订阅 WS 前先 REST probe 过滤 confirmed bad token
+        # 关闭：单条订阅成功率仅 36%（38% 是 confirmed bad）；开启预期 INVALID 比例砍到 < 10%
+        self.rest_prefilter_enabled: bool = True
 
     async def start(self) -> None:
         self._running = True
@@ -116,8 +119,88 @@ class OrderbookManager:
                     pass
         logger.info("订单簿 WebSocket 管理器已停止")
 
+    async def _rest_prefilter(self, token_ids: list[str]) -> tuple[list[str], list[str]]:
+        """
+        REST 预筛（May04 短期方案）：订阅 WS 前对每个 token 跑一次 REST `/book?token_id=X`。
+
+        分类：
+          - 200 + 非空 bids/asks → 返回 valid（预填 book，省下后续 _rest_poll_loop 一次 fetch）
+          - 404 → confirmed bad（市场已下架/不存在），立刻标 INVALID 跳过 WS
+          - 200 + 空书 → confirmed bad（市场无流动性），同上
+          - 网络错误/超时 → transient，仍走 WS 试一次（避免误杀）
+
+        返回: (valid_for_ws, confirmed_bad)
+        """
+        import aiohttp
+        import time as _t
+
+        if not token_ids:
+            return [], []
+
+        REST_URL = "https://clob.polymarket.com/book"
+        valid: list[str] = []
+        bad: list[str] = []
+
+        async def probe(session: aiohttp.ClientSession, tid: str):
+            try:
+                async with session.get(
+                    REST_URL,
+                    params={"token_id": tid},
+                    timeout=aiohttp.ClientTimeout(total=3),
+                ) as resp:
+                    if resp.status == 404:
+                        return tid, "bad", "404"
+                    if resp.status != 200:
+                        return tid, "transient", f"http_{resp.status}"
+                    data = await resp.json()
+                    bids_raw = data.get("bids", [])
+                    asks_raw = data.get("asks", [])
+                    if not bids_raw and not asks_raw:
+                        return tid, "bad", "empty_book"
+                    return tid, "ok", (bids_raw, asks_raw)
+            except asyncio.TimeoutError:
+                return tid, "transient", "timeout"
+            except Exception as e:
+                return tid, "transient", f"{type(e).__name__}"
+
+        async with aiohttp.ClientSession() as session:
+            results = await asyncio.gather(
+                *[probe(session, tid) for tid in token_ids],
+                return_exceptions=False,
+            )
+
+        for tid, status, payload in results:
+            if status == "ok":
+                # 预填 book，节省后续一次 REST 调用
+                if tid not in self._books:
+                    self._books[tid] = OrderBook(token_id=tid)
+                book = self._books[tid]
+                bids_raw, asks_raw = payload
+                book.bids = self._parse_levels(bids_raw)
+                book.asks = self._parse_levels(asks_raw)
+                book.bids.sort(key=lambda l: -l.price)
+                book.asks.sort(key=lambda l: l.price)
+                book.last_update = _t.time()
+                book.from_rest = True
+                valid.append(tid)
+            elif status == "bad":
+                bad.append(tid)
+                # 标 INVALID 用最长退避（confirmed bad 不应频繁重试）
+                self._invalid_tokens[tid] = _t.time()
+                # 设置最大重试索引 → 下次 retry 间隔取 _RETRY_SCHEDULE 最末值（120s）
+                self._invalid_retry_counts[tid] = 3
+                logger.info(f"[REST预筛拒绝] {tid[:30]}... 原因={payload}")
+            else:
+                # transient: 不知道好坏，让 WS 去试
+                valid.append(tid)
+                logger.debug(f"[REST预筛] {tid[:30]}... transient={payload}, 转 WS 重试")
+
+        if bad:
+            logger.info(f"[REST预筛] {len(valid)}/{len(token_ids)} 通过, {len(bad)} 拒绝（confirmed bad）")
+        return valid, bad
+
     async def subscribe(self, token_ids: list[str]) -> None:
-        """订阅一批 token_id 的订单簿更新。"""
+        """订阅一批 token_id 的订单簿更新。订阅前先 REST 预筛过滤掉 confirmed bad token。"""
         import time as _t
         now_ts = _t.time()
 
@@ -134,6 +217,21 @@ class OrderbookManager:
             self._ws_subscribed.discard(tid)
             retry_n = self._invalid_retry_counts.get(tid, 0)
             logger.info(f"INVALID 标记过期，允许重试: {tid[:30]}... (第{retry_n+1}次)")
+
+        # REST 预筛：仅对真正"新"且未 INVALID 的 token 跑（已订阅或已标记的不重复 probe）
+        if self.rest_prefilter_enabled:
+            new_only = [
+                tid for tid in token_ids
+                if tid not in self._subscribed
+                and tid not in self._invalid_tokens
+                and tid not in self._ws_subscribed
+            ]
+            if new_only:
+                _, bad_tokens = await self._rest_prefilter(new_only)
+                if bad_tokens:
+                    # 把 bad token 从入参剔除，下面逻辑当它们不存在
+                    bad_set = set(bad_tokens)
+                    token_ids = [tid for tid in token_ids if tid not in bad_set]
 
         new_tokens = False
         for tid in token_ids:
