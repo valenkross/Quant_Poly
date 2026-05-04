@@ -234,7 +234,7 @@ entry_gates:
   direction_guard_price_floor: 0.80
   direction_guard_prob_min: 0.55
   # P0：OBI 极端失衡（流动性枯竭）
-  obi_imbalance_max: 0.88
+  obi_imbalance_max: 0.95     # 2026-05-04 05:51 调整: 0.88 → 0.95（v6 实战 94 次过严拦截）
   # P0：edge 持续性（防瞬时 spike 误入）
   edge_persistence_ms: 250
   # P1：spread 扩张
@@ -244,7 +244,7 @@ entry_gates:
   cancel_window_s: 30.0
   cancel_size_drop_pct_max: 0.50
   # P1：OB 数据陈旧度
-  market_data_max_age_ms: 900.0
+  market_data_max_age_ms: 5000.0  # 2026-05-04 05:51 调整: 900 → 5000（v6 实战 246 次过严，Polymarket WS 间隔几秒正常）
   # P1：BTC 多窗 z-score 异常
   zscore_max: 2.0
   zscore_short_s: 300.0
