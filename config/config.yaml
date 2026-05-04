@@ -273,6 +273,17 @@ entry_gates:
   # P1：出场可行性测试（当前 size 能否压力卖回 38%）
   exit_ratio_floor: 0.38
 
+  # === Volatility Regime Gate（May05 移植 Homerun gate #12）===
+  # 来源：garfield-poly-quant VOLATILITY_REGIME_GATE.md
+  # 横盘市统计上方向预测 EV ≈ 0（实测 7 连亏 0% WR），应直接暂停
+  # 单位：BTC 年化已实现波动率（btc_feed.get_volatility 输出，BTC 历史正常 50-80%）
+  vol_regime_enabled: true
+  vol_regime_window_min: 30          # 30min 滚动 RV 窗口
+  vol_regime_low: 0.30               # RV ≤ 30% 年化 → LOW（横盘）
+  vol_regime_high: 1.20              # RV ≥ 120% → HIGH（高波动 — 当前仅日志）
+  vol_regime_extreme: 2.00           # RV ≥ 200% → EXTREME（极端 — 当前仅日志）
+  vol_regime_pause_on_low: true      # LOW 档暂停新入场（仅持仓管理）
+
 arbitrage:
   enabled: true              # 启用无套利检测
   log_only: false            # May04: 已验证 detector 准确（2183 次检测 / 150 个唯一市场）→ 切换到 EXECUTE

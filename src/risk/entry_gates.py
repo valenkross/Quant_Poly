@@ -99,6 +99,18 @@ class GateConfig:
     orderflow_min_align: float = 0.05         # S5 p_up 与方向至少 0.05 偏差
     exit_ratio_floor: float = 0.38            # 当前 bid depth 至少能吃 38% 仓位
 
+    # ── Volatility Regime Gate（May04 移植 Homerun，gate #12）──
+    # 来源：garfield-poly-quant VOLATILITY_REGIME_GATE.md
+    # 单位：BTC 年化已实现波动率（btc_feed.get_volatility 输出）
+    # 数据：BTC 历史正常 50-80% 年化；横盘极静期可降至 < 30%
+    # 横盘市统计上方向预测期望值 ≈ 0，应直接暂停入场
+    vol_regime_enabled: bool = True
+    vol_regime_window_min: int = 30           # 计算 RV 的窗口（分钟）
+    vol_regime_low: float = 0.30              # RV ≤ 30% 年化 → LOW（暂停）
+    vol_regime_high: float = 1.20             # RV ≥ 120% → HIGH（提门槛 + 缩仓）— 当前版本仅记录
+    vol_regime_extreme: float = 2.00          # RV ≥ 200% → EXTREME — 当前版本仅记录
+    vol_regime_pause_on_low: bool = True      # LOW 档是否暂停（建议 true）
+
     @classmethod
     def from_dict(cls, cfg: dict) -> "GateConfig":
         if not cfg:
@@ -552,9 +564,57 @@ def _check_entry_exitability(ctx: EntryGateContext, market, signal, ob_manager, 
     )
 
 
+def _check_volatility_regime(
+    ctx: EntryGateContext, market, signal, ob_manager, btc_feed,
+) -> Optional[tuple]:
+    """
+    波动率分层门控（Homerun 移植，May04 gate #12）。
+
+    BTC 横盘窄震荡时方向预测期望值 ≈ 0（实测 7 连亏 0% WR），应直接暂停入场。
+    用 btc_feed 的 N 分钟年化已实现波动率分档：
+      - LOW (RV ≤ vol_regime_low)：低波动 → 拦截（仅在 pause_on_low=true 时生效）
+      - NORMAL：放行
+      - HIGH/EXTREME：当前仅记录，不拦截（size 调整逻辑待后续 PR 加入）
+    """
+    if not ctx.config.vol_regime_enabled:
+        return None
+    if btc_feed is None:
+        return None
+    # 用 get_volatility_short：数据不足时返回 None（fail-open，不拦截冷启动）
+    # vs get_volatility 数据不足返回 fallback 0.20 会导致重启后误屏蔽
+    try:
+        rv = btc_feed.get_volatility_short(ctx.config.vol_regime_window_min * 60)
+    except Exception:
+        return None
+    if rv is None or rv <= 0:
+        return None  # 数据不足，fail-open
+
+    # 分档判定
+    if rv <= ctx.config.vol_regime_low:
+        regime = "LOW"
+    elif rv >= ctx.config.vol_regime_extreme:
+        regime = "EXTREME"
+    elif rv >= ctx.config.vol_regime_high:
+        regime = "HIGH"
+    else:
+        regime = "NORMAL"
+
+    # 仅 LOW + pause_on_low=true 时拦截
+    if regime == "LOW" and ctx.config.vol_regime_pause_on_low:
+        return (
+            "volatility_regime",
+            ctx.config.vol_regime_low,
+            rv,
+            f"VolRegime=LOW rv={rv:.3f} ≤ {ctx.config.vol_regime_low:.2f} → 横盘暂停入场",
+        )
+    # 高波动档暂不拦截（仅日志可见，留作后续 size 调整 hook）
+    return None
+
+
 # 顺序：先 0 成本（global state）→ 中等成本 → 高成本（depth 分析）
 _GATES = [
     ("circuit_breaker", _check_circuit_breaker),
+    ("volatility_regime", _check_volatility_regime),
     ("reentry_cooldown", _check_reentry_cooldown),
     ("direction_guardrail", _check_direction_guardrail),
     ("obi_imbalance", _check_obi_imbalance),
