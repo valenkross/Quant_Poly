@@ -176,8 +176,23 @@ execution:
   exit_stop_loss_pct: 0.10  # 止损 10%（已被 spread 检查覆盖，基本不触发）
   exit_min_edge: 0.005    # Edge 低于此值时退出（市场修正完成）
   exit_time_s: 30         # 结算前 30s 有利润时退出（不赌结算）
-  exit_bayesian_flip_threshold: 0.04  # 贝叶斯翻转阈值：对手 edge > 4c → 后验翻转 → 立即止损（原0.05，降低更早触发）
-  bellman_overpriced_margin: 0.12   # Bellman超价退出：bid超公允价值此幅度→止盈（May04 0.06→0.12：fv 模型偏保守，需更明显溢价才退出）
+  exit_bayesian_flip_threshold: 0.04  # 贝叶斯翻转阈值（已被 homerun_exit.bayes_ev_reverse 替代，保留兼容）
+  bellman_overpriced_margin: 0.12   # Bellman超价退出（已被 homerun_exit 替代，保留兼容）
+
+  # Homerun 风格 4-tier 止盈系统（May04 移植，替代 Bellman 退出）
+  # 来源：garfield-poly-quant TP_PCT=0.12, TP_STEP_RATIO=0.5, TRAILING_ARM=0.05, TRAILING_DRAWDOWN=0.02, BAYES_EV_REVERSE=-0.05, BAYES_EV_ENHANCE=0.15
+  homerun_exit:
+    enabled: true
+    tp_pct: 0.12                  # 全仓止盈（+12%）
+    tp_step_ratio: 0.50           # 阶梯止盈：到 6%（tp_pct×0.5）时先平 50%
+    trailing_arm_pct: 0.05        # 追踪止盈启动门槛：peak_pnl ≥ 5%
+    trailing_drawdown_pct: 0.02   # 从 peak 回撤 ≥ 2% 即触发追踪平仓
+    hedge_lock_min_profit_pct: 0.02  # 地板价：sell_price ≥ entry × (1+2%) 才允许 TP 触发
+    bayes_ev_reverse: -0.05       # Escape Pod：实时 EV ≤ -5% 立即逃
+    bayes_ev_enhance: 0.15        # Diamond Hands：实时 EV ≥ +15% → SL 升 breakeven，TP 改 99% hold to settlement
+    enhanced_sl_pct: 0.03         # Diamond Hands 模式下的 SL（接近 breakeven）
+    enhanced_tp_pct: 0.99         # Diamond Hands 模式下的 TP（接近 hold to settlement）
+    tp_cooldown_s: 3              # TP 动作之间最小间隔（秒）
   closing_loss_pct: 0.25            # 临近结算止损：T<90s + BTC确认方向 + 亏损>25% → 强制FAK（忽略spread）
 
 risk:

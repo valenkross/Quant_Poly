@@ -31,6 +31,12 @@ class Position:
     entry_ts: float = 0.0         # 入场时间戳（time.time()）
     slug: str = ""                # 市场 slug
     entry_side: str = "BUY"      # "BUY"=买DN入场，"SELL"=卖UP空头入场
+    # Homerun 风格止盈状态（May04 移植）
+    peak_price: float = 0.0       # 持仓期间 sell-side 最高价（trailing TP 基准）
+    dynamic_tp_pct: float = 0.0   # 0=用配置默认；>0=被 Bayesian EV enhance 改写
+    dynamic_sl_pct: float = 0.0   # 0=用配置默认；>0=被 Bayesian EV enhance 改写为 breakeven
+    is_partially_closed: bool = False  # tier1 阶梯 TP 是否已触发过
+    tp_last_action_ts: float = 0.0     # 上次 TP 动作时间（cooldown 用）
 
     @property
     def cost(self) -> float:
@@ -130,6 +136,12 @@ class PositionManager:
                     "avg_price": pos.avg_price,
                     "current_price": pos.current_price,
                     "slug": pos.slug,
+                    # Homerun 状态持久化（May04，重启后追踪 TP 不丢失）
+                    "peak_price": pos.peak_price,
+                    "dynamic_tp_pct": pos.dynamic_tp_pct,
+                    "dynamic_sl_pct": pos.dynamic_sl_pct,
+                    "is_partially_closed": pos.is_partially_closed,
+                    "tp_last_action_ts": pos.tp_last_action_ts,
                 }
             with open(self._positions_path, "w") as f:
                 json.dump(data, f, indent=2)
@@ -267,6 +279,12 @@ class PositionManager:
                     avg_price=info["avg_price"],
                     current_price=info.get("current_price", 0.0),
                     slug=info.get("slug", ""),
+                    # 恢复 Homerun 状态（May04）
+                    peak_price=info.get("peak_price", 0.0),
+                    dynamic_tp_pct=info.get("dynamic_tp_pct", 0.0),
+                    dynamic_sl_pct=info.get("dynamic_sl_pct", 0.0),
+                    is_partially_closed=info.get("is_partially_closed", False),
+                    tp_last_action_ts=info.get("tp_last_action_ts", 0.0),
                 )
                 count += 1
             if count > 0:

@@ -62,6 +62,7 @@ class Signal:
     kelly_size_usdc: float = 0.0    # Kelly 推荐仓位 (USDC)
     target_price: float = 0.0       # 建议入场/退出价格
     exit_reason: str = ""            # SELL: "target_hit", "stop_loss", "edge_gone", "time_exit"
+    exit_ratio: float = 1.0          # SELL 比例（Homerun 阶梯 TP：0.5 = 平 50%，1.0 = 全平）
     strategy: str = ""               # "lag", "mean_reversion", "fallback"
     time_phase: str = ""
     confidence: float = 1.0          # 信心系数 [0, 1]
@@ -201,6 +202,20 @@ class SignalAggregator:
         self.w_volume = fusion_cfg.get("w_volume", 0.30)
         # 提前退出 spread 门槛：spread > 此值时禁止卖出（持仓到结算）
         self.exit_max_spread = strat.get("exit_max_spread", 0.12)
+
+        # ====== Homerun 4-tier 止盈系统（May04 移植，替代 Bellman 退出）======
+        homerun_cfg = exec_cfg.get("homerun_exit", {})
+        self.homerun_enabled = homerun_cfg.get("enabled", True)
+        self.homerun_tp_pct = float(homerun_cfg.get("tp_pct", 0.12))
+        self.homerun_tp_step_ratio = float(homerun_cfg.get("tp_step_ratio", 0.50))
+        self.homerun_trailing_arm_pct = float(homerun_cfg.get("trailing_arm_pct", 0.05))
+        self.homerun_trailing_drawdown_pct = float(homerun_cfg.get("trailing_drawdown_pct", 0.02))
+        self.homerun_floor_profit_pct = float(homerun_cfg.get("hedge_lock_min_profit_pct", 0.02))
+        self.homerun_ev_reverse = float(homerun_cfg.get("bayes_ev_reverse", -0.05))
+        self.homerun_ev_enhance = float(homerun_cfg.get("bayes_ev_enhance", 0.15))
+        self.homerun_enhanced_sl_pct = float(homerun_cfg.get("enhanced_sl_pct", 0.03))
+        self.homerun_enhanced_tp_pct = float(homerun_cfg.get("enhanced_tp_pct", 0.99))
+        self.homerun_tp_cooldown_s = float(homerun_cfg.get("tp_cooldown_s", 3.0))
 
         # ====== 狙击防御 (wuli238 防御手册) ======
         defense_cfg = strat.get("sniper_defense", {})
@@ -1699,48 +1714,131 @@ class SignalAggregator:
                             exit_reason="bayesian_flip", edge=0.0
                         )
 
-        # ====== 1. 目标利润（Bellman 阈值衰减版）======
-        # Bellman 洞察：持续持有的边际期权价值随剩余时间衰减。
-        # 越接近到期，外在价值越低，应以更低利润触发退出。
-        # 固定阈值（30%）几乎从不触发；衰减阈值在T=90s时降至约9%，使锁利更及时。
-        # 注：仅在 exit_time_s 窗口外生效，最后 30s 交给 time_exit/borderline_exit 逻辑
-        if time_remaining > self.exit_time_s:
-            T_total = max(1, getattr(market, "interval_minutes", 5)) * 60  # 防ZeroDivisionError
-            t_ratio = max(0.0, min(1.0, time_remaining / T_total))  # 限 [0,1] 防时钟偏差
-            # 线性衰减：T_total时需full目标，T=0时需floor（5%，低于此则手续费不划算）
-            bellman_target = max(0.05, self.exit_target_pct * t_ratio)
-            if pnl_pct >= bellman_target:
-                logger.info(
-                    f"Bellman目标利润: {position.direction} P&L={pnl_pct:.1%} >= "
-                    f"target={bellman_target:.1%} (衰减={t_ratio:.2f} T={time_remaining:.0f}s) "
-                    f"sell@{sell_price:.3f} spread={spread:.3f} 市场={market.market_id[:20]}"
+        # ====== 1. Homerun 4-tier 止盈系统（May04 移植，替代 Bellman 退出）======
+        # 来源：garfield-poly-quant，4 层组合：
+        #   Tier 1 (阶梯)：pnl ≥ tp_pct×0.5 → 平 50%，让剩下 hold
+        #   Tier 2 (全平)：pnl ≥ tp_pct → 全平
+        #   Tier 3 (追踪)：peak_pnl ≥ trailing_arm + drawdown_from_peak ≥ trailing_drawdown → 全平
+        #   Tier 4 (Bayesian EV gates)：
+        #     - EV ≤ bayes_ev_reverse → escape pod，立即逃
+        #     - EV ≥ bayes_ev_enhance → SL→breakeven, TP→99% (Diamond Hands)
+        if self.homerun_enabled and sell_price > 0 and position.avg_price > 0:
+            import time as _t_hr
+            _hr_now = _t_hr.time()
+
+            # 更新 peak_price（trailing TP 基准）
+            if sell_price > position.peak_price:
+                position.peak_price = sell_price
+
+            # peak_pnl_pct + drawdown_from_peak_pct
+            peak_pnl_pct = (
+                (position.peak_price - position.avg_price) / position.avg_price
+                if position.peak_price > 0 else 0.0
+            )
+            drawdown_from_peak_pct = (
+                (position.peak_price - sell_price) / position.peak_price
+                if position.peak_price > 0 else 0.0
+            )
+
+            # 实时 EV：fv_mine - sell_price（正 = 持有还划算）
+            realtime_ev = 0.0
+            if current_btc and market.start_price > 0:
+                fv_up_now = self._calc_fair_value_up(
+                    current_btc, market.start_price, time_remaining, vol
+                )
+                fv_mine = fv_up_now if position.direction == "UP" else (1.0 - fv_up_now)
+                realtime_ev = fv_mine - sell_price
+
+            # 地板价：sell_price < entry × (1+floor_pct) 时不允许 TP（防回撤太深锁了亏损）
+            floor_px = position.avg_price * (1.0 + self.homerun_floor_profit_pct)
+
+            # ── Tier 4 (Bayesian EV gates) — 优先级最高 ──
+            # 4a. Escape Pod：EV 翻负立即逃（不等 SL）
+            if realtime_ev <= self.homerun_ev_reverse:
+                logger.warning(
+                    f"🚨 HR_ESCAPE_POD: {position.direction} ev={realtime_ev:+.3f} ≤ "
+                    f"{self.homerun_ev_reverse:+.2f} P&L={pnl_pct:+.1%} sell@{sell_price:.3f} "
+                    f"市场={market.market_id[:20]} → 立即逃"
                 )
                 return self._sell_signal(
                     market, position, sell_price, vol, time_remaining,
-                    exit_reason="target_hit", edge=0.0
+                    exit_reason="ev_reversed", edge=0.0
                 )
 
-        # ====== 1b. Bellman 超价退出：市场报价超过我方公允价值 ======
-        # 若 sell_price > fv_mine + margin，市场在溢价收购我方持仓。
-        # Bellman 停止条件：stop_value > continuation_value → 立即止盈。
-        # 仅在有正利润时触发（避免亏损时的假阳性）
-        if (current_btc and market.start_price > 0
-                and pnl_pct > 0.02):
-            fv_up_now = self._calc_fair_value_up(
-                current_btc, market.start_price, time_remaining, vol
+            # 4b. Diamond Hands：EV 增强 → SL→breakeven, TP→99%
+            if realtime_ev >= self.homerun_ev_enhance:
+                if position.dynamic_sl_pct == 0.0 or position.dynamic_sl_pct > self.homerun_enhanced_sl_pct:
+                    position.dynamic_sl_pct = self.homerun_enhanced_sl_pct
+                if position.dynamic_tp_pct < 0.40:
+                    position.dynamic_tp_pct = self.homerun_enhanced_tp_pct
+                    logger.info(
+                        f"💎 HR_DIAMOND_HANDS: {position.direction} ev={realtime_ev:+.3f} ≥ "
+                        f"{self.homerun_ev_enhance:+.2f} → SL→{position.dynamic_sl_pct:.0%} "
+                        f"TP→{position.dynamic_tp_pct:.0%} (hold to settlement) 市场={market.market_id[:20]}"
+                    )
+
+            # ── 取实际 TP 阈值（被 Diamond Hands 覆盖时用 dynamic_tp_pct）──
+            effective_tp = (
+                position.dynamic_tp_pct if position.dynamic_tp_pct > 0
+                else self.homerun_tp_pct
             )
-            fv_mine = fv_up_now if position.direction == "UP" else (1.0 - fv_up_now)
-            overpriced_margin = self.bellman_overpriced_margin
-            if sell_price >= fv_mine + overpriced_margin:
+
+            # cooldown 检查：上次 TP 动作 N 秒内不再触发
+            cooldown_ok = (_hr_now - position.tp_last_action_ts) >= self.homerun_tp_cooldown_s
+
+            # 地板价检查：低于 floor 不触发 TP
+            above_floor = sell_price >= floor_px
+
+            # ── Tier 3 (Trailing TP) — 利润达 arm 后从 peak 回撤即出 ──
+            trailing_armed = peak_pnl_pct >= self.homerun_trailing_arm_pct
+            trailing_triggered = (
+                trailing_armed
+                and drawdown_from_peak_pct >= self.homerun_trailing_drawdown_pct
+            )
+
+            if trailing_triggered and cooldown_ok and above_floor:
+                position.tp_last_action_ts = _hr_now
                 logger.info(
-                    f"Bellman超价退出: {position.direction} "
-                    f"sell@{sell_price:.3f} >= fv={fv_mine:.3f}+{overpriced_margin:.2f} "
-                    f"P&L={pnl_pct:.1%} T={time_remaining:.0f}s "
+                    f"🪂 HR_TRAILING_TP: {position.direction} peak_pnl={peak_pnl_pct:+.1%} "
+                    f"drawdown={drawdown_from_peak_pct:.1%} ≥ {self.homerun_trailing_drawdown_pct:.0%} "
+                    f"peak={position.peak_price:.3f} cur_bid={sell_price:.3f} "
                     f"市场={market.market_id[:20]}"
                 )
                 return self._sell_signal(
                     market, position, sell_price, vol, time_remaining,
-                    exit_reason="bellman_exit", edge=0.0
+                    exit_reason="trailing_tp", edge=0.0, exit_ratio=1.0
+                )
+
+            # ── Tier 2 (Full TP) — pnl ≥ effective_tp 全平 ──
+            if pnl_pct >= effective_tp and cooldown_ok and above_floor:
+                position.tp_last_action_ts = _hr_now
+                logger.info(
+                    f"🎯 HR_FULL_TP: {position.direction} P&L={pnl_pct:+.1%} ≥ {effective_tp:.0%} "
+                    f"sell@{sell_price:.3f} 市场={market.market_id[:20]}"
+                )
+                return self._sell_signal(
+                    market, position, sell_price, vol, time_remaining,
+                    exit_reason="target_hit", edge=0.0, exit_ratio=1.0
+                )
+
+            # ── Tier 1 (Step TP) — pnl ≥ tp×0.5 且未阶梯过 ──
+            # 注：当前 exit_ratio=1.0（首版与 Tier 2 等价，partial close 待下一轮实现）
+            # 保留 step_tp 标签便于未来改 0.5 时切换平仓比例
+            step_threshold = effective_tp * 0.5
+            if (not position.is_partially_closed
+                    and pnl_pct >= step_threshold
+                    and cooldown_ok and above_floor):
+                position.tp_last_action_ts = _hr_now
+                position.is_partially_closed = True
+                logger.info(
+                    f"🎯 HR_STEP_TP (full close, partial pending): {position.direction} "
+                    f"P&L={pnl_pct:+.1%} ≥ {step_threshold:.0%} "
+                    f"sell@{sell_price:.3f} 市场={market.market_id[:20]}"
+                )
+                return self._sell_signal(
+                    market, position, sell_price, vol, time_remaining,
+                    exit_reason="step_tp", edge=0.0,
+                    exit_ratio=1.0,  # TODO: 0.5 partial close (need order_manager 支持)
                 )
 
         # ====== 2. 时间到期退出 ======
@@ -1908,6 +2006,7 @@ class SignalAggregator:
         time_remaining: float,
         exit_reason: str,
         edge: float,
+        exit_ratio: float = 1.0,
     ) -> Signal:
         return Signal(
             market_id=market.market_id,
@@ -1922,6 +2021,7 @@ class SignalAggregator:
             vol=vol,
             target_price=sell_price,
             exit_reason=exit_reason,
+            exit_ratio=exit_ratio,
         )
 
     def _hold_signal(

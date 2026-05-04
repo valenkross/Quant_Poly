@@ -945,6 +945,8 @@ class OrderManager:
             "bayesian_flip", "chainlink_stop", "reversal_stop",
             "btc_reversal_loss_stop", "model_reversal_stop",  # 2026-05-02 新增
             "hard_sl", "force_flatten", "underwater_timeout",  # 2026-05-03 P0 风控加固
+            "ev_reversed",  # 2026-05-04 Homerun Escape Pod (EV 翻负立即逃)
+            "trailing_tp",  # 2026-05-04 Homerun Trailing TP (从 peak 回撤)
         }
         is_urgent = getattr(signal, 'exit_reason', '') in _urgent_exit_reasons
         if not self.client.dry_run and remaining > self.exit_gtc_fallback_time_s and not is_urgent:
@@ -1187,6 +1189,7 @@ class OrderManager:
             "closing_loss_stop",
             "btc_reversal_loss_stop", "model_reversal_stop",  # 2026-05-02 新增
             "hard_sl", "force_flatten", "underwater_timeout",  # 2026-05-03 P0 风控加固
+            "ev_reversed",  # 2026-05-04 Homerun Escape Pod
         }
         is_stop_exit = signal.exit_reason in _stop_reasons
         is_sell_up = getattr(position, 'entry_side', 'BUY') == "SELL"
