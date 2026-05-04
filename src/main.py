@@ -30,6 +30,7 @@ from src.data.btc_feed import BtcFeed
 from src.data.chainlink_feed import ChainlinkFeed
 from src.data.orderbook import OrderbookManager
 from src.data.ob_recorder import OrderBookRecorder
+from src.risk.entry_gates import EntryGateContext, GateConfig, check_all_gates, reset_edge_persistence
 from src.discovery.market_scanner import Market, MarketScanner
 from src.execution.order_manager import OrderManager
 from src.execution.position_manager import PositionManager
@@ -101,6 +102,11 @@ class TradingEngine:
             sample_interval_s=config.get("data", {}).get("ob_record_interval_s", 0.5),
             n_levels=config.get("data", {}).get("ob_record_levels", 10),
         )
+        # 入场否决门系统（P0+P1，Homerun-inspired，2026-05-04）
+        # 11 个 gates，在 risk_mgr 之后、order placement 之前过滤入场
+        # 拒绝写入 logs/gate_rejections.sqlite 供离线分析（option B）
+        _gate_cfg = GateConfig.from_dict(config.get("entry_gates", {}))
+        self.gate_ctx = EntryGateContext(config=_gate_cfg)
         self.poly_client = PolymarketClient(config)
         self.poly_client.set_ob_manager(self.ob_manager)  # dry-run 订单簿深度检查
         self.pos_mgr = PositionManager(config)
@@ -850,13 +856,25 @@ class TradingEngine:
                     sold = await self.order_mgr.place_exit_order(exit_sig, market, pos)
                     # 仅在 SELL 成功时记录风控（失败时持仓仍在，等结算计数）
                     if sold:
-                        if exit_sig.exit_reason in ("stop_loss", "chainlink_stop", "reversal_stop", "market_price_stop", "cl_warning_exit", "bayesian_flip", "closing_loss_stop"):
+                        # 判定 win/loss（用 exit_reason 推断）
+                        _is_loss = exit_sig.exit_reason in (
+                            "stop_loss", "chainlink_stop", "reversal_stop",
+                            "market_price_stop", "cl_warning_exit", "bayesian_flip",
+                            "closing_loss_stop", "btc_reversal_loss_stop",
+                            "model_reversal_stop", "hard_sl",
+                        )
+                        if _is_loss:
                             self.risk_mgr.record_loss()
                             # 止损/翻转后永久阻止同市场重入，防止二次入场扩大亏损
                             # 2013294 复盘：UP bayesian_flip(-$0.10)后20s重入DOWN → Chainlink跳空-$4.77
                             self.pos_mgr._settled_ids.add(market.market_id)
                         else:
                             self.risk_mgr.record_win()
+                        # P0 hooks: 通知 entry_gates 更新 win/loss + 退出冷却
+                        self.gate_ctx.record_outcome(won=not _is_loss)
+                        self.gate_ctx.record_exit(market.market_id, pos.direction)
+                        # 清除该方向的 edge_persistence 计时（持仓已关）
+                        reset_edge_persistence(self.gate_ctx, market.market_id, pos.direction)
                     continue  # 本轮不再对该市场做入场
 
             # ====== 阶段 2：入场检查（仅当前时间窗口 + 无持仓）======
@@ -1150,6 +1168,19 @@ class TradingEngine:
             )
             if not allowed:
                 logger.info(f"风控拦截: {reason} | size=${order_size:.2f}")
+                continue
+
+            # P0+P1 入场否决门（11 gates，Homerun-inspired）
+            # 把 size 注入 sig 供 entry_exitability gate 使用
+            try:
+                setattr(sig, "size_usdc", float(allowed_size))
+            except Exception:
+                pass
+            _gate_blocked = check_all_gates(
+                self.gate_ctx, market, sig, self.ob_manager, self.btc_feed
+            )
+            if _gate_blocked is not None:
+                # 已被 gate 拦截 + 写 SQLite 拒绝日志
                 continue
 
             # ====== combined_score 方向矛盾检查（已移除）======

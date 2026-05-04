@@ -219,6 +219,42 @@ risk:
     hold_seconds: 600         # 10 min
     loss_pct: 0.08            # -8%（持仓 10min+ 还亏 8%+ → 不等反转，强退）
 
+# ====== 入场否决门系统（2026-05-04 Homerun-inspired，11 gates）======
+# 11 个独立 gate 在风控通过后、下单前过滤入场
+# 任一 gate 拒绝即不入场，所有拒绝写入 logs/gate_rejections.sqlite 供离线分析
+entry_gates:
+  enabled: true
+  # P0：连亏熔断
+  consecutive_loss_threshold: 3
+  circuit_breaker_pause_min: 15.0
+  # P0：同市场冷却
+  reentry_cooldown_5m_s: 60.0
+  reentry_cooldown_15m_s: 120.0
+  # P0：高价位方向一致性
+  direction_guard_price_floor: 0.80
+  direction_guard_prob_min: 0.55
+  # P0：OBI 极端失衡（流动性枯竭）
+  obi_imbalance_max: 0.88
+  # P0：edge 持续性（防瞬时 spike 误入）
+  edge_persistence_ms: 250
+  # P1：spread 扩张
+  spread_widening_window_s: 5.0
+  spread_widening_max_bps: 20.0
+  # P1：撤单簇代理（top-bid size 锐减）
+  cancel_window_s: 30.0
+  cancel_size_drop_pct_max: 0.50
+  # P1：OB 数据陈旧度
+  market_data_max_age_ms: 900.0
+  # P1：BTC 多窗 z-score 异常
+  zscore_max: 2.0
+  zscore_short_s: 300.0
+  zscore_med_s: 1800.0
+  zscore_long_s: 7200.0
+  # P1：主动单方向必须与下单方向一致
+  orderflow_min_align: 0.05
+  # P1：出场可行性测试（当前 size 能否压力卖回 38%）
+  exit_ratio_floor: 0.38
+
 arbitrage:
   enabled: true              # 启用无套利检测
   log_only: true             # ★ 仅 log 不执行（验证 detector 准确性后再设 false）
