@@ -37,10 +37,9 @@ from src.data.chainlink_feed import ChainlinkFeed
 from src.data.orderbook import OrderbookManager
 from src.discovery.market_scanner import Market
 from src.execution.position_manager import Position
-from src.strategy.markov_mc import MarkovMCEstimator
 from src.strategy.obi import OBISignal
-from src.strategy.signal_combiner import SignalCombiner
 from src.strategy.volume_signal import VolumeSignal
+# S3 MarkovMCEstimator + S4 SignalCombiner 已删除（May05 信号瘦身）
 
 logger = logging.getLogger(__name__)
 
@@ -187,19 +186,14 @@ class SignalAggregator:
         # Chainlink 跳空预警阈值：BTC 3min 移动超过此比例 → 预防性退出
         self.cl_warn_pct: float = trend_cfg.get("cl_warning_pct", 0.35)
 
-        # ====== v4 新增策略 ======
-        # S3: Markov-MC 路径模拟器
-        self.markov_estimator = MarkovMCEstimator(config)
-        # S4: 多弱信号组合引擎
-        self.signal_combiner = SignalCombiner(config)
-        # S5: 量能方向策略（核心信号）
+        # ====== 信号瘦身（May05）：S3 Markov + S4 SignalCombiner 已删除 ======
+        # 数据驱动：横盘 7 连亏 0% WR 后复盘，多模型融合无收益且模糊根因
+        # 保留 2 个核心：S1 Lognormal（无参 baseline）+ S5 VolumeSignal（量能方向）
         self.volume_signal = VolumeSignal(config)
-        # 策略融合权重（数据不足时自动降权）
+        # 策略融合权重（瘦身后仅 S1+S5）
         fusion_cfg = strat.get("fusion", {})
-        self.w_lognormal = fusion_cfg.get("w_lognormal", 0.25)
-        self.w_markov = fusion_cfg.get("w_markov", 0.25)
-        self.w_combiner = fusion_cfg.get("w_combiner", 0.20)
-        self.w_volume = fusion_cfg.get("w_volume", 0.30)
+        self.w_lognormal = fusion_cfg.get("w_lognormal", 0.30)  # S1 30%
+        self.w_volume = fusion_cfg.get("w_volume", 0.70)        # S5 70%（核心）
         # 提前退出 spread 门槛：spread > 此值时禁止卖出（持仓到结算）
         self.exit_max_spread = strat.get("exit_max_spread", 0.12)
 
@@ -486,29 +480,13 @@ class SignalAggregator:
     def _fuse_estimates(
         self,
         fv_lognormal: float,
-        fv_markov: float | None,
-        markov_conf: float,
-        fv_combiner: float | None,
-        combiner_conf: float,
         fv_volume: float | None = None,
         volume_conf: float = 0.0,
     ) -> float:
         """
-        加权融合多个策略的 P(Up) 估计。
+        加权融合 S1 Lognormal + S5 VolumeSignal（May05 瘦身后）。
 
-        策略数据不足时自动降权，将权重重新分配给有数据的策略。
-
-        Args:
-            fv_lognormal: S1 Lognormal 模型 P(Up)（始终可用）
-            fv_markov: S3 Markov-MC P(Up)（可能为 None）
-            markov_conf: Markov-MC 置信度 [0, 1]
-            fv_combiner: S4 多信号组合 P(Up)（可能为 None）
-            combiner_conf: 多信号组合置信度 [0, 1]
-            fv_volume: S5 量能方向 P(Up)（可能为 None，需足够 tick 数据）
-            volume_conf: 量能信号置信度 [0, 1]
-
-        Returns:
-            融合后的 P(Up) ∈ [fv_min, fv_max]
+        S5 数据不足时自动降权，全权重分给 S1。
         """
         weights = {}
         values = {}
@@ -516,16 +494,6 @@ class SignalAggregator:
         # S1: Lognormal 始终参与
         weights["lognormal"] = self.w_lognormal
         values["lognormal"] = fv_lognormal
-
-        # S3: Markov-MC（按置信度缩放权重）
-        if fv_markov is not None and markov_conf > 0.2:
-            weights["markov"] = self.w_markov * markov_conf
-            values["markov"] = fv_markov
-
-        # S4: 多信号组合（按置信度缩放权重）
-        if fv_combiner is not None and combiner_conf > 0.2:
-            weights["combiner"] = self.w_combiner * combiner_conf
-            values["combiner"] = fv_combiner
 
         # S5: 量能方向（核心信号，按置信度缩放权重）
         if fv_volume is not None and volume_conf > 0.2:
@@ -803,29 +771,9 @@ class SignalAggregator:
 
         # 平盘区过滤移至融合后（见下方 post-fusion flat zone）
 
-        # --- S3: Markov-MC（新策略）---
-        fv_markov = None
-        markov_conf = 0.0
-        try:
-            markov_est = self.markov_estimator.estimate(btc_feed, start_price, time_remaining)
-            if markov_est is not None:
-                fv_markov = markov_est.p_up
-                markov_conf = markov_est.confidence
-        except Exception as e:
-            logger.debug(f"Markov-MC 异常: {e}")
+        # --- S3 Markov + S4 SignalCombiner 已删除（May05 信号瘦身）---
 
-        # --- S4: 多弱信号组合（新策略）---
-        fv_combiner = None
-        combiner_conf = 0.0
-        try:
-            combiner_est = self.signal_combiner.estimate(market, btc_feed, ob_manager)
-            if combiner_est is not None:
-                fv_combiner = combiner_est.p_up
-                combiner_conf = combiner_est.confidence
-        except Exception as e:
-            logger.debug(f"SignalCombiner 异常: {e}")
-
-        # --- S5: 量能方向（核心信号）---
+        # --- S5: 量能方向（核心信号 70%）---
         fv_volume = None
         volume_conf = 0.0
         try:
@@ -836,12 +784,8 @@ class SignalAggregator:
         except Exception as e:
             logger.debug(f"VolumeSignal 异常: {e}")
 
-        # --- 融合：加权平均（缺失策略自动降权）---
-        fv_up = self._fuse_estimates(
-            fv_lognormal, fv_markov, markov_conf,
-            fv_combiner, combiner_conf,
-            fv_volume, volume_conf,
-        )
+        # --- 融合：S1 Lognormal + S5 VolumeSignal ---
+        fv_up = self._fuse_estimates(fv_lognormal, fv_volume, volume_conf)
 
         # v7: Pre-entry momentum prior（Garfield-inspired）
         # 用最近 60 秒 BTC 价格 velocity 做"方向先验修正"，max ±15% shift。
