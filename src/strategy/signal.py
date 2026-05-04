@@ -216,6 +216,9 @@ class SignalAggregator:
         self.homerun_enhanced_sl_pct = float(homerun_cfg.get("enhanced_sl_pct", 0.03))
         self.homerun_enhanced_tp_pct = float(homerun_cfg.get("enhanced_tp_pct", 0.99))
         self.homerun_tp_cooldown_s = float(homerun_cfg.get("tp_cooldown_s", 3.0))
+        # Diamond Hands 守门（May04 修复）
+        self.homerun_dh_min_hold_s = float(homerun_cfg.get("dh_min_hold_s", 60.0))     # 入场后 N 秒内不触发
+        self.homerun_dh_min_pnl_pct = float(homerun_cfg.get("dh_min_pnl_pct", 0.02))   # 浮盈 ≥ N% 才触发
 
         # ====== 狙击防御 (wuli238 防御手册) ======
         defense_cfg = strat.get("sniper_defense", {})
@@ -1401,11 +1404,17 @@ class SignalAggregator:
             # 90s 激活窗内不武装（防入场即被 spread 噪音砸出）
             if _hold_hard >= self.hard_sl_activation_s:
                 drawdown = (position.avg_price - sell_price) / position.avg_price
-                if drawdown >= self.hard_sl_threshold:
+                # May04 修复：Diamond Hands 触发后 dynamic_sl_pct（更紧）覆盖默认 hard_sl
+                # 语义：模型 EV 高度看好时任何回撤都视为反转，更保守 SL 保护利润
+                effective_sl = self.hard_sl_threshold
+                if position.dynamic_sl_pct > 0:
+                    effective_sl = min(effective_sl, position.dynamic_sl_pct)
+                if drawdown >= effective_sl:
+                    _sl_tag = "HARD_SL_DH" if effective_sl < self.hard_sl_threshold else "HARD_SL"
                     logger.warning(
-                        f"💀 HARD_SL: {position.direction} 市场={market.market_id[:20]} "
+                        f"💀 {_sl_tag}: {position.direction} 市场={market.market_id[:20]} "
                         f"entry={position.avg_price:.3f} bid={sell_price:.3f} "
-                        f"drawdown={drawdown:.1%} ≥ {self.hard_sl_threshold:.0%} 硬底 "
+                        f"drawdown={drawdown:.1%} ≥ {effective_sl:.0%} 硬底 "
                         f"hold={_hold_hard:.0f}s T={time_remaining:.0f}s → FAK 强退"
                     )
                     return self._sell_signal(
@@ -1725,6 +1734,8 @@ class SignalAggregator:
         if self.homerun_enabled and sell_price > 0 and position.avg_price > 0:
             import time as _t_hr
             _hr_now = _t_hr.time()
+            # 持仓时长（用于 Diamond Hands min_hold 保护）
+            _hr_hold_s = (_hr_now - position.entry_ts) if position.entry_ts > 0 else 0.0
 
             # 更新 peak_price（trailing TP 基准）
             if sell_price > position.peak_price:
@@ -1766,15 +1777,20 @@ class SignalAggregator:
                 )
 
             # 4b. Diamond Hands：EV 增强 → SL→breakeven, TP→99%
-            if realtime_ev >= self.homerun_ev_enhance:
+            # May04 修复 1: 入场后 60s 内不允许触发（防 fv 模型在新市场不稳定时误判）
+            # May04 修复 2: 持仓必须有 ≥2% 浮盈才允许 Diamond Hands（不在亏损时升 SL）
+            if (realtime_ev >= self.homerun_ev_enhance
+                    and _hr_hold_s >= self.homerun_dh_min_hold_s
+                    and pnl_pct >= self.homerun_dh_min_pnl_pct):
                 if position.dynamic_sl_pct == 0.0 or position.dynamic_sl_pct > self.homerun_enhanced_sl_pct:
                     position.dynamic_sl_pct = self.homerun_enhanced_sl_pct
                 if position.dynamic_tp_pct < 0.40:
                     position.dynamic_tp_pct = self.homerun_enhanced_tp_pct
                     logger.info(
                         f"💎 HR_DIAMOND_HANDS: {position.direction} ev={realtime_ev:+.3f} ≥ "
-                        f"{self.homerun_ev_enhance:+.2f} → SL→{position.dynamic_sl_pct:.0%} "
-                        f"TP→{position.dynamic_tp_pct:.0%} (hold to settlement) 市场={market.market_id[:20]}"
+                        f"{self.homerun_ev_enhance:+.2f} P&L={pnl_pct:+.1%} hold={_hr_hold_s:.0f}s "
+                        f"→ SL→{position.dynamic_sl_pct:.0%} TP→{position.dynamic_tp_pct:.0%} "
+                        f"(hold to settlement) 市场={market.market_id[:20]}"
                     )
 
             # ── 取实际 TP 阈值（被 Diamond Hands 覆盖时用 dynamic_tp_pct）──

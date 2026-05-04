@@ -189,10 +189,13 @@ execution:
     trailing_drawdown_pct: 0.02   # 从 peak 回撤 ≥ 2% 即触发追踪平仓
     hedge_lock_min_profit_pct: 0.02  # 地板价：sell_price ≥ entry × (1+2%) 才允许 TP 触发
     bayes_ev_reverse: -0.05       # Escape Pod：实时 EV ≤ -5% 立即逃
-    bayes_ev_enhance: 0.15        # Diamond Hands：实时 EV ≥ +15% → SL 升 breakeven，TP 改 99% hold to settlement
+    bayes_ev_enhance: 0.30        # Diamond Hands：实时 EV ≥ +30% → SL 升 breakeven，TP 改 99% hold to settlement (May04 0.15→0.30 收紧防 fv 模型新市场不稳定误判)
     enhanced_sl_pct: 0.03         # Diamond Hands 模式下的 SL（接近 breakeven）
     enhanced_tp_pct: 0.99         # Diamond Hands 模式下的 TP（接近 hold to settlement）
     tp_cooldown_s: 3              # TP 动作之间最小间隔（秒）
+    # Diamond Hands 守门（May04 修复 #2148451 误触发）
+    dh_min_hold_s: 60             # 入场后至少持仓 60s 才允许 Diamond Hands（防新市场 fv 不稳定）
+    dh_min_pnl_pct: 0.02          # 必须浮盈 ≥ 2% 才允许（不在亏损时升 SL/改 TP）
   closing_loss_pct: 0.25            # 临近结算止损：T<90s + BTC确认方向 + 亏损>25% → 强制FAK（忽略spread）
 
 risk:
