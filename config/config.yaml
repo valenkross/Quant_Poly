@@ -133,7 +133,10 @@ execution:
   min_entry_price: 0.40   # 入场价下限：<0.40不入场（原0.55→0.40，进一步释放低价高EV区间）
   high_price_size_threshold: 0.70  # 高价缩仓门槛：入场价超过此值赔率不对称（赢$0.30/份 vs 输$0.55/份）
   high_price_size_multiplier: 0.80 # 高价区间仓位乘数（0.70-0.72区间降为80%，减少不对称风险）
-  loop_interval_s: 3      # 主交易循环间隔（秒，量能触发启用时此值仅作兜底）
+  loop_interval_s: 1      # 主交易循环间隔（秒，量能触发启用时此值仅作兜底）
+                          # 2026-05-04 v5: 3→1 加速 SL 检测
+                          # #2144287 教训：6s 内 bid 跌 47.5%，3s 间隙错失中间出场点
+                          # Polymarket bid 跳水不一定伴随 BTC 量能事件，需 1s 兜底主动 poll
 
   # 量能事件触发器：BTC 成交量异常时立即唤醒交易循环（不等轮询）
   vol_trigger:
