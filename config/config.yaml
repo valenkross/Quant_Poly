@@ -160,8 +160,8 @@ execution:
   gtc_cancel_grace_s: 15    # 信号消失后宽限期（秒），防止信心抖动引发撤单循环
 
   # Maker 退出（GTC SELL）
-  min_entry_remaining_s: 60      # 方案A: 流动性截止 — 剩余 < 60s 不发起新入场（v2: 70→60 — 5min市场高质量信号 conf=1.43 稳定在 T=57-68s 出现）
-  min_entry_remaining_s_strong: 45   # 强信号延伸截止 — edge+conf均达标时放宽至45s（捕获ChainlinkModel在T=45s出现的 edge=0.44 conf=0.99 信号）
+  min_entry_remaining_s: 30      # 方案A: 流动性截止（May04 60→30 — 1h 内拦截 180 次成最大瓶颈，v4 三层 SL 已限制下行）
+  min_entry_remaining_s_strong: 20   # 强信号延伸截止（May04 45→20 配合主阈值放宽）
   strong_signal_edge_threshold: 0.30  # 强信号边界：edge ≥ 0.30 触发延伸窗口
   strong_signal_conf_threshold: 0.90  # 强信号边界：conf ≥ 0.90 触发延伸窗口
   ob_recovery_cooldown_s: 20     # OB降级恢复后冷却期（秒）— 刚恢复的OB数据不稳定，复盘（2023023）5s后入场即亏；从60s降至20s减少错失机会
