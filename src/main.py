@@ -129,6 +129,8 @@ class TradingEngine:
         )
         self.signal_agg = SignalAggregator(config)
         self.arb_detector = ArbitrageDetector(config)
+        # ARB 执行去重缓存（market_id → last_exec_ts）
+        self._arb_last_exec: dict[str, float] = {}
 
         # Chainlink 链上喂价（狙击防御 + 信号模型）
         defense_cfg = config.get("strategy", {}).get("sniper_defense", {})
@@ -812,8 +814,11 @@ class TradingEngine:
         # 触发条件: ask_up + ask_down < 1.0 - fees - min_profit
         # 来源: Roan 文章 #5 + Polymarket mint/merge 机制保证 P(YES)+P(NO)=$1
         _arb_log_only = self.config.get("arbitrage", {}).get("log_only", True)
+        _arb_cooldown_s = float(self.config.get("arbitrage", {}).get("cooldown_s", 30))
         if can_trade and self._active_markets:
             arb_opps = self.arb_detector.scan(self._active_markets, self.ob_manager)
+            import time as _arb_t
+            _arb_now = _arb_t.time()
             for opp in arb_opps:
                 if _arb_log_only:
                     logger.info(
@@ -824,6 +829,10 @@ class TradingEngine:
                         f"市场={opp.market_id[:16]} (LOG_ONLY 不执行)"
                     )
                 else:
+                    # Cooldown：同一市场 N 秒内不重复执行（防止重复检测同一机会）
+                    last_exec = self._arb_last_exec.get(opp.market_id, 0.0)
+                    if _arb_now - last_exec < _arb_cooldown_s:
+                        continue
                     order_size = opp.max_executable
                     allowed, allowed_size, reason = self.risk_mgr.check_order(
                         opp.market_id, order_size
@@ -835,6 +844,12 @@ class TradingEngine:
                             None,
                         )
                         if _arb_market:
+                            logger.info(
+                                f"[ARB-EXECUTE] 触发 {opp.market_id[:16]} "
+                                f"净利={opp.net_profit:+.3f} ({opp.net_profit_pct:.1%}) "
+                                f"金额=${allowed_size:.2f}"
+                            )
+                            self._arb_last_exec[opp.market_id] = _arb_now
                             await self.order_mgr.execute_arbitrage(opp, _arb_market, allowed_size)
                         else:
                             logger.warning(f"[ARB] 找不到 market 对象 {opp.market_id[:16]}")
