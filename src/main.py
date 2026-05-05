@@ -508,7 +508,18 @@ class TradingEngine:
         pos = self.pos_mgr.get_position(market_id)
         if pos is None or self.pos_mgr.is_settled(market_id):
             return
-        won = True if pos.direction.startswith("ARB") else (pos.direction == outcome)
+        # ARB 结算（May05）:
+        # - "ARB" 双腿对冲总是赢 won=True
+        # - "ARB_UP_LEG" 单腿赌 UP，仅 outcome==UP 赢
+        # - "ARB_DOWN_LEG" 单腿赌 DOWN，仅 outcome==DOWN 赢
+        if pos.direction == "ARB":
+            won = True
+        elif pos.direction == "ARB_UP_LEG":
+            won = (outcome == "UP")
+        elif pos.direction == "ARB_DOWN_LEG":
+            won = (outcome == "DOWN")
+        else:
+            won = (pos.direction == outcome)
         self.pos_mgr.record_settlement(market_id, won)
         self.order_mgr.cancel_market_orders(market_id)
         if not won:
@@ -602,11 +613,16 @@ class TradingEngine:
         up_wins = settle_price >= start_price
         winning_direction = "UP" if up_wins else "DOWN"
 
-        # 判定我们的持仓是否赢了
+        # 判定我们的持仓是否赢了（May05 扩展 ARB 单腿）
         # 方向性持仓: UP / DOWN
-        # 套利持仓: ARB_UP / ARB_DOWN（双腿对冲，总是赢）
-        if pos.direction.startswith("ARB"):
-            won = True  # 套利双腿总有一腿赢
+        # 套利合成持仓: ARB（双腿对冲，总是赢）
+        # 套利单腿持仓: ARB_UP_LEG（仅 UP 赢）/ ARB_DOWN_LEG（仅 DOWN 赢）
+        if pos.direction == "ARB":
+            won = True  # 双腿对冲总有一腿赢
+        elif pos.direction == "ARB_UP_LEG":
+            won = up_wins
+        elif pos.direction == "ARB_DOWN_LEG":
+            won = not up_wins
         else:
             won = (pos.direction == winning_direction)
 

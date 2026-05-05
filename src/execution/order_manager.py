@@ -930,7 +930,8 @@ class OrderManager:
         completed.append(mid)
 
     async def _taker_fallback_or_cancel(self, arb: "ActiveArbState", mid: str, completed: list) -> None:
-        """超时：撤单 + 决定是否 taker 补齐 / 整体放弃"""
+        """超时：撤单 + 重新查 + 处理实际成交（避免 Polymarket get_order_status 延迟漏掉成交）"""
+        # Step 1: 尝试撤双腿（已 MATCHED 的会失败但不影响）
         try:
             if arb.up_order_id:
                 await self.client.cancel_order(arb.up_order_id)
@@ -939,9 +940,38 @@ class OrderManager:
         except Exception:
             pass
 
+        # Step 2: cancel 后重新查双腿状态（关键 fix — Polymarket 撮合 lag 几分钟）
+        # 实战：DOWN 订单 polling 时一直 matched=0，cancel 后查询变成 status=MATCHED matched=5
+        import asyncio as _aio
+        await _aio.sleep(1.5)  # 等 Polymarket 撮合状态同步
+        try:
+            if arb.up_order_id:
+                up_st = await self.client.get_order_status(arb.up_order_id)
+                if up_st:
+                    m = float(up_st.get("size_matched", 0) or 0)
+                    if m > arb.up_matched:
+                        arb.up_matched = m
+                        arb.up_avg_fill = self._parse_avg_fill_from_status(up_st, m, arb.up_price, "BUY")
+                        logger.warning(
+                            f"[ARB] 🚨 cancel 后查到 UP 实际已成交 {m}份 @ {arb.up_avg_fill:.3f} 市场={mid[:20]}"
+                        )
+            if arb.down_order_id:
+                dn_st = await self.client.get_order_status(arb.down_order_id)
+                if dn_st:
+                    m = float(dn_st.get("size_matched", 0) or 0)
+                    if m > arb.down_matched:
+                        arb.down_matched = m
+                        arb.down_avg_fill = self._parse_avg_fill_from_status(dn_st, m, arb.down_price, "BUY")
+                        logger.warning(
+                            f"[ARB] 🚨 cancel 后查到 DOWN 实际已成交 {m}份 @ {arb.down_avg_fill:.3f} 市场={mid[:20]}"
+                        )
+        except Exception as e:
+            logger.warning(f"[ARB] cancel 后重查失败: {e}")
+
+        # Step 3: 根据实际成交情况记账
         eff_shares = min(arb.up_matched, arb.down_matched)
         if eff_shares >= MIN_SHARES:
-            # 已有部分套利成交 → record 现有部分
+            # 双腿都有成交 → 合成 ARB position
             combined_unit_cost = arb.up_avg_fill + arb.down_avg_fill
             synthetic_token = f"ARB:{arb.up_token_id[:12]}+{arb.down_token_id[:12]}"
             self.pos_mgr.record_fill(
@@ -950,10 +980,31 @@ class OrderManager:
                 fill_price=combined_unit_cost, slug=arb.slug,
             )
             logger.info(
-                f"[ARB] ⏱️ 超时但有部分成交，record {eff_shares:.0f} 对 @ {combined_unit_cost:.3f} 市场={mid[:20]}"
+                f"[ARB] ⏱️ 超时但双腿有成交，record {eff_shares:.0f} 对 @ {combined_unit_cost:.3f} 市场={mid[:20]}"
+            )
+        elif arb.up_matched >= MIN_SHARES:
+            # 只有 UP 单腿成交 → 单腿赌 UP 方向（compute_exit 会跳过 ARB_*_LEG）
+            self.pos_mgr.record_fill(
+                market_id=arb.market_id, token_id=arb.up_token_id,
+                direction="ARB_UP_LEG", shares=arb.up_matched,
+                fill_price=arb.up_avg_fill, slug=arb.slug,
+            )
+            logger.warning(
+                f"[ARB] ⚠️ 仅 UP 单腿成交 {arb.up_matched}份 @{arb.up_avg_fill:.3f} → "
+                f"单腿赌 UP 方向 P(WIN)≈{arb.up_avg_fill:.0%} 市场={mid[:20]}"
+            )
+        elif arb.down_matched >= MIN_SHARES:
+            # 只有 DOWN 单腿成交 → 单腿赌 DOWN 方向
+            self.pos_mgr.record_fill(
+                market_id=arb.market_id, token_id=arb.down_token_id,
+                direction="ARB_DOWN_LEG", shares=arb.down_matched,
+                fill_price=arb.down_avg_fill, slug=arb.slug,
+            )
+            logger.warning(
+                f"[ARB] ⚠️ 仅 DOWN 单腿成交 {arb.down_matched}份 @{arb.down_avg_fill:.3f} → "
+                f"单腿赌 DOWN 方向 P(WIN)≈{arb.down_avg_fill:.0%} 市场={mid[:20]}"
             )
         else:
-            # 完全没成交 → 放弃
             logger.info(f"[ARB] ⏱️ 超时全无成交，放弃 市场={mid[:20]}")
 
         arb.state = "DONE"
