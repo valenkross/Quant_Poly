@@ -222,6 +222,21 @@ class OrderManager:
             for mid, info in data.items():
                 if info.get("state") == "DONE":
                     continue  # 已完成的不恢复
+                # ★ GAP #5 fix：过期检查（May01 教训，参考 _load_positions）
+                slug = info.get("slug", "")
+                if slug:
+                    try:
+                        from src.execution.position_manager import PositionManager
+                        import time as _t_load
+                        res_ts = PositionManager._slug_resolution_ts(slug)
+                        if res_ts > 0 and _t_load.time() > res_ts + 300:
+                            logger.info(
+                                f"[ARB] 启动时丢弃过期 ARB state 市场={mid[:16]} "
+                                f"slug={slug} (结算时间已过{(_t_load.time() - res_ts)/60:.0f}min)"
+                            )
+                            continue
+                    except Exception as _e_exp:
+                        logger.debug(f"[ARB] _load_arb_state 过期检查异常: {_e_exp}")
                 arb = ActiveArbState(
                     market_id=info["market_id"],
                     up_token_id=info["up_token_id"],
@@ -738,6 +753,13 @@ class OrderManager:
             token_id=market.token_id_down, side="BUY",
             price=down_quote, size=shares, order_type=OrderType.GTC,
         )
+        # ★ GAP #4 fix：入场前 USDC snapshot（gengar P0-1 ghost-fill 防御）
+        bal_before_init = None
+        try:
+            bal_before_init = await self.client._balance_snapshot("arb_init_pre")
+        except Exception:
+            pass
+
         res_up, res_down = await _asyncio.gather(up_task, down_task, return_exceptions=True)
 
         up_ok = isinstance(res_up, OrderResult) and res_up.order_id
@@ -746,6 +768,18 @@ class OrderManager:
         # 任一失败 → 撤另一腿（best effort）
         if not up_ok and not down_ok:
             logger.warning(f"[ARB] 双腿 GTC 都失败，放弃 市场={opp.market_id[:16]}")
+            # ★ ghost-fill 兜底（双腿都失败但钱可能花了）
+            if bal_before_init is not None:
+                try:
+                    await _asyncio.sleep(0.5)
+                    bal_after = await self.client._balance_snapshot("arb_init_ghost_check")
+                    if bal_after is not None and (bal_before_init - bal_after) > 0.5:
+                        logger.error(
+                            f"[ARB] 🚨 GHOST_FILL_INIT: 双腿 API 失败但 USDC -{bal_before_init - bal_after:.3f} "
+                            f"→ 可能 ghost 成交，需人工介入 市场={opp.market_id[:16]}"
+                        )
+                except Exception:
+                    pass
             return False
         if not up_ok:
             logger.warning(f"[ARB] UP 腿 GTC 失败，撤销 DOWN 腿 市场={opp.market_id[:16]}")
@@ -753,6 +787,18 @@ class OrderManager:
                 await self.client.cancel_order(res_down.order_id)
             except Exception:
                 pass
+            # ★ ghost-fill 兜底（UP 失败但 DOWN 可能立即成交了）
+            if bal_before_init is not None:
+                try:
+                    await _asyncio.sleep(0.5)
+                    bal_after = await self.client._balance_snapshot("arb_init_ghost_check")
+                    if bal_after is not None and (bal_before_init - bal_after) > 0.5:
+                        logger.error(
+                            f"[ARB] 🚨 GHOST_FILL_INIT: UP 失败但 USDC -{bal_before_init - bal_after:.3f} "
+                            f"(DOWN 可能立即成交) → 需人工介入 市场={opp.market_id[:16]}"
+                        )
+                except Exception:
+                    pass
             return False
         if not down_ok:
             logger.warning(f"[ARB] DOWN 腿 GTC 失败，撤销 UP 腿 市场={opp.market_id[:16]}")
@@ -760,6 +806,18 @@ class OrderManager:
                 await self.client.cancel_order(res_up.order_id)
             except Exception:
                 pass
+            # ★ ghost-fill 兜底（DOWN 失败但 UP 可能立即成交了）
+            if bal_before_init is not None:
+                try:
+                    await _asyncio.sleep(0.5)
+                    bal_after = await self.client._balance_snapshot("arb_init_ghost_check")
+                    if bal_after is not None and (bal_before_init - bal_after) > 0.5:
+                        logger.error(
+                            f"[ARB] 🚨 GHOST_FILL_INIT: DOWN 失败但 USDC -{bal_before_init - bal_after:.3f} "
+                            f"(UP 可能立即成交) → 需人工介入 市场={opp.market_id[:16]}"
+                        )
+                except Exception:
+                    pass
             return False
 
         # 创建 ActiveArbState 加入生命周期
@@ -922,21 +980,59 @@ class OrderManager:
         return fallback
 
     async def _cancel_and_replace_arb_leg(self, arb: "ActiveArbState", leg: str, new_price: float) -> None:
-        """撤单一腿 + 重新挂 GTC（skew 时用）"""
+        """撤单一腿 + 重新挂 GTC（skew 时用）
+
+        May05 fix（GAP #1，复刻 May01 #2125607 GTC 撤单竞争条件）：
+        cancel 后必须 re-poll get_order_status，捕获撤单瞬间 taker 成交，
+        防"旧腿成交丢失 + 新腿裸挂 → 双倍持仓"。
+        """
         if leg == "UP":
             old_oid = arb.up_order_id
             tok = arb.up_token_id
-            shares_left = arb.target_shares - int(arb.up_matched)
         else:
             old_oid = arb.down_order_id
             tok = arb.down_token_id
-            shares_left = arb.target_shares - int(arb.down_matched)
-        if shares_left < MIN_SHARES:
-            return
+
         try:
             await self.client.cancel_order(old_oid)
         except Exception:
             pass
+
+        # ★ cancel 后 re-poll：捕获撤单瞬间的竞争成交（May01 教训）
+        try:
+            st = await self.client.get_order_status(old_oid)
+            if st:
+                m = float(st.get("size_matched", 0) or 0)
+                if leg == "UP" and m > arb.up_matched:
+                    arb.up_matched = m
+                    arb.up_avg_fill = self._parse_avg_fill_from_status(st, m, arb.up_price, "BUY")
+                    logger.warning(
+                        f"[ARB-SKEW-RACE] cancel 瞬间 UP 已成交 {m}份 @ {arb.up_avg_fill:.3f} "
+                        f"→ 跳过 replace 市场={arb.market_id[:20]}"
+                    )
+                elif leg == "DOWN" and m > arb.down_matched:
+                    arb.down_matched = m
+                    arb.down_avg_fill = self._parse_avg_fill_from_status(st, m, arb.down_price, "BUY")
+                    logger.warning(
+                        f"[ARB-SKEW-RACE] cancel 瞬间 DOWN 已成交 {m}份 @ {arb.down_avg_fill:.3f} "
+                        f"→ 跳过 replace 市场={arb.market_id[:20]}"
+                    )
+        except Exception as e:
+            logger.debug(f"[ARB-SKEW] cancel 后 re-poll 失败: {e}")
+
+        # 重算剩余（race 后可能不需要 replace）
+        if leg == "UP":
+            shares_left = arb.target_shares - int(arb.up_matched)
+        else:
+            shares_left = arb.target_shares - int(arb.down_matched)
+        if shares_left < MIN_SHARES:
+            # race 已填充足够，老 order 已 cancel → 清空 order_id
+            if leg == "UP":
+                arb.up_order_id = None
+            else:
+                arb.down_order_id = None
+            return
+
         res = await self.client.place_limit_order(
             token_id=tok, side="BUY", price=new_price,
             size=shares_left, order_type=OrderType.GTC,
@@ -960,7 +1056,86 @@ class OrderManager:
         eff_shares = min(arb.up_matched, arb.down_matched)
         expected_cost = eff_shares * (arb.up_avg_fill + arb.down_avg_fill)
 
-        # === USDC 余额校验（May05 — 防 API 撒谎双腿成交）===
+        # === Phase 4 链上验证：tx_hashes receipt（精确，无 mempool 延迟）===
+        # GAP #2 fix：directional 已用 verify_by_tx_hashes，ARB 之前捕获了
+        # tx_hashes 但从未调用，等于 Phase 4 在 ARB 路径完全闲置。
+        up_chain_filled = False
+        dn_chain_filled = False
+        proxy = None
+        try:
+            proxy = self.client._client.builder.funder
+        except Exception:
+            pass
+
+        if self.chain_verifier and getattr(self.chain_verifier, "enabled", False) and proxy:
+            if arb.up_tx_hashes:
+                try:
+                    up_chain = await self.chain_verifier.verify_by_tx_hashes(arb.up_tx_hashes, proxy)
+                    up_chain_filled = bool(up_chain and up_chain.get("filled_count", 0) > 0)
+                    if up_chain_filled:
+                        logger.info(
+                            f"[ARB] 📡 CHAIN_TX_OK UP receipt 确认 "
+                            f"filled_count={up_chain.get('filled_count')} 市场={mid[:16]}"
+                        )
+                    else:
+                        logger.warning(
+                            f"[ARB] ⛓️ CHAIN_CONFIRM_NO_FILL_TX UP receipt 无我方 OrderFilled "
+                            f"(API 撒谎或 tx 失败) 市场={mid[:16]}"
+                        )
+                except Exception as e:
+                    logger.warning(f"[ARB] verify_by_tx_hashes UP 异常: {e}")
+            if arb.down_tx_hashes:
+                try:
+                    dn_chain = await self.chain_verifier.verify_by_tx_hashes(arb.down_tx_hashes, proxy)
+                    dn_chain_filled = bool(dn_chain and dn_chain.get("filled_count", 0) > 0)
+                    if dn_chain_filled:
+                        logger.info(
+                            f"[ARB] 📡 CHAIN_TX_OK DOWN receipt 确认 "
+                            f"filled_count={dn_chain.get('filled_count')} 市场={mid[:16]}"
+                        )
+                    else:
+                        logger.warning(
+                            f"[ARB] ⛓️ CHAIN_CONFIRM_NO_FILL_TX DOWN receipt 无我方 OrderFilled 市场={mid[:16]}"
+                        )
+                except Exception as e:
+                    logger.warning(f"[ARB] verify_by_tx_hashes DOWN 异常: {e}")
+
+        # === GAP #3 fix：fill price 4 层防御仲裁（替代 _parse_avg_fill_from_status 单源信任）===
+        # _resolve_fill_price 走 VWAP / tx_hashes / orderHash / token reconcile 4 层
+        if arb.up_matched > 0 and arb.up_order_id and arb.up_avg_fill > 0:
+            try:
+                up_resolved = await self._resolve_fill_price(
+                    order_id=arb.up_order_id,
+                    avg_fill_price=arb.up_avg_fill,
+                    limit_fallback=arb.up_price,
+                    market_id=arb.market_id,
+                    tx_hashes=arb.up_tx_hashes if arb.up_tx_hashes else None,
+                )
+                if 0.01 <= up_resolved <= 0.99 and abs(up_resolved - arb.up_avg_fill) > 0.01:
+                    logger.warning(
+                        f"[ARB] UP fill price 校正 {arb.up_avg_fill:.3f} → {up_resolved:.3f} 市场={mid[:16]}"
+                    )
+                    arb.up_avg_fill = up_resolved
+            except Exception as e:
+                logger.debug(f"[ARB] _resolve_fill_price UP 异常: {e}")
+        if arb.down_matched > 0 and arb.down_order_id and arb.down_avg_fill > 0:
+            try:
+                dn_resolved = await self._resolve_fill_price(
+                    order_id=arb.down_order_id,
+                    avg_fill_price=arb.down_avg_fill,
+                    limit_fallback=arb.down_price,
+                    market_id=arb.market_id,
+                    tx_hashes=arb.down_tx_hashes if arb.down_tx_hashes else None,
+                )
+                if 0.01 <= dn_resolved <= 0.99 and abs(dn_resolved - arb.down_avg_fill) > 0.01:
+                    logger.warning(
+                        f"[ARB] DOWN fill price 校正 {arb.down_avg_fill:.3f} → {dn_resolved:.3f} 市场={mid[:16]}"
+                    )
+                    arb.down_avg_fill = dn_resolved
+            except Exception as e:
+                logger.debug(f"[ARB] _resolve_fill_price DOWN 异常: {e}")
+
+        # === USDC 余额校验（May05 — 防 API 撒谎双腿成交，作为 receipt 缺失时的兜底）===
         # 查链上 token 余额作为终极仲裁
         actual_up_balance = 0.0
         actual_down_balance = 0.0
@@ -974,9 +1149,12 @@ class OrderManager:
         except Exception as e:
             logger.warning(f"[ARB] finalize 链上余额查询失败 {mid[:16]}: {e}")
 
-        # 如果链上至少一侧 < 50% 期望（API 撒谎）→ 视为单腿
-        up_real = actual_up_balance >= eff_shares * 0.5
-        dn_real = actual_down_balance >= eff_shares * 0.5
+        # 综合判定：tx_hashes receipt 优先信，token balance 兜底
+        # - receipt 确认成交 → 真
+        # - receipt 不可用（无 tx_hashes / verifier disabled）→ 用 token balance 50% 阈值
+        # - receipt 明确报无成交 + token balance 也少 → 假
+        up_real = up_chain_filled or (actual_up_balance >= eff_shares * 0.5)
+        dn_real = dn_chain_filled or (actual_down_balance >= eff_shares * 0.5)
 
         # 撤剩余（如有）
         try:
