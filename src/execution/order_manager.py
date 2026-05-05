@@ -77,6 +77,9 @@ class ActiveArbState:
     state: str = "QUOTING"
     slug: str = ""
     initial_total_cost: float = 0.0  # 初始报价总和（用于诊断）
+    # 链上验证（May05 — 应对 Polymarket get_order_status 撮合 lag）
+    up_tx_hashes: list = field(default_factory=list)    # CLOB 返回的 UP 腿成交 tx
+    down_tx_hashes: list = field(default_factory=list)  # CLOB 返回的 DOWN 腿成交 tx
 
 
 @dataclass
@@ -775,6 +778,15 @@ class OrderManager:
         if isinstance(res_down, OrderResult) and getattr(res_down, "size_matched", 0) >= 1:
             self._active_arbs[opp.market_id].down_matched = float(res_down.size_matched)
             self._active_arbs[opp.market_id].down_avg_fill = float(res_down.avg_fill_price or down_quote)
+        # 捕获 tx_hashes 用于后续链上验证（May05 — Phase 4 移植到 ARB）
+        if isinstance(res_up, OrderResult):
+            up_tx = getattr(res_up, "tx_hashes", None) or []
+            if up_tx:
+                self._active_arbs[opp.market_id].up_tx_hashes = list(up_tx)
+        if isinstance(res_down, OrderResult):
+            down_tx = getattr(res_down, "tx_hashes", None) or []
+            if down_tx:
+                self._active_arbs[opp.market_id].down_tx_hashes = list(down_tx)
         logger.info(
             f"[ARB] GTC 双腿挂单成功 市场={opp.market_id[:20]} | "
             f"UP @{up_quote:.3f}({shares}份) + DOWN @{down_quote:.3f} = {total_cost:.3f} | "
@@ -930,7 +942,14 @@ class OrderManager:
         completed.append(mid)
 
     async def _taker_fallback_or_cancel(self, arb: "ActiveArbState", mid: str, completed: list) -> None:
-        """超时：撤单 + 重新查 + 处理实际成交（避免 Polymarket get_order_status 延迟漏掉成交）"""
+        """超时：撤单 + 重新查 + 链上验证（多层保险避免 Polymarket get_order_status lag）"""
+        # Step 0: 余额快照（用于 USDC 余额变化检测真实成交，类似 directional GHOST_FILL）
+        bal_before = None
+        try:
+            bal_before = await self.client._balance_snapshot("arb_finalize_pre")
+        except Exception:
+            pass
+
         # Step 1: 尝试撤双腿（已 MATCHED 的会失败但不影响）
         try:
             if arb.up_order_id:
@@ -967,6 +986,28 @@ class OrderManager:
                         )
         except Exception as e:
             logger.warning(f"[ARB] cancel 后重查失败: {e}")
+
+        # Step 2.5: USDC 余额变化交叉验证（GHOST_FILL pattern — 对付 get_order_status 仍说 0 的情况）
+        # 如果 USDC 跌了但两腿 matched 都 0 → API 在撒谎，至少一腿成交了
+        if bal_before is not None:
+            try:
+                await _aio.sleep(0.5)
+                bal_after = await self.client._balance_snapshot("arb_finalize_post")
+                if bal_after is not None:
+                    spent = bal_before - bal_after
+                    expected_max = arb.target_shares * (arb.up_price + arb.down_price)
+                    # 如果 USDC 减少 ≥ 0.5 但两腿 matched 仍 0 → 强制按比例反推
+                    if spent > 0.5 and arb.up_matched == 0 and arb.down_matched == 0:
+                        logger.warning(
+                            f"[ARB] 🚨 余额异常: USDC -{spent:.3f} 但 API 报双腿 matched=0 "
+                            f"→ 强制按 up_price 反推 UP 成交（保守，防完全丢失追踪）市场={mid[:20]}"
+                        )
+                        # 最保守假设：钱花在 UP 腿（因为 UP 通常深度更厚）
+                        if spent <= expected_max:
+                            arb.up_matched = max(1.0, round(spent / max(arb.up_price, 0.05)))
+                            arb.up_avg_fill = arb.up_price
+            except Exception as _e_bal:
+                logger.debug(f"[ARB] 余额 cross-check 异常: {_e_bal}")
 
         # Step 3: 根据实际成交情况记账
         eff_shares = min(arb.up_matched, arb.down_matched)
