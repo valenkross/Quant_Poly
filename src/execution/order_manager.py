@@ -155,6 +155,10 @@ class OrderManager:
         self.arb_max_age_s = float(arb_cfg.get("gtc_max_age_s", 180))      # GTC 最大存活时长
         self.arb_taker_fb_s = float(arb_cfg.get("taker_fallback_remaining_s", 60))  # 距结算多少秒切 taker
         self.arb_skew_tick = float(arb_cfg.get("skew_tick", 0.01))          # 一腿成交后另一腿提价
+        # ActiveArbState 持久化（May05 防重启丢失 ONE_FILLED 状态导致单腿裸位）
+        from pathlib import Path as _ArbPath
+        self._arb_state_path = _ArbPath("logs/arb_state.json")
+        self._load_arb_state()
         # 高价缩仓：入场价超过阈值时赔率不对称（赢面窄、输面宽），按乘数缩减仓位
         self.high_price_size_threshold = config["execution"].get("high_price_size_threshold", 0.70)
         self.high_price_size_multiplier = config["execution"].get("high_price_size_multiplier", 0.80)
@@ -165,6 +169,77 @@ class OrderManager:
         except Exception as _e_cv:
             logger.warning(f"ChainVerifier 初始化失败，Phase 4 不可用: {_e_cv}")
             self.chain_verifier = None
+
+    def _save_arb_state(self) -> None:
+        """持久化 _active_arbs 到 JSON。每次状态变更后调用。"""
+        import json as _json
+        try:
+            data = {}
+            for mid, arb in self._active_arbs.items():
+                data[mid] = {
+                    "market_id": arb.market_id,
+                    "up_token_id": arb.up_token_id,
+                    "down_token_id": arb.down_token_id,
+                    "target_shares": arb.target_shares,
+                    "up_order_id": arb.up_order_id,
+                    "down_order_id": arb.down_order_id,
+                    "up_price": arb.up_price,
+                    "down_price": arb.down_price,
+                    "up_matched": arb.up_matched,
+                    "down_matched": arb.down_matched,
+                    "up_avg_fill": arb.up_avg_fill,
+                    "down_avg_fill": arb.down_avg_fill,
+                    "created_ts": arb.created_ts,
+                    "last_repriced_ts": arb.last_repriced_ts,
+                    "state": arb.state,
+                    "slug": arb.slug,
+                    "initial_total_cost": arb.initial_total_cost,
+                }
+            self._arb_state_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(self._arb_state_path, "w") as f:
+                _json.dump(data, f, indent=2)
+        except Exception as e:
+            logger.warning(f"[ARB] _save_arb_state 失败: {e}")
+
+    def _load_arb_state(self) -> None:
+        """启动时恢复 _active_arbs。重启后继续 lifecycle 推进，避免单腿裸位丢失。"""
+        import json as _json
+        if not self._arb_state_path.exists():
+            return
+        try:
+            with open(self._arb_state_path, "r") as f:
+                data = _json.load(f)
+            count = 0
+            for mid, info in data.items():
+                if info.get("state") == "DONE":
+                    continue  # 已完成的不恢复
+                arb = ActiveArbState(
+                    market_id=info["market_id"],
+                    up_token_id=info["up_token_id"],
+                    down_token_id=info["down_token_id"],
+                    target_shares=info["target_shares"],
+                    up_order_id=info.get("up_order_id"),
+                    down_order_id=info.get("down_order_id"),
+                    up_price=info.get("up_price", 0.0),
+                    down_price=info.get("down_price", 0.0),
+                    up_matched=info.get("up_matched", 0.0),
+                    down_matched=info.get("down_matched", 0.0),
+                    up_avg_fill=info.get("up_avg_fill", 0.0),
+                    down_avg_fill=info.get("down_avg_fill", 0.0),
+                    created_ts=info.get("created_ts", 0.0),
+                    last_repriced_ts=info.get("last_repriced_ts", 0.0),
+                    state=info.get("state", "QUOTING"),
+                    slug=info.get("slug", ""),
+                    initial_total_cost=info.get("initial_total_cost", 0.0),
+                )
+                self._active_arbs[mid] = arb
+                count += 1
+            if count > 0:
+                logger.warning(
+                    f"[ARB] 从磁盘恢复 {count} 个 ActiveArbState，下一次 tick_arb_lifecycle 将继续推进"
+                )
+        except Exception as e:
+            logger.warning(f"[ARB] _load_arb_state 失败: {e}")
 
     def _high_price_size_mult(self, price: float) -> float:
         """高价入场仓位乘数：入场价超过阈值时返回缩仓比例，否则返回 1.0。"""
@@ -705,6 +780,7 @@ class OrderManager:
             f"UP @{up_quote:.3f}({shares}份) + DOWN @{down_quote:.3f} = {total_cost:.3f} | "
             f"预期净利率 {(1.0 - total_cost) * 100:.1f}%"
         )
+        self._save_arb_state()  # 持久化（防重启丢失）
         return True
 
     async def tick_arb_lifecycle(self, market_lookup_fn=None) -> None:
@@ -775,6 +851,8 @@ class OrderManager:
         # 清理已完成
         for mid in completed:
             self._active_arbs.pop(mid, None)
+        if completed or self._active_arbs:
+            self._save_arb_state()  # 持久化每次 tick 状态变化
 
     def _parse_avg_fill_from_status(self, status: dict, matched: float, fallback: float, side: str) -> float:
         """从 get_order_status 响应解析 VWAP（taking/making）。失败兜底用 limit。"""
