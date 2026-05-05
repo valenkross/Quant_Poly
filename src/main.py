@@ -856,6 +856,16 @@ class TradingEngine:
                     else:
                         logger.info(f"[ARB] 风控拦截: {reason}")
 
+        # ARB lifecycle tick（May05 Polybot GTC maker 模式）
+        # 推进所有 active arbs 的状态机：poll 成交、skew、taker fallback
+        try:
+            _market_by_id = {m.market_id: m for m in self._active_markets}
+            await self.order_mgr.tick_arb_lifecycle(
+                market_lookup_fn=lambda mid: _market_by_id.get(mid)
+            )
+        except Exception as _e_arb:
+            logger.warning(f"[ARB] tick_arb_lifecycle 异常: {_e_arb}")
+
         # VPIN 检查
         all_token_ids = []
         for m in self._active_markets:

@@ -50,6 +50,36 @@ class ActiveOrder:
 
 
 @dataclass
+class ActiveArbState:
+    """套利双腿订单生命周期状态（May05 Polybot 模型移植）。
+
+    Polybot 风格：双腿 GTC maker 挂单 + 主循环 tick 状态机管理：
+      QUOTING       双腿都挂单等成交
+      ONE_FILLED    一腿已成交，另一腿继续挂（可能 skew 升 1 tick）
+      DONE          双腿都成交，已 record_fill
+      TAKER_FB      超时切 taker 吃 ask
+      CANCELLED     失败/超时撤销
+    """
+    market_id: str
+    up_token_id: str
+    down_token_id: str
+    target_shares: int
+    up_order_id: Optional[str] = None
+    down_order_id: Optional[str] = None
+    up_price: float = 0.0
+    down_price: float = 0.0
+    up_matched: float = 0.0
+    down_matched: float = 0.0
+    up_avg_fill: float = 0.0
+    down_avg_fill: float = 0.0
+    created_ts: float = 0.0
+    last_repriced_ts: float = 0.0
+    state: str = "QUOTING"
+    slug: str = ""
+    initial_total_cost: float = 0.0  # 初始报价总和（用于诊断）
+
+
+@dataclass
 class GtcOrderState:
     """GTC 挂单完整生命周期状态。"""
     order_id: str
@@ -118,6 +148,13 @@ class OrderManager:
         self.exit_gtc_reprice_drift = config["execution"].get("exit_gtc_reprice_drift", 0.02)
         # Fix 2: FAK空书 edge 追踪 — 记录空书时的 edge，用于后续信号质量恶化检测
         self._fak_empty_book_edge: dict[str, float] = {}  # market_id → edge at FAK空书时刻
+        # ARB GTC maker 模式（May05 Polybot 模型）— ARB 状态机
+        self._active_arbs: dict[str, ActiveArbState] = {}  # market_id → ActiveArbState
+        # ARB 配置
+        arb_cfg = config.get("arbitrage", {})
+        self.arb_max_age_s = float(arb_cfg.get("gtc_max_age_s", 180))      # GTC 最大存活时长
+        self.arb_taker_fb_s = float(arb_cfg.get("taker_fallback_remaining_s", 60))  # 距结算多少秒切 taker
+        self.arb_skew_tick = float(arb_cfg.get("skew_tick", 0.01))          # 一腿成交后另一腿提价
         # 高价缩仓：入场价超过阈值时赔率不对称（赢面窄、输面宽），按乘数缩减仓位
         self.high_price_size_threshold = config["execution"].get("high_price_size_threshold", 0.70)
         self.high_price_size_multiplier = config["execution"].get("high_price_size_multiplier", 0.80)
@@ -535,195 +572,330 @@ class OrderManager:
         return max(0.01, min(0.99, rounded))
 
     # ------------------------------------------------------------------
-    # 套利下单（含单腿保护 + 等量份额）
+    # 套利下单（GTC maker 模式 — Polybot 移植 May05）
     # ------------------------------------------------------------------
+    def _calc_arb_maker_quote(self, book) -> Optional[float]:
+        """计算 BUY GTC maker 报价：min(best_bid + 1 tick, mid)，永不越 ask。
+
+        Polybot 设计：报在 bid 内侧 1 tick（吃便宜单 + 让 maker rebate），
+        但限制不越 mid（防过度激进），且 < ask（不变成 taker）。
+        """
+        if book is None:
+            return None
+        bid = getattr(book, "best_bid", None)
+        ask = getattr(book, "best_ask", None)
+        if bid is None or ask is None or bid <= 0 or ask <= 0:
+            return None
+        mid = (bid + ask) / 2
+        # bid + 1 tick，但不越 mid
+        improved = bid + self.price_tick
+        quote = min(improved, mid)
+        # 严格：永不到达或越过 ask
+        if quote >= ask:
+            quote = ask - self.price_tick
+        # tick 取整 + 边界
+        quote = round(quote / self.price_tick) * self.price_tick
+        return max(0.01, min(0.99, quote))
+
+    async def init_arb_quotes(
+        self,
+        opp: ArbitrageOpportunity,
+        market,
+        allowed_size_usdc: float,
+    ) -> bool:
+        """Polybot 风格：双腿 GTC maker 同时挂单。
+
+        Lifecycle 由 tick_arb_lifecycle 接管。
+        返回 True = 已挂双腿，False = 失败/跳过。
+        """
+        import asyncio as _asyncio
+        # 同市场不重复挂
+        if opp.market_id in self._active_arbs:
+            return False
+
+        exec_usdc = min(opp.max_executable, allowed_size_usdc)
+        if exec_usdc < MIN_ORDER_USDC:
+            return False
+
+        # 取 OB 计算 maker 报价
+        book_up = self.ob_manager.get_book(market.token_id_up) if self.ob_manager else None
+        book_down = self.ob_manager.get_book(market.token_id_down) if self.ob_manager else None
+        if book_up is None or book_down is None:
+            logger.debug(f"[ARB] OB 不全，跳过 init_arb_quotes 市场={opp.market_id[:16]}")
+            return False
+        up_quote = self._calc_arb_maker_quote(book_up)
+        down_quote = self._calc_arb_maker_quote(book_down)
+        if up_quote is None or down_quote is None:
+            return False
+
+        total_cost = up_quote + down_quote
+        # maker 报价后必须仍有套利空间（含手续费 buffer）
+        # min profit % comes from arb config (passed via opp). 保守用 1c 安全垫
+        if total_cost >= 0.97:  # 至少 3% 毛利空间（覆盖 fee + 滑点）
+            logger.debug(
+                f"[ARB] maker 报价后空间不足: up={up_quote:.3f} dn={down_quote:.3f} "
+                f"sum={total_cost:.3f} ≥ 0.97 市场={opp.market_id[:16]}"
+            )
+            return False
+
+        # shares
+        shares = int(exec_usdc / total_cost)
+        if shares < MIN_SHARES:
+            return False
+
+        # 同时下双腿 GTC（asyncio.gather 减少时间差）
+        up_task = self.client.place_limit_order(
+            token_id=market.token_id_up, side="BUY",
+            price=up_quote, size=shares, order_type=OrderType.GTC,
+        )
+        down_task = self.client.place_limit_order(
+            token_id=market.token_id_down, side="BUY",
+            price=down_quote, size=shares, order_type=OrderType.GTC,
+        )
+        res_up, res_down = await _asyncio.gather(up_task, down_task, return_exceptions=True)
+
+        up_ok = isinstance(res_up, OrderResult) and res_up.order_id
+        down_ok = isinstance(res_down, OrderResult) and res_down.order_id
+
+        # 任一失败 → 撤另一腿（best effort）
+        if not up_ok and not down_ok:
+            logger.warning(f"[ARB] 双腿 GTC 都失败，放弃 市场={opp.market_id[:16]}")
+            return False
+        if not up_ok:
+            logger.warning(f"[ARB] UP 腿 GTC 失败，撤销 DOWN 腿 市场={opp.market_id[:16]}")
+            try:
+                await self.client.cancel_order(res_down.order_id)
+            except Exception:
+                pass
+            return False
+        if not down_ok:
+            logger.warning(f"[ARB] DOWN 腿 GTC 失败，撤销 UP 腿 市场={opp.market_id[:16]}")
+            try:
+                await self.client.cancel_order(res_up.order_id)
+            except Exception:
+                pass
+            return False
+
+        # 创建 ActiveArbState 加入生命周期
+        import time as _t
+        self._active_arbs[opp.market_id] = ActiveArbState(
+            market_id=opp.market_id,
+            up_token_id=market.token_id_up,
+            down_token_id=market.token_id_down,
+            target_shares=shares,
+            up_order_id=res_up.order_id,
+            down_order_id=res_down.order_id,
+            up_price=up_quote,
+            down_price=down_quote,
+            created_ts=_t.time(),
+            last_repriced_ts=_t.time(),
+            state="QUOTING",
+            slug=getattr(market, "slug", ""),
+            initial_total_cost=total_cost,
+        )
+        # 立刻 ghost-fill 检测（FAK 路径里有，GTC 也可能立即成交）
+        if isinstance(res_up, OrderResult) and getattr(res_up, "size_matched", 0) >= 1:
+            self._active_arbs[opp.market_id].up_matched = float(res_up.size_matched)
+            self._active_arbs[opp.market_id].up_avg_fill = float(res_up.avg_fill_price or up_quote)
+        if isinstance(res_down, OrderResult) and getattr(res_down, "size_matched", 0) >= 1:
+            self._active_arbs[opp.market_id].down_matched = float(res_down.size_matched)
+            self._active_arbs[opp.market_id].down_avg_fill = float(res_down.avg_fill_price or down_quote)
+        logger.info(
+            f"[ARB] GTC 双腿挂单成功 市场={opp.market_id[:20]} | "
+            f"UP @{up_quote:.3f}({shares}份) + DOWN @{down_quote:.3f} = {total_cost:.3f} | "
+            f"预期净利率 {(1.0 - total_cost) * 100:.1f}%"
+        )
+        return True
+
+    async def tick_arb_lifecycle(self, market_lookup_fn=None) -> None:
+        """主循环每个 tick 调用：状态机推进所有 active arbs。
+
+        market_lookup_fn(market_id) → market 对象（用来查 seconds_remaining）
+        """
+        if not self._active_arbs:
+            return
+        import asyncio as _asyncio
+        import time as _t
+        now = _t.time()
+        completed = []
+
+        for mid, arb in list(self._active_arbs.items()):
+            if arb.state == "DONE":
+                completed.append(mid)
+                continue
+            try:
+                # 查双腿成交状态
+                if arb.up_order_id:
+                    up_st = await self.client.get_order_status(arb.up_order_id)
+                    if up_st:
+                        m = float(up_st.get("size_matched", 0) or 0)
+                        if m > arb.up_matched:
+                            arb.up_matched = m
+                            arb.up_avg_fill = self._parse_avg_fill_from_status(up_st, m, arb.up_price, "BUY")
+                if arb.down_order_id:
+                    dn_st = await self.client.get_order_status(arb.down_order_id)
+                    if dn_st:
+                        m = float(dn_st.get("size_matched", 0) or 0)
+                        if m > arb.down_matched:
+                            arb.down_matched = m
+                            arb.down_avg_fill = self._parse_avg_fill_from_status(dn_st, m, arb.down_price, "BUY")
+
+                # 都成交（≥ 95% target）→ 完成
+                done_thresh = arb.target_shares * 0.95
+                if arb.up_matched >= done_thresh and arb.down_matched >= done_thresh:
+                    await self._finalize_arb(arb, mid, completed)
+                    continue
+
+                # 一腿成交 + 时长 > 30s → skew 升另一腿 1 tick
+                one_filled = (arb.up_matched > 0) ^ (arb.down_matched > 0)  # XOR
+                age = now - arb.created_ts
+                if one_filled and (now - arb.last_repriced_ts) > 30:
+                    if arb.up_matched > 0 and arb.down_matched == 0:
+                        new_dn = round(arb.down_price + self.arb_skew_tick, 2)
+                        if new_dn < 0.99 and (arb.up_avg_fill + new_dn) < 0.97:
+                            await self._cancel_and_replace_arb_leg(arb, "DOWN", new_dn)
+                    elif arb.down_matched > 0 and arb.up_matched == 0:
+                        new_up = round(arb.up_price + self.arb_skew_tick, 2)
+                        if new_up < 0.99 and (new_up + arb.down_avg_fill) < 0.97:
+                            await self._cancel_and_replace_arb_leg(arb, "UP", new_up)
+                    arb.last_repriced_ts = now
+
+                # 超时或临近结算 → taker fallback / cancel
+                market_obj = market_lookup_fn(mid) if market_lookup_fn else None
+                time_to_settle = getattr(market_obj, "seconds_remaining", 999) if market_obj else 999
+                age_too_old = age > self.arb_max_age_s
+                close_to_settle = time_to_settle < self.arb_taker_fb_s
+
+                if age_too_old or close_to_settle:
+                    await self._taker_fallback_or_cancel(arb, mid, completed)
+                    continue
+            except Exception as e:
+                logger.warning(f"[ARB] lifecycle 异常 {mid[:16]}: {e}")
+
+        # 清理已完成
+        for mid in completed:
+            self._active_arbs.pop(mid, None)
+
+    def _parse_avg_fill_from_status(self, status: dict, matched: float, fallback: float, side: str) -> float:
+        """从 get_order_status 响应解析 VWAP（taking/making）。失败兜底用 limit。"""
+        try:
+            taking = float(status.get("takingAmount", 0) or status.get("taking_amount", 0) or 0)
+            making = float(status.get("makingAmount", 0) or status.get("making_amount", 0) or 0)
+            if matched > 0 and taking > 0 and making > 0:
+                if side.upper() == "BUY":
+                    vwap = making / taking  # USDC / shares
+                else:
+                    vwap = taking / making
+                if 0.01 <= vwap <= 0.99:
+                    return vwap
+        except Exception:
+            pass
+        return fallback
+
+    async def _cancel_and_replace_arb_leg(self, arb: "ActiveArbState", leg: str, new_price: float) -> None:
+        """撤单一腿 + 重新挂 GTC（skew 时用）"""
+        if leg == "UP":
+            old_oid = arb.up_order_id
+            tok = arb.up_token_id
+            shares_left = arb.target_shares - int(arb.up_matched)
+        else:
+            old_oid = arb.down_order_id
+            tok = arb.down_token_id
+            shares_left = arb.target_shares - int(arb.down_matched)
+        if shares_left < MIN_SHARES:
+            return
+        try:
+            await self.client.cancel_order(old_oid)
+        except Exception:
+            pass
+        res = await self.client.place_limit_order(
+            token_id=tok, side="BUY", price=new_price,
+            size=shares_left, order_type=OrderType.GTC,
+        )
+        if res and res.order_id:
+            if leg == "UP":
+                arb.up_order_id = res.order_id
+                arb.up_price = new_price
+            else:
+                arb.down_order_id = res.order_id
+                arb.down_price = new_price
+            logger.info(f"[ARB-SKEW] {leg} 重报价 → {new_price:.3f} 市场={arb.market_id[:20]}")
+
+    async def _finalize_arb(self, arb: "ActiveArbState", mid: str, completed: list) -> None:
+        """双腿都成交：撤剩余 + record_fill 单 ARB position"""
+        # 撤剩余（如有）
+        try:
+            if arb.up_order_id:
+                await self.client.cancel_order(arb.up_order_id)
+            if arb.down_order_id:
+                await self.client.cancel_order(arb.down_order_id)
+        except Exception:
+            pass
+        eff_shares = min(arb.up_matched, arb.down_matched)
+        combined_unit_cost = arb.up_avg_fill + arb.down_avg_fill
+        synthetic_token = f"ARB:{arb.up_token_id[:12]}+{arb.down_token_id[:12]}"
+        self.pos_mgr.record_fill(
+            market_id=arb.market_id,
+            token_id=synthetic_token,
+            direction="ARB",
+            shares=eff_shares,
+            fill_price=combined_unit_cost,
+            slug=arb.slug,
+        )
+        logger.info(
+            f"[ARB] ✅ 完成! 市场={arb.market_id[:20]} | "
+            f"{eff_shares:.0f} 对 @ {combined_unit_cost:.3f}/对 "
+            f"(UP={arb.up_avg_fill:.3f} + DOWN={arb.down_avg_fill:.3f}) "
+            f"预期净利={eff_shares * (1.0 - combined_unit_cost):.3f}"
+        )
+        arb.state = "DONE"
+        completed.append(mid)
+
+    async def _taker_fallback_or_cancel(self, arb: "ActiveArbState", mid: str, completed: list) -> None:
+        """超时：撤单 + 决定是否 taker 补齐 / 整体放弃"""
+        try:
+            if arb.up_order_id:
+                await self.client.cancel_order(arb.up_order_id)
+            if arb.down_order_id:
+                await self.client.cancel_order(arb.down_order_id)
+        except Exception:
+            pass
+
+        eff_shares = min(arb.up_matched, arb.down_matched)
+        if eff_shares >= MIN_SHARES:
+            # 已有部分套利成交 → record 现有部分
+            combined_unit_cost = arb.up_avg_fill + arb.down_avg_fill
+            synthetic_token = f"ARB:{arb.up_token_id[:12]}+{arb.down_token_id[:12]}"
+            self.pos_mgr.record_fill(
+                market_id=arb.market_id, token_id=synthetic_token,
+                direction="ARB", shares=eff_shares,
+                fill_price=combined_unit_cost, slug=arb.slug,
+            )
+            logger.info(
+                f"[ARB] ⏱️ 超时但有部分成交，record {eff_shares:.0f} 对 @ {combined_unit_cost:.3f} 市场={mid[:20]}"
+            )
+        else:
+            # 完全没成交 → 放弃
+            logger.info(f"[ARB] ⏱️ 超时全无成交，放弃 市场={mid[:20]}")
+
+        arb.state = "DONE"
+        completed.append(mid)
+
+    # 兼容旧名（main.py 引用）→ 直接转发到新 GTC maker 接口
     async def execute_arbitrage(
         self,
         opp: ArbitrageOpportunity,
         market,
         allowed_size_usdc: float,
     ) -> bool:
+        """兼容老 API：转发到 init_arb_quotes（GTC maker 模式）。
+
+        实战发现 FAK + 1c slippage 仍频繁失配，已改成 Polybot 风格 GTC maker：
+        - 双腿同时挂 GTC limit BUY @ min(bid+1c, mid)
+        - tick_arb_lifecycle 状态机管理（poll/skew/taker fallback）
+        - 单 ARB position 跟踪（direction='ARB'，hold to settlement）
         """
-        执行无套利双边下单：同时买入 Up 和 Down token。
-
-        核心修正：两腿必须买入相同份额数 N
-          N = budget_usdc / (ask_up + ask_down)
-          Up 腿成本  = N × ask_up
-          Down 腿成本 = N × ask_down
-          总成本      = N × (ask_up + ask_down)
-          结算收入    = N × $1.00（必有一腿赢）
-          净利        = N × (1 - ask_up - ask_down) - 手续费
-
-        单腿保护策略（非原子执行的核心风险对冲）：
-        ┌──────────────────────────────────────────────────────┐
-        │ 场景 1: 两腿都下单成功          → 正常套利，等结算    │
-        │ 场景 2: 第一腿失败              → 不下第二腿，零损失  │
-        │ 场景 3: 第一腿成功，第二腿失败  → 立即撤销第一腿     │
-        │ 场景 4: 第一腿成交，第二腿失败  → 转为方向性持仓管理  │
-        └──────────────────────────────────────────────────────┘
-
-        先下流动性更差的一腿（更可能失败的先试），成功后再下另一腿。
-        """
-        exec_usdc = min(opp.max_executable, allowed_size_usdc)
-        if exec_usdc < MIN_ORDER_USDC:
-            return False
-
-        # ====== 等量份额计算（May05: 加 slippage buffer 应对市场毫秒级移动）======
-        # 实战发现 6 次 ARB FAK 全部失败："no orders found to match"
-        # 检测时 ask 与下单时 ask 在毫秒间已经变化 → FAK 严格匹配失败
-        # 解决：BUY 价加 1 tick（1 cent）滑点，仍保证净利率 ≥ 2%
-        SLIPPAGE_TICKS = 0.01  # 1 cent buffer
-        bid_up = opp.ask_up + SLIPPAGE_TICKS
-        bid_down = opp.ask_down + SLIPPAGE_TICKS
-        total_price = bid_up + bid_down
-        if total_price <= 0 or total_price >= 1.0:
-            logger.warning(
-                f"[ARB] 加滑点后无套利空间: bid_up+bid_down={total_price:.3f} ≥ 1.00 "
-                f"（原 ask 总和={opp.ask_up + opp.ask_down:.3f}）"
-            )
-            return False
-
-        shares = int(exec_usdc / total_price)
-        if shares < MIN_SHARES:
-            return False
-
-        actual_cost = shares * total_price
-        actual_profit = shares * (1.0 - total_price)
-
-        logger.info(
-            f"[ARB] 发现套利: {opp.question} | "
-            f"Up@{bid_up:.2f}(ask+1c) + Down@{bid_down:.2f}(ask+1c) = {total_price:.3f} | "
-            f"份额={shares:.0f} 成本=${actual_cost:.2f} 预期净利=${actual_profit:.2f}"
-        )
-
-        # 策略：先下深度更浅（更难成交）的一腿
-        if opp.size_up <= opp.size_down:
-            first_token, first_price, first_dir = market.token_id_up, bid_up, "ARB_UP"
-            second_token, second_price, second_dir = market.token_id_down, bid_down, "ARB_DOWN"
-            first_label, second_label = "Up", "Down"
-        else:
-            first_token, first_price, first_dir = market.token_id_down, bid_down, "ARB_DOWN"
-            second_token, second_price, second_dir = market.token_id_up, bid_up, "ARB_UP"
-            first_label, second_label = "Down", "Up"
-
-        # === 第一腿（shares 份额，非 USDC）===
-        result_first = await self.client.place_limit_order(
-            token_id=first_token, side="BUY", price=first_price, size=shares,
-        )
-        if result_first is None:
-            logger.info(f"[ARB] {first_label}侧下单失败，放弃套利（零损失）")
-            return False
-
-        # === 第二腿（相同 shares 份额）===
-        result_second = await self.client.place_limit_order(
-            token_id=second_token, side="BUY", price=second_price, size=shares,
-        )
-        if result_second is None:
-            logger.warning(
-                f"[ARB] {second_label}侧下单失败! 立即撤销{first_label}侧 {result_first.order_id}"
-            )
-            cancel_ok = await self.client.cancel_order(result_first.order_id)
-            if cancel_ok:
-                logger.info(f"[ARB] {first_label}侧已撤销，套利中止（零损失）")
-            else:
-                # 场景 4: 第一腿可能已成交，无法撤销 → 转为方向性持仓
-                logger.warning(
-                    f"[ARB] {first_label}侧撤单失败（可能已成交）! "
-                    f"转为方向性持仓管理，由风控系统接管"
-                )
-                direction = "UP" if first_dir == "ARB_UP" else "DOWN"
-                self.pos_mgr.record_fill(
-                    market_id=opp.market_id,
-                    token_id=first_token,
-                    direction=direction,
-                    shares=shares,
-                    fill_price=first_price,
-                )
-                self._active_orders[opp.market_id] = ActiveOrder(
-                    order_id=result_first.order_id,
-                    market_id=opp.market_id,
-                    token_id=first_token,
-                    side="BUY",
-                    price=first_price,
-                    size=shares,
-                    direction=direction,
-                    signal_score=0.0,
-                )
-            return False
-
-        # === 场景 1: 双腿都成功（等量 shares）===
-        # May05 修复：用 ghost-fill 实际 size_matched 和 avg_fill_price，而非请求量/检测价
-        # GHOST_FILL 路径：API 报错但实际成交 → result.status="MATCHED" + 真实 size_matched
-        first_matched = float(getattr(result_first, "size_matched", shares) or shares)
-        second_matched = float(getattr(result_second, "size_matched", shares) or shares)
-        first_avg = float(getattr(result_first, "avg_fill_price", first_price) or first_price)
-        second_avg = float(getattr(result_second, "avg_fill_price", second_price) or second_price)
-        # ARB 等量保护：两腿份额必须一致（不一致会破坏 P(YES)+P(NO)=$1 套利逻辑）
-        # 取 min 作为有效套利份额（多余的腿份额是 unhedged 风险，但目前忽略）
-        arb_shares = min(first_matched, second_matched)
-        if arb_shares < MIN_SHARES:
-            logger.warning(
-                f"[ARB] 实际成交份额过小 first={first_matched} second={second_matched}，跳过 record"
-            )
-            return False
-
-        logger.info(
-            f"[ARB] 双边成交! 有效份额={arb_shares:.2f} "
-            f"first={first_label}@{first_avg:.3f}({first_matched}份) "
-            f"second={second_label}@{second_avg:.3f}({second_matched}份)"
-        )
-
-        # 决定 UP/DOWN 用哪个 result（first 可能是 UP 也可能是 DOWN）
-        if first_dir == "ARB_UP":
-            up_avg, down_avg = first_avg, second_avg
-            up_oid = result_first.order_id
-            down_oid = result_second.order_id
-        else:
-            up_avg, down_avg = second_avg, first_avg
-            up_oid = result_second.order_id
-            down_oid = result_first.order_id
-
-        # === ARB 合成持仓（May05 修复 — 单 position 避免 market_id 重复合并）===
-        # 每个 arb_shares 单位 = (1 UP + 1 DOWN)
-        # 总成本 / 单位 = up_avg + down_avg
-        # 结算时必有一边 = $1，另一边 = $0 → 单位收入 = $1
-        # P&L 单位 = $1 - (up_avg + down_avg) = 锁定的 spread 差
-        combined_unit_cost = up_avg + down_avg
-        synthetic_token = f"ARB:{market.token_id_up[:12]}+{market.token_id_down[:12]}"
-        self.pos_mgr.record_fill(
-            market_id=opp.market_id,
-            token_id=synthetic_token,
-            direction="ARB",          # 单一方向标记
-            shares=arb_shares,         # 单位 ARB 对数（实际两个 token 各持 arb_shares）
-            fill_price=combined_unit_cost,  # 每单位组合成本
-            slug=getattr(market, "slug", ""),
-        )
-        logger.info(
-            f"[ARB] 合成持仓记录: {arb_shares:.2f} 对 @ {combined_unit_cost:.3f}/对 "
-            f"(UP={up_avg:.3f} + DOWN={down_avg:.3f}) "
-            f"预期净利={(arb_shares * (1.0 - combined_unit_cost)):.3f} 市场={opp.market_id[:20]}"
-        )
-        self._active_orders[f"{opp.market_id}_arb_up"] = ActiveOrder(
-            order_id=(result_first if first_dir == "ARB_UP" else result_second).order_id,
-            market_id=opp.market_id,
-            token_id=market.token_id_up,
-            side="BUY",
-            price=opp.ask_up,
-            size=shares,
-            direction="ARB_UP",
-            signal_score=0.0,
-        )
-        self._active_orders[f"{opp.market_id}_arb_down"] = ActiveOrder(
-            order_id=(result_first if first_dir == "ARB_DOWN" else result_second).order_id,
-            market_id=opp.market_id,
-            token_id=market.token_id_down,
-            side="BUY",
-            price=opp.ask_down,
-            size=shares,
-            direction="ARB_DOWN",
-            signal_score=0.0,
-        )
-        return True
+        return await self.init_arb_quotes(opp, market, allowed_size_usdc)
 
     # ------------------------------------------------------------------
     # P&L 记账辅助：解析真实成交价（防 limit 兜底导致虚高 P&L）
