@@ -67,6 +67,9 @@ class ArbitrageDetector:
         # 距结算时间下限（秒）：太临近结算时一腿成交另一腿失败 → 单边持仓 → 50% 概率全亏
         # 历史复盘：30s 阈值在快到期市场亏过钱，安全值至少 120s
         self.min_seconds_remaining = arb_cfg.get("min_seconds_remaining", 120)
+        # May05: 仅 15min 市场启用 ARB（5min 流动性薄 + 时窗短，单腿裸位频繁；15min 时窗长足够 GTC 等成交）
+        # market.interval_minutes == 15
+        self.only_15min_markets = arb_cfg.get("only_15min_markets", False)
 
     def scan(
         self,
@@ -83,6 +86,9 @@ class ArbitrageDetector:
         for market in markets:
             if market.seconds_remaining <= self.min_seconds_remaining:
                 continue  # 太临近结算，执行风险高（单腿失败 + 结算归零）
+            # May05: 仅 15min 市场（时窗长 + 流动性厚 + GTC 等成交时间充裕）
+            if self.only_15min_markets and getattr(market, "interval_minutes", 5) != 15:
+                continue
 
             opp = self._check_market(market, ob_manager)
             if opp is not None:

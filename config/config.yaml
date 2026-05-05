@@ -284,7 +284,8 @@ entry_gates:
 
 arbitrage:
   enabled: true              # 启用无套利检测
-  log_only: true             # May05 紧急关闭：GTC maker 模式实际频繁单腿裸位 累计亏 -$6.79；持久化已加但需要重新评估策略（深度不对称 + skew 30s 太晚）
+  log_only: false            # May05 重启：仅 15min 市场（only_15min_markets=true）— 5min 已实证不可行，15min 时窗长足够 GTC 等成交（实测 #2153134 完成 +$0.45）
+  only_15min_markets: true   # May05: 5min 市场流动性薄+时窗短，禁用 ARB；只在 15min 市场试
   fee_rate: 0.02             # Polymarket 赢方手续费（保守 2%）
   # === May05 全力 ARB 模式：方向交易已被封锁（vol_regime_low=5.0），全部资金为 ARB 服务 ===
   # 训练数据 (T-240s AUC 0.27-0.53) 证明方向预测无 alpha，转 ARB 套利
