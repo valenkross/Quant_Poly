@@ -284,7 +284,7 @@ entry_gates:
 
 arbitrage:
   enabled: true              # 启用无套利检测
-  log_only: false            # May04: 已切换到 EXECUTE（commit 8bb5034）
+  log_only: true             # May05 紧急关闭：FAK 成交但 API 报错 → GHOST_FILL → 错误 SELL 路径，亏 -$3.11/2 笔。需先修 polymarket.place_limit_order 的 GHOST_FILL 返回值
   fee_rate: 0.02             # Polymarket 赢方手续费（保守 2%）
   # === May05 全力 ARB 模式：方向交易已被封锁（vol_regime_low=5.0），全部资金为 ARB 服务 ===
   # 训练数据 (T-240s AUC 0.27-0.53) 证明方向预测无 alpha，转 ARB 套利
