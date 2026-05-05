@@ -37,6 +37,8 @@ from src.execution.order_manager import OrderManager
 from src.execution.position_manager import PositionManager
 from src.risk.risk_manager import RiskManager
 from src.strategy.arbitrage import ArbitrageDetector
+from src.strategy.async_arb_v2 import AsyncArbDetector
+from src.execution.async_arb_executor import AsyncArbExecutor
 from src.strategy.signal import Signal, SignalAggregator
 from src.ui.dashboard import Dashboard, LogBuffer
 from src.monitoring.network_monitor import NetworkMonitor
@@ -131,6 +133,13 @@ class TradingEngine:
         self.arb_detector = ArbitrageDetector(config)
         # ARB 执行去重缓存（market_id → last_exec_ts）
         self._arb_last_exec: dict[str, float] = {}
+
+        # === Async ARB v2（May05 替代旧 ARB）===
+        # 决策层：扫描入场机会；执行层：lifecycle 推进。详见 src/strategy/async_arb_v2.py
+        self.async_arb_detector = AsyncArbDetector(config)
+        self.async_arb_executor = AsyncArbExecutor(
+            config, self.poly_client, self.pos_mgr, self.ob_manager,
+        )
 
         # Chainlink 链上喂价（狙击防御 + 信号模型）
         defense_cfg = config.get("strategy", {}).get("sniper_defense", {})
@@ -540,11 +549,13 @@ class TradingEngine:
             actual_pnl = actual_recovered - pos.cost
             won = actual_pnl > 0
             # 与系统记账对账：差距大时报警
+            # ARB_V2: 双腿对冲 won=True；ARB_V2_LEG_FAILED: expensive 单腿，结算时按链上 token 余额仲裁
             system_recovered = pos.shares * (
                 1.0
                 if (
                     pos.direction == outcome
                     or pos.direction == "ARB"
+                    or pos.direction == "ARB_V2"
                     or (pos.direction == "ARB_UP_LEG" and outcome == "UP")
                     or (pos.direction == "ARB_DOWN_LEG" and outcome == "DOWN")
                 )
@@ -578,8 +589,16 @@ class TradingEngine:
         # - "ARB" 双腿对冲总是赢 won=True
         # - "ARB_UP_LEG" 单腿赌 UP，仅 outcome==UP 赢
         # - "ARB_DOWN_LEG" 单腿赌 DOWN，仅 outcome==DOWN 赢
+        # - "ARB_V2" async hedge 双腿成功 → 总是赢（双腿对冲 1.0 兑现）
+        # - "ARB_V2_LEG_FAILED" expensive 单腿持仓 → 链上仲裁推断 won（按 token 实际兑现）
         if pos.direction == "ARB":
             won = True
+        elif pos.direction == "ARB_V2":
+            won = True
+        elif pos.direction == "ARB_V2_LEG_FAILED":
+            # 单腿默认按 expensive_token 是 UP/DOWN 推断
+            # _settle_via_chain_balance 会用链上 token balance 覆盖，这里只是 fallback
+            won = False  # 链上仲裁失败时保守判 LOSS
         elif pos.direction == "ARB_UP_LEG":
             won = (outcome == "UP")
         elif pos.direction == "ARB_DOWN_LEG":
@@ -695,8 +714,14 @@ class TradingEngine:
         # 方向性持仓: UP / DOWN
         # 套利合成持仓: ARB（双腿对冲，总是赢）
         # 套利单腿持仓: ARB_UP_LEG（仅 UP 赢）/ ARB_DOWN_LEG（仅 DOWN 赢）
+        # async ARB v2 双腿: ARB_V2（双腿对冲，总是赢）
+        # async ARB v2 单腿失败: ARB_V2_LEG_FAILED（链上仲裁覆盖 won；fallback 保守 LOSS）
         if pos.direction == "ARB":
             won = True  # 双腿对冲总有一腿赢
+        elif pos.direction == "ARB_V2":
+            won = True
+        elif pos.direction == "ARB_V2_LEG_FAILED":
+            won = False  # 链上仲裁失败时的保守 fallback
         elif pos.direction == "ARB_UP_LEG":
             won = up_wins
         elif pos.direction == "ARB_DOWN_LEG":
@@ -983,6 +1008,30 @@ class TradingEngine:
         except Exception as _e_arb:
             logger.warning(f"[ARB] tick_arb_lifecycle 异常: {_e_arb}")
 
+        # === Async ARB v2 入场扫描 + lifecycle tick（May05 替代旧 ARB）===
+        # detector 找入场机会（5min + T+30s + exp_cost ∈ [0.45,0.55] + vol > 0.012）
+        # executor 推进 active arbs（cheap leg / deadline / fail_exit）
+        if self.async_arb_detector.enabled and can_trade and self.btc_feed.last_price:
+            try:
+                for _m in self._active_markets:
+                    _opp = self.async_arb_detector.should_enter(
+                        _m, self.ob_manager, self.btc_feed
+                    )
+                    if _opp is not None:
+                        _arb_state = await self.async_arb_executor.enter_expensive_leg(_m, _opp)
+                        if _arb_state is not None:
+                            self.async_arb_detector.mark_entered(_m.market_id)
+            except Exception as _e_av2:
+                logger.warning(f"[ARB_V2] 入场扫描异常: {_e_av2}")
+        if self.async_arb_detector.enabled:
+            try:
+                _market_by_id_v2 = {m.market_id: m for m in self._active_markets}
+                await self.async_arb_executor.tick_arb_v2_lifecycle(
+                    market_lookup_fn=lambda mid: _market_by_id_v2.get(mid)
+                )
+            except Exception as _e_av2t:
+                logger.warning(f"[ARB_V2] tick_arb_v2_lifecycle 异常: {_e_av2t}")
+
         # VPIN 检查
         all_token_ids = []
         for m in self._active_markets:
@@ -1226,6 +1275,15 @@ class TradingEngine:
                 if sig.action == "BUY":
                     logger.info(
                         f"[守卫B] 信号 BUY 跳过 — 市场 {market.market_id[:16]} 已有 ARB 活动"
+                    )
+                continue
+            # === 守卫 C：async_arb_v2 持仓拦截方向交易（May05 替代旧 ARB）===
+            # 与守卫 B 互补：B 检查 OrderManager._active_arbs（旧 ARB）和 ARB* direction，
+            # C 检查 AsyncArbExecutor._active_arbs（新 ARB v2 入场后但持仓尚未 record 完成的窗口）
+            if market.market_id in self.async_arb_executor._active_arbs:
+                if sig.action == "BUY":
+                    logger.info(
+                        f"[守卫C] 信号 BUY 跳过 — 市场 {market.market_id[:16]} 已有 async_arb_v2 活动"
                     )
                 continue
             if market.market_id not in current_market_ids:

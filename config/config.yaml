@@ -295,6 +295,30 @@ arbitrage:
   min_seconds_remaining: 120 # 180→120 放宽：5min 市场 T=120 仍是安全的（execute_arbitrage 有单腿保护）
   cooldown_s: 30             # 60→30 放宽：同市场可在 30s 内再次扫描机会
 
+# === Async ARB v2（May05 替代旧 ARB）===
+# 回测验证：5min 高 vol + exp_cost ∈ [0.45, 0.55] + target=0.90 + T-150s 截止
+# = SR 70%, EV +$0.131/笔（保守 +$0.10 含滑点）
+# 与旧 arbitrage 段独立：detector + executor 都是新模块，可同时启停
+async_arb_v2:
+  enabled: false              # ★ 默认关闭，验证 + P8 决策后启用
+  dry_run: true               # ★ 默认 dry_run（只 log 不下单）
+  market_intervals: [5]       # 仅 5min 市场（15min 回测 EV 较低）
+  vol_min: 0.012              # mid std > 0.012（中波动以上）
+  exp_cost_range: [0.45, 0.55]  # 双方接近 50/50 不确定
+  t1_offset_s: 30             # 开盘后 30s 入场
+  t1_tolerance_s: 5           # 入场窗口容差（±5s）
+  target_max_cost: 0.90       # cheap+exp ≤ 0.90 触发补腿
+  deadline_s: 150             # T-150s（窗口结束前 150s）截止 + 强制 SELL
+  share_per_trade: 5          # 单笔 5 share = ~$2.50 占用
+  max_concurrent: 1           # 同时只 1 个 active arb（防资金占用）
+  max_slippage_c: 3           # 入场 ask 滑点 > 3c 放弃入场
+  max_consecutive_failures: 3 # 连续失败熔断阈值
+  circuit_pause_min: 15.0     # 熔断后暂停分钟数
+  daily_loss_limit: 5.0       # 日累计 -$5 暂停
+  fail_exit_retries: 2        # FAK SELL 重试次数
+  fail_exit_price_adjust: -0.01  # SELL @ best_bid - 1c
+  fail_exit_retry_adjust: -0.02  # 重试 SELL @ best_bid - 2c
+
 markets:
   btc_5min: true
   btc_15min: true          # 启用 15min 市场（M5 跨市场模型需要）
