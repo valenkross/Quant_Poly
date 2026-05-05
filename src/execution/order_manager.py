@@ -652,23 +652,57 @@ class OrderManager:
             return False
 
         # === 场景 1: 双腿都成功（等量 shares）===
-        logger.info(
-            f"[ARB] 双边下单成功! 份额={shares:.0f} "
-            f"{first_label}={result_first.order_id[:16]} "
-            f"{second_label}={result_second.order_id[:16]}"
-        )
-        # 记录套利双腿成交（等量份额）
-        for tok, px, d in [
-            (market.token_id_up, opp.ask_up, "ARB_UP"),
-            (market.token_id_down, opp.ask_down, "ARB_DOWN"),
-        ]:
-            self.pos_mgr.record_fill(
-                market_id=opp.market_id,
-                token_id=tok,
-                direction=d,
-                shares=shares,
-                fill_price=px,
+        # May05 修复：用 ghost-fill 实际 size_matched 和 avg_fill_price，而非请求量/检测价
+        # GHOST_FILL 路径：API 报错但实际成交 → result.status="MATCHED" + 真实 size_matched
+        first_matched = float(getattr(result_first, "size_matched", shares) or shares)
+        second_matched = float(getattr(result_second, "size_matched", shares) or shares)
+        first_avg = float(getattr(result_first, "avg_fill_price", first_price) or first_price)
+        second_avg = float(getattr(result_second, "avg_fill_price", second_price) or second_price)
+        # ARB 等量保护：两腿份额必须一致（不一致会破坏 P(YES)+P(NO)=$1 套利逻辑）
+        # 取 min 作为有效套利份额（多余的腿份额是 unhedged 风险，但目前忽略）
+        arb_shares = min(first_matched, second_matched)
+        if arb_shares < MIN_SHARES:
+            logger.warning(
+                f"[ARB] 实际成交份额过小 first={first_matched} second={second_matched}，跳过 record"
             )
+            return False
+
+        logger.info(
+            f"[ARB] 双边成交! 有效份额={arb_shares:.2f} "
+            f"first={first_label}@{first_avg:.3f}({first_matched}份) "
+            f"second={second_label}@{second_avg:.3f}({second_matched}份)"
+        )
+
+        # 决定 UP/DOWN 用哪个 result（first 可能是 UP 也可能是 DOWN）
+        if first_dir == "ARB_UP":
+            up_avg, down_avg = first_avg, second_avg
+            up_oid = result_first.order_id
+            down_oid = result_second.order_id
+        else:
+            up_avg, down_avg = second_avg, first_avg
+            up_oid = result_second.order_id
+            down_oid = result_first.order_id
+
+        # === ARB 合成持仓（May05 修复 — 单 position 避免 market_id 重复合并）===
+        # 每个 arb_shares 单位 = (1 UP + 1 DOWN)
+        # 总成本 / 单位 = up_avg + down_avg
+        # 结算时必有一边 = $1，另一边 = $0 → 单位收入 = $1
+        # P&L 单位 = $1 - (up_avg + down_avg) = 锁定的 spread 差
+        combined_unit_cost = up_avg + down_avg
+        synthetic_token = f"ARB:{market.token_id_up[:12]}+{market.token_id_down[:12]}"
+        self.pos_mgr.record_fill(
+            market_id=opp.market_id,
+            token_id=synthetic_token,
+            direction="ARB",          # 单一方向标记
+            shares=arb_shares,         # 单位 ARB 对数（实际两个 token 各持 arb_shares）
+            fill_price=combined_unit_cost,  # 每单位组合成本
+            slug=getattr(market, "slug", ""),
+        )
+        logger.info(
+            f"[ARB] 合成持仓记录: {arb_shares:.2f} 对 @ {combined_unit_cost:.3f}/对 "
+            f"(UP={up_avg:.3f} + DOWN={down_avg:.3f}) "
+            f"预期净利={(arb_shares * (1.0 - combined_unit_cost)):.3f} 市场={opp.market_id[:20]}"
+        )
         self._active_orders[f"{opp.market_id}_arb_up"] = ActiveOrder(
             order_id=(result_first if first_dir == "ARB_UP" else result_second).order_id,
             market_id=opp.market_id,

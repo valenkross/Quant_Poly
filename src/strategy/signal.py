@@ -1236,6 +1236,13 @@ class SignalAggregator:
         vol = btc_feed.get_volatility() or self.vol_fallback
         time_remaining = market.seconds_remaining
 
+        # ====== ARB 持仓特殊处理（May05 修复）======
+        # ARB 数学保证：P(YES)+P(NO)=$1，必有一边赢 → 持仓到结算必赚 spread 差
+        # 不能走任何 SL / TP / 退出逻辑（任何 SELL 都是错的，会丢失锁定的利润）
+        # 直接 hold 到 settlement，由 settle_market 处理 ARB 双腿 P&L
+        if str(position.direction or "").startswith("ARB"):
+            return self._hold_signal(market, position, vol, time_remaining)
+
         # 退出判断也用 Chainlink 价格（对齐结算源）
         current_btc = exchange_btc
         if self._chainlink_feed is not None:
