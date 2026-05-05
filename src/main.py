@@ -530,8 +530,8 @@ class TradingEngine:
             dn_token = getattr(market, "token_id_down", None)
             if not up_token or not dn_token:
                 return None
-            up_bal = self.client.get_token_balance(up_token)
-            dn_bal = self.client.get_token_balance(dn_token)
+            up_bal = self.poly_client.get_token_balance(up_token)
+            dn_bal = self.poly_client.get_token_balance(dn_token)
             # get_token_balance 失败返回 -1.0；任一失败 → 放弃链上仲裁走 fallback
             if up_bal is None or dn_bal is None or up_bal < 0 or dn_bal < 0:
                 logger.warning(
