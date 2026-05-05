@@ -103,20 +103,8 @@ class AsyncArbDetector:
         if interval not in self.market_intervals:
             return None
 
-        # 2) 时间窗口过滤
-        remaining = market.seconds_remaining
-        window_total = interval * 60
-        elapsed = window_total - remaining  # 距开窗
-        if elapsed < self.t1_offset_s - self.t1_tolerance_s:
-            return None  # 还没到 T+30s
-        if elapsed > self.t1_offset_s + self.t1_tolerance_s:
-            return None  # 已经过了入场窗口（错过本周期）
-
-        # 3) 已触发过本市场？（去重）
-        if market.market_id in self._entered_markets:
-            return None
-
-        # 4) 双腿 OB 健康检查
+        # 2) ★ 始终更新 mid 历史（在时间过滤前，确保历史持续积累以便 vol 计算）
+        # Bug 修复：之前 _push_mid 在时间窗口过滤之后，导致前 25s 不积累，永远没 10 样本
         book_up = ob_manager.get_book(market.token_id_up)
         book_dn = ob_manager.get_book(market.token_id_down)
         if book_up is None or book_dn is None:
@@ -127,15 +115,33 @@ class AsyncArbDetector:
         bid_dn = book_dn.best_bid
         if ask_up is None or ask_dn is None or bid_up is None or bid_dn is None:
             return None
-        # 双腿都需要有 spread 健康（spread < 10c 视为健康，超过说明流动性极差）
+
+        mid_up = (ask_up + bid_up) / 2.0
+        self._push_mid(market.token_id_up, mid_up)
+
+        # 3) 时间窗口过滤
+        remaining = market.seconds_remaining
+        window_total = interval * 60
+        elapsed = window_total - remaining  # 距开窗
+        if elapsed < self.t1_offset_s - self.t1_tolerance_s:
+            return None  # 还没到 T+30s
+        if elapsed > self.t1_offset_s + self.t1_tolerance_s:
+            return None  # 已经过了入场窗口（错过本周期）
+
+        # 4) 已触发过本市场？（去重）
+        if market.market_id in self._entered_markets:
+            return None
+
+        # 5) Spread 健康（双腿都需要 spread < 10c）
         if (ask_up - bid_up) > 0.10 or (ask_dn - bid_dn) > 0.10:
             return None
 
-        # 5) 更新 mid 历史 + 计算 vol
-        mid_up = (ask_up + bid_up) / 2.0
-        self._push_mid(market.token_id_up, mid_up)
+        # 6) Vol 检查
         vol = self.calc_market_vol(market)
         if vol is None or vol < self.vol_min:
+            logger.debug(
+                f"[ARB_V2] vol 不足 市场={market.market_id[:16]} vol={vol} < {self.vol_min}"
+            )
             return None
 
         # 6) 选 expensive leg（ask 较高的那一侧）
