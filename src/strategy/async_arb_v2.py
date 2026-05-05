@@ -70,6 +70,14 @@ class AsyncArbDetector:
         self._mid_history: dict[str, deque] = {}
         # 已触发入场的市场，避免同窗口重复触发（detector 层去重，executor 也会拦截）
         self._entered_markets: set[str] = set()
+        # 诊断统计（hourly 聚合打印）
+        self._stats = {
+            "fail_vol": 0,
+            "fail_exp_cost": 0,
+            "fail_exp_cost_avg": 0.0,
+            "match": 0,
+        }
+        self._stats_last_print_ts = 0.0
 
     # ------------------------------------------------------------------
     # 主接口
@@ -139,9 +147,8 @@ class AsyncArbDetector:
         # 6) Vol 检查
         vol = self.calc_market_vol(market)
         if vol is None or vol < self.vol_min:
-            logger.debug(
-                f"[ARB_V2] vol 不足 市场={market.market_id[:16]} vol={vol} < {self.vol_min}"
-            )
+            self._stats["fail_vol"] += 1
+            self._maybe_print_stats()
             return None
 
         # 6) 选 expensive leg（ask 较高的那一侧）
@@ -158,7 +165,18 @@ class AsyncArbDetector:
 
         # 7) expensive_cost ∈ [0.45, 0.55] 区间检查
         if expensive_ask < self.exp_cost_min or expensive_ask > self.exp_cost_max:
+            self._stats["fail_exp_cost"] += 1
+            self._stats["fail_exp_cost_avg"] = (
+                self._stats["fail_exp_cost_avg"] * (self._stats["fail_exp_cost"] - 1)
+                + expensive_ask
+            ) / self._stats["fail_exp_cost"]
+            self._maybe_print_stats()
             return None
+        self._stats["match"] += 1
+        logger.info(
+            f"[ARB_V2-MATCH] 市场={market.market_id[:16]} exp_ask={expensive_ask:.3f} "
+            f"cheap_ask={cheap_ask:.3f} vol={vol:.4f} elapsed={elapsed:.0f}s → 准备入场"
+        )
 
         # 8) mid 接近 0.50 不确定性检查（已隐含在 exp_cost ∈ [0.45,0.55] 中，
         #    因为 mid_expensive ≈ exp_ask，所以这是冗余但安全的二次确认）
@@ -202,6 +220,26 @@ class AsyncArbDetector:
         if token_id not in self._mid_history:
             self._mid_history[token_id] = deque(maxlen=self._MID_HISTORY_MAXLEN)
         self._mid_history[token_id].append(mid)
+
+    def _maybe_print_stats(self) -> None:
+        """每 30 分钟打印一次聚合统计（替代每次 INFO log）。"""
+        now = _t.time()
+        if now - self._stats_last_print_ts < 1800:
+            return
+        s = self._stats
+        total = s["fail_vol"] + s["fail_exp_cost"] + s["match"]
+        if total < 5:
+            return
+        logger.info(
+            f"[ARB_V2-STATS 30min] 总入场尝试={total} "
+            f"vol不足={s['fail_vol']}({100*s['fail_vol']/total:.0f}%) "
+            f"exp_cost出范围={s['fail_exp_cost']}({100*s['fail_exp_cost']/total:.0f}%, "
+            f"avg_exp_ask={s['fail_exp_cost_avg']:.3f}) "
+            f"匹配={s['match']}({100*s['match']/total:.0f}%)"
+        )
+        # 重置计数器
+        self._stats = {"fail_vol": 0, "fail_exp_cost": 0, "fail_exp_cost_avg": 0.0, "match": 0}
+        self._stats_last_print_ts = now
 
     # ------------------------------------------------------------------
     # 由 executor 通知"已入场"
