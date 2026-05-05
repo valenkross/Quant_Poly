@@ -1239,9 +1239,16 @@ class SignalAggregator:
         # ====== ARB 持仓特殊处理（May05 修复）======
         # ARB 双腿对冲：数学保证 P(YES)+P(NO)=$1，必有一边赢 → 直接 hold（不能 SELL 否则丢锁定利润）
         # ARB_*_LEG 单腿裸位：本质是方向赌博，需要 SL 保护（BTC 反向移动时及时止损）
+        # ARB_V2 / ARB_V2_LEG_FAILED：由 AsyncArbExecutor 管理生命周期，compute_exit 不插手
         _dir_str = str(position.direction or "")
-        if _dir_str == "ARB":
+        if _dir_str in ("ARB", "ARB_V2"):
             # 完整对冲必赢，直接 hold
+            return self._hold_signal(market, position, vol, time_remaining)
+        if _dir_str == "ARB_V2_LEG_FAILED":
+            # ARB_V2 expensive leg 单腿等待补腿/T-150s 强退
+            # 由 AsyncArbExecutor.tick_arb_v2_lifecycle 全权管理
+            # compute_exit 必须 hold，避免方向交易的 HR_TP / HARD_SL 误触发
+            # （首笔 #2158553 实战教训：ARB_V2_LEG_FAILED 被 HR_FULL_TP 错误卖出 -$1.75）
             return self._hold_signal(market, position, vol, time_remaining)
         if _dir_str in ("ARB_UP_LEG", "ARB_DOWN_LEG"):
             # 单腿裸位：BTC 反向超阈值时 SL 保护
