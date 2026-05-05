@@ -80,6 +80,9 @@ class ActiveArbState:
     # 链上验证（May05 — 应对 Polymarket get_order_status 撮合 lag）
     up_tx_hashes: list = field(default_factory=list)    # CLOB 返回的 UP 腿成交 tx
     down_tx_hashes: list = field(default_factory=list)  # CLOB 返回的 DOWN 腿成交 tx
+    # 单腿 timing（May05 第二轮 — Polybot spec 移植：单腿后 60s 触发 taker）
+    first_fill_ts: float = 0.0       # 第一次发现单腿成交时间（用于 taker 触发计时）
+    skew_count: int = 0               # 已 skew 次数（上限 3 防漂移过远）
 
 
 @dataclass
@@ -197,6 +200,8 @@ class OrderManager:
                     "state": arb.state,
                     "slug": arb.slug,
                     "initial_total_cost": arb.initial_total_cost,
+                    "first_fill_ts": arb.first_fill_ts,
+                    "skew_count": arb.skew_count,
                 }
             self._arb_state_path.parent.mkdir(parents=True, exist_ok=True)
             with open(self._arb_state_path, "w") as f:
@@ -234,6 +239,8 @@ class OrderManager:
                     state=info.get("state", "QUOTING"),
                     slug=info.get("slug", ""),
                     initial_total_cost=info.get("initial_total_cost", 0.0),
+                    first_fill_ts=info.get("first_fill_ts", 0.0),
+                    skew_count=info.get("skew_count", 0),
                 )
                 self._active_arbs[mid] = arb
                 count += 1
@@ -834,27 +841,58 @@ class OrderManager:
                     await self._finalize_arb(arb, mid, completed)
                     continue
 
-                # 一腿成交 + 时长 > 30s → skew 升另一腿 1 tick
+                # 检测单腿状态（May05 第二轮 — Polybot spec 移植）
                 one_filled = (arb.up_matched > 0) ^ (arb.down_matched > 0)  # XOR
                 age = now - arb.created_ts
-                if one_filled and (now - arb.last_repriced_ts) > 30:
+                # 第一次发现单腿成交 → 记录时间戳（用于 60s taker 触发）
+                if one_filled and arb.first_fill_ts == 0.0:
+                    arb.first_fill_ts = now
+                    logger.info(
+                        f"[ARB] 一腿成交，开始 60s taker 倒计时 "
+                        f"(UP={arb.up_matched:.0f}/{arb.target_shares} DOWN={arb.down_matched:.0f}/{arb.target_shares}) "
+                        f"市场={mid[:16]}"
+                    )
+
+                # Skew 触发条件（May05 优化）：
+                # - 单腿成交 + 距上次 skew ≥ 15s（之前 30s 太慢）
+                # - skew_count < 3（防 maker 价漂移过远，超过累计 3 ticks 应该 taker）
+                if (
+                    one_filled
+                    and (now - arb.last_repriced_ts) > 15
+                    and arb.skew_count < 3
+                ):
                     if arb.up_matched > 0 and arb.down_matched == 0:
                         new_dn = round(arb.down_price + self.arb_skew_tick, 2)
                         if new_dn < 0.99 and (arb.up_avg_fill + new_dn) < 0.97:
                             await self._cancel_and_replace_arb_leg(arb, "DOWN", new_dn)
+                            arb.skew_count += 1
+                            arb.last_repriced_ts = now
                     elif arb.down_matched > 0 and arb.up_matched == 0:
                         new_up = round(arb.up_price + self.arb_skew_tick, 2)
                         if new_up < 0.99 and (new_up + arb.down_avg_fill) < 0.97:
                             await self._cancel_and_replace_arb_leg(arb, "UP", new_up)
-                    arb.last_repriced_ts = now
+                            arb.skew_count += 1
+                            arb.last_repriced_ts = now
 
-                # 超时或临近结算 → taker fallback / cancel
+                # Taker fallback 触发条件（May05 优化）：
+                # 1. 总年龄 > arb_max_age_s（180s 整体超时）
+                # 2. 临近结算 < arb_taker_fb_s（60s）
+                # 3. 单腿成交后 60s 仍未补齐（新增，源自 Polybot spec 3-120s 区间）
                 market_obj = market_lookup_fn(mid) if market_lookup_fn else None
                 time_to_settle = getattr(market_obj, "seconds_remaining", 999) if market_obj else 999
                 age_too_old = age > self.arb_max_age_s
                 close_to_settle = time_to_settle < self.arb_taker_fb_s
+                single_leg_too_long = (
+                    one_filled
+                    and arb.first_fill_ts > 0
+                    and (now - arb.first_fill_ts) > 60
+                )
 
-                if age_too_old or close_to_settle:
+                if age_too_old or close_to_settle or single_leg_too_long:
+                    if single_leg_too_long and not (age_too_old or close_to_settle):
+                        logger.warning(
+                            f"[ARB] 单腿成交 60s+ 仍未补齐 → 提前进 taker fallback 市场={mid[:16]}"
+                        )
                     await self._taker_fallback_or_cancel(arb, mid, completed)
                     continue
             except Exception as e:
