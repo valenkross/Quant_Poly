@@ -277,20 +277,22 @@ entry_gates:
   # 单位：BTC 年化已实现波动率（btc_feed.get_volatility 输出，BTC 历史正常 50-80%）
   vol_regime_enabled: true
   vol_regime_window_min: 30          # 30min 滚动 RV 窗口
-  vol_regime_low: 0.25               # RV ≤ 25% 年化 → LOW（May05 0.30→0.25 收紧暂停范围，允许中等横盘也试入场）
+  vol_regime_low: 5.00               # May05 全力 ARB 模式：vol_regime_low 拉到 500% 永远触发 LOW → 方向交易完全暂停（数据证明 T-240s AUC 0.27-0.53 无 alpha）
   vol_regime_high: 1.20              # RV ≥ 120% → HIGH（高波动 — 当前仅日志）
   vol_regime_extreme: 2.00           # RV ≥ 200% → EXTREME（极端 — 当前仅日志）
   vol_regime_pause_on_low: true      # LOW 档暂停新入场（仅持仓管理）
 
 arbitrage:
   enabled: true              # 启用无套利检测
-  log_only: false            # May04: 已验证 detector 准确（2183 次检测 / 150 个唯一市场）→ 切换到 EXECUTE
+  log_only: false            # May04: 已切换到 EXECUTE（commit 8bb5034）
   fee_rate: 0.02             # Polymarket 赢方手续费（保守 2%）
-  min_profit_usdc: 0.10      # 最小净利润（USDC，0.05→0.10 收紧）— 至少 10c 净利才下单
-  min_profit_pct: 0.05       # 最小净利率（2.0%→5.0% 收紧）— 只挑明显划算的机会
-  max_order_usdc: 4.0        # 单次套利最大金额（3→4 微调，过 risk_mgr 2.5 USDC 最小下单门槛）
-  min_seconds_remaining: 180 # 距结算 < 180s 不套利（120→180 收紧）— 留更多时间让两腿都成交
-  cooldown_s: 60             # 同一市场冷却（30→60 收紧）— 减少同市场频次
+  # === May05 全力 ARB 模式：方向交易已被封锁（vol_regime_low=5.0），全部资金为 ARB 服务 ===
+  # 训练数据 (T-240s AUC 0.27-0.53) 证明方向预测无 alpha，转 ARB 套利
+  min_profit_usdc: 0.05      # 0.10→0.05 放宽：捕捉更多小机会
+  min_profit_pct: 0.02       # 5%→2% 放宽：每分钱都赚
+  max_order_usdc: 10.0       # 4→10 放大：余额 $61，单笔投 $10 = 1/6 仓位（仍保守）
+  min_seconds_remaining: 120 # 180→120 放宽：5min 市场 T=120 仍是安全的（execute_arbitrage 有单腿保护）
+  cooldown_s: 30             # 60→30 放宽：同市场可在 30s 内再次扫描机会
 
 markets:
   btc_5min: true
