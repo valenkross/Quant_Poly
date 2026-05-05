@@ -1237,10 +1237,46 @@ class SignalAggregator:
         time_remaining = market.seconds_remaining
 
         # ====== ARB 持仓特殊处理（May05 修复）======
-        # ARB 数学保证：P(YES)+P(NO)=$1，必有一边赢 → 持仓到结算必赚 spread 差
-        # 不能走任何 SL / TP / 退出逻辑（任何 SELL 都是错的，会丢失锁定的利润）
-        # 直接 hold 到 settlement，由 settle_market 处理 ARB 双腿 P&L
-        if str(position.direction or "").startswith("ARB"):
+        # ARB 双腿对冲：数学保证 P(YES)+P(NO)=$1，必有一边赢 → 直接 hold（不能 SELL 否则丢锁定利润）
+        # ARB_*_LEG 单腿裸位：本质是方向赌博，需要 SL 保护（BTC 反向移动时及时止损）
+        _dir_str = str(position.direction or "")
+        if _dir_str == "ARB":
+            # 完整对冲必赢，直接 hold
+            return self._hold_signal(market, position, vol, time_remaining)
+        if _dir_str in ("ARB_UP_LEG", "ARB_DOWN_LEG"):
+            # 单腿裸位：BTC 反向超阈值时 SL 保护
+            # 不走 hard_sl / spike / medium（因为 buy 价不是市场 mid，drawdown 计算不准）
+            # 用 BTC 价格直接判断方向反转
+            _arb_leg_sl_pct = 0.20  # BTC 反向移动 0.20% 即止损（5min/15min 市场 BTC 典型波动 0.36%）
+            current_btc_arb = exchange_btc
+            if self._chainlink_feed is not None:
+                _cl = self._chainlink_feed.get_price()
+                if _cl is not None:
+                    current_btc_arb = _cl
+            if current_btc_arb and market.start_price > 0:
+                disp_pct = (current_btc_arb - market.start_price) / market.start_price * 100
+                # ARB_UP_LEG: 我方赌 UP，BTC 跌 → SL
+                # ARB_DOWN_LEG: 我方赌 DOWN，BTC 涨 → SL
+                bad_dir = (
+                    (_dir_str == "ARB_UP_LEG" and disp_pct < -_arb_leg_sl_pct)
+                    or (_dir_str == "ARB_DOWN_LEG" and disp_pct > _arb_leg_sl_pct)
+                )
+                if bad_dir:
+                    # 取出 sell_price (best bid for our token)
+                    _arb_book = ob_manager.get_book(position.token_id)
+                    _arb_sell_price = (
+                        _arb_book.best_bid if (_arb_book and _arb_book.best_bid)
+                        else position.avg_price * 0.5  # fallback
+                    )
+                    logger.warning(
+                        f"💀 ARB_LEG_SL: {_dir_str} 市场={market.market_id[:20]} "
+                        f"BTC disp={disp_pct:+.3f}% 反向 ≥ {_arb_leg_sl_pct}% "
+                        f"sell@{_arb_sell_price:.3f} → 止损 vs 赌结算"
+                    )
+                    return self._sell_signal(
+                        market, position, _arb_sell_price, vol, time_remaining,
+                        exit_reason="arb_leg_sl", edge=0.0,
+                    )
             return self._hold_signal(market, position, vol, time_remaining)
 
         # 退出判断也用 Chainlink 价格（对齐结算源）

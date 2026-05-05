@@ -1009,6 +1009,57 @@ class OrderManager:
             except Exception as _e_bal:
                 logger.debug(f"[ARB] 余额 cross-check 异常: {_e_bal}")
 
+        # Step 2.7: 单腿成交时尝试 IOC taker 补另一腿（May05 真正的 taker fallback）
+        # 之前函数名"taker_fallback"但实际只 cancel 不补腿 → ARB_*_LEG 单腿赌方向 50% LOSS
+        # 现在：如果单腿成交，立即 IOC BUY 另一腿 @ ask（接受滑点完成 ARB）
+        if (arb.up_matched >= MIN_SHARES) ^ (arb.down_matched >= MIN_SHARES):
+            # XOR：单腿成交（有 UP 无 DOWN，或反之）
+            shares_filled = arb.up_matched if arb.up_matched > 0 else arb.down_matched
+            need_token = arb.down_token_id if arb.up_matched > 0 else arb.up_token_id
+            need_label = "DOWN" if arb.up_matched > 0 else "UP"
+            filled_avg = arb.up_avg_fill if arb.up_matched > 0 else arb.down_avg_fill
+            # 查 ask 决定 IOC 价格（必须保证仍 < 1.0 - filled_avg 才有套利空间）
+            book = self.ob_manager.get_book(need_token) if self.ob_manager else None
+            ask = getattr(book, "best_ask", None) if book else None
+            max_acceptable = 1.0 - filled_avg - 0.005  # 0.5% 净利底线（覆盖 fee）
+            if ask is not None and ask <= max_acceptable:
+                # 还有套利空间 → IOC 吃 ask（FAK 模式立即成交）
+                taker_price = min(ask + 0.01, max_acceptable)
+                logger.warning(
+                    f"[ARB-TAKER-FB] 单腿成交补另一腿: {need_label} IOC BUY @{taker_price:.3f} "
+                    f"(ask={ask:.3f}, filled_avg={filled_avg:.3f}, max_acceptable={max_acceptable:.3f}) "
+                    f"市场={mid[:20]}"
+                )
+                try:
+                    res_fb = await self.client.place_limit_order(
+                        token_id=need_token, side="BUY",
+                        price=taker_price, size=int(shares_filled),
+                        order_type=OrderType.FAK,
+                    )
+                    if isinstance(res_fb, OrderResult) and getattr(res_fb, "size_matched", 0) >= 1:
+                        m_fb = float(res_fb.size_matched)
+                        avg_fb = float(res_fb.avg_fill_price or taker_price)
+                        if arb.up_matched > 0:
+                            arb.down_matched = m_fb
+                            arb.down_avg_fill = avg_fb
+                        else:
+                            arb.up_matched = m_fb
+                            arb.up_avg_fill = avg_fb
+                        logger.warning(
+                            f"[ARB-TAKER-FB] ✅ 补腿成功 {need_label} {m_fb}份 @ {avg_fb:.3f} → ARB 完整成交"
+                        )
+                    else:
+                        logger.warning(
+                            f"[ARB-TAKER-FB] ❌ {need_label} IOC 失败 → 单腿裸位继续 (ARB_*_LEG)"
+                        )
+                except Exception as _e_fb:
+                    logger.warning(f"[ARB-TAKER-FB] {need_label} IOC 异常: {_e_fb}")
+            else:
+                logger.warning(
+                    f"[ARB-TAKER-FB] ❌ 跳过补腿: {need_label} ask={ask} > max_acceptable={max_acceptable:.3f} "
+                    f"(filled_avg={filled_avg:.3f}) → 已无套利空间，记单腿 ARB_*_LEG 市场={mid[:20]}"
+                )
+
         # Step 3: 根据实际成交情况记账
         eff_shares = min(arb.up_matched, arb.down_matched)
         if eff_shares >= MIN_SHARES:
@@ -1024,7 +1075,8 @@ class OrderManager:
                 f"[ARB] ⏱️ 超时但双腿有成交，record {eff_shares:.0f} 对 @ {combined_unit_cost:.3f} 市场={mid[:20]}"
             )
         elif arb.up_matched >= MIN_SHARES:
-            # 只有 UP 单腿成交 → 单腿赌 UP 方向（compute_exit 会跳过 ARB_*_LEG）
+            # 只有 UP 单腿成交（taker fallback 失败后）→ 单腿赌 UP 方向
+            # 注：compute_exit 仍跳过 ARB_*_LEG，但 SL 由专门的 ARB leg SL 处理（待加）
             self.pos_mgr.record_fill(
                 market_id=arb.market_id, token_id=arb.up_token_id,
                 direction="ARB_UP_LEG", shares=arb.up_matched,
