@@ -169,6 +169,8 @@ class OrderbookManager:
                 return_exceptions=False,
             )
 
+        n_ok = 0
+        n_transient = 0
         for tid, status, payload in results:
             if status == "ok":
                 # 预填 book，节省后续一次 REST 调用
@@ -183,6 +185,7 @@ class OrderbookManager:
                 book.last_update = _t.time()
                 book.from_rest = True
                 valid.append(tid)
+                n_ok += 1
             elif status == "bad":
                 bad.append(tid)
                 # 标 INVALID 用最长退避（confirmed bad 不应频繁重试）
@@ -193,10 +196,13 @@ class OrderbookManager:
             else:
                 # transient: 不知道好坏，让 WS 去试
                 valid.append(tid)
+                n_transient += 1
                 logger.debug(f"[REST预筛] {tid[:30]}... transient={payload}, 转 WS 重试")
 
-        if bad:
-            logger.info(f"[REST预筛] {len(valid)}/{len(token_ids)} 通过, {len(bad)} 拒绝（confirmed bad）")
+        # 始终打印统计（包括全 valid 情况），方便诊断 REST/WS 状态不同步
+        logger.info(
+            f"[REST预筛] 总={len(token_ids)} ok={n_ok} bad={len(bad)} transient={n_transient}"
+        )
         return valid, bad
 
     async def subscribe(self, token_ids: list[str]) -> None:
