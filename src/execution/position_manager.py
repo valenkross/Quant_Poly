@@ -389,6 +389,17 @@ class PositionManager:
         amount = shares * fill_price
         if market_id in self._positions:
             pos = self._positions[market_id]
+            # ★ Bug 2 fix（May05 #2154087）：direction 不一致 → 拒绝合并
+            # 老 bug：ARB_UP_LEG + ARB 合并成 ARB_UP_LEG 15 share，DOWN 5 share 漏算
+            # 现在：拒绝合并，记 error log；调用方应保证守卫 A 拦截了重入场
+            if pos.direction != direction:
+                logger.error(
+                    f"🚨 record_fill direction 冲突: 已有 {pos.direction} {pos.shares:.0f}份 "
+                    f"vs 新 {direction} {shares:.0f}份 @ {fill_price:.3f} "
+                    f"市场={market_id[:20]} → 拒绝合并 "
+                    f"(检查守卫 A 是否漏拦截重入场，或人工核对链上余额)"
+                )
+                return
             total_cost = pos.cost + amount
             pos.shares += shares
             pos.avg_price = total_cost / pos.shares if pos.shares > 0 else fill_price
@@ -510,8 +521,21 @@ class PositionManager:
             )
         return pnl
 
-    def record_settlement(self, market_id: str, won: bool) -> None:
-        """记录市场结算结果，计算 P&L。"""
+    def record_settlement(
+        self,
+        market_id: str,
+        won: bool,
+        actual_pnl_override: Optional[float] = None,
+        actual_recovered_override: Optional[float] = None,
+    ) -> None:
+        """记录市场结算结果，计算 P&L。
+
+        May05 #2154087 fix（Bug 3）：增加链上权威 P&L 覆盖参数。
+        - actual_pnl_override: 链上 token balance 计算的真实 P&L（覆盖 won 推断）
+        - actual_recovered_override: 链上实际兑现的 USDC 金额（amount_usdc 用此值）
+        合成持仓（如 ARB_UP_LEG 中含未记账 token）market_value 公式只算单 direction，
+        会漏算其他 token 的兑现，必须用链上 token balance 双向仲裁。
+        """
         if market_id in self._settled_ids:
             logger.debug(f"市场 {market_id[:20]} 已结算过，跳过重复结算")
             return
@@ -523,13 +547,27 @@ class PositionManager:
         pos.settled = True
         pos.settlement_price = settlement_price
 
-        pnl = pos.market_value - pos.cost
+        # 优先用链上权威 P&L（Bug 3 fix）
+        if actual_pnl_override is not None:
+            pnl = actual_pnl_override
+            recovered = (
+                actual_recovered_override
+                if actual_recovered_override is not None
+                else (pos.cost + pnl)
+            )
+        else:
+            pnl = pos.market_value - pos.cost
+            recovered = pos.market_value
+
         self._total_pnl += pnl
         self._trade_count += 1
-        if won:
+        # 改用 P&L 真实正负判定 WIN/LOSS（防 won=False 但实际 +P&L 的合成持仓场景）
+        if pnl > 0:
             self._win_count += 1
+            outcome = "WIN"
+        else:
+            outcome = "LOSS"
 
-        outcome = "WIN" if won else "LOSS"
         record = TradeRecord(
             timestamp=datetime.now(timezone.utc).isoformat(),
             market_id=market_id,
@@ -537,7 +575,7 @@ class PositionManager:
             action="SETTLE",
             shares=pos.shares,
             price=settlement_price,
-            amount_usdc=pos.market_value,
+            amount_usdc=recovered,
             pnl=pnl,
             outcome=outcome,
             slug=pos.slug,
@@ -547,6 +585,7 @@ class PositionManager:
         logger.info(
             f"结算: {outcome} 市场={market_id[:20]} "
             f"P&L={pnl:+.2f} USDC 累计={self._total_pnl:+.2f}"
+            + (" [chain]" if actual_pnl_override is not None else "")
         )
 
         self._settled_ids.add(market_id)

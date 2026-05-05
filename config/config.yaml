@@ -283,7 +283,7 @@ entry_gates:
   vol_regime_pause_on_low: true      # LOW 档暂停新入场（仅持仓管理）
 
 arbitrage:
-  enabled: true              # 启用无套利检测
+  enabled: false             # May05 11:51 UTC 暂停 — #2154087 灾难案例（系统-$5.75 vs 实际+$4.32 差$10）实证 ARB 模块 3 bug 未修：守卫A 漏拦/record合并/结算漏算 DOWN
   log_only: false            # May05 重启：仅 15min 市场（only_15min_markets=true）— 5min 已实证不可行，15min 时窗长足够 GTC 等成交（实测 #2153134 完成 +$0.45）
   only_15min_markets: true   # May05: 5min 市场流动性薄+时窗短，禁用 ARB；只在 15min 市场试
   fee_rate: 0.02             # Polymarket 赢方手续费（保守 2%）

@@ -502,6 +502,72 @@ class TradingEngine:
         logger.info(f"Gamma 未就绪，启动后台重试: 市场={market_id[:20]}")
         asyncio.create_task(self._settle_with_gamma_retry(market_id, btc_now))
 
+    def _settle_via_chain_balance(self, market_id: str, outcome: str):
+        """链上 token balance 仲裁：查 UP/DOWN 双 token 余额，按 outcome 计算真实兑现。
+
+        May05 #2154087 fix（Bug 3）：解决合并持仓中 token_id 字段为合成字符串
+        （如 "ARB:up_id+dn_id"）导致 record_settlement 无法按真实 token 兑现的问题。
+        通过 market_id → market 对象 → token_id_up/token_id_down 查双链上余额。
+
+        Returns:
+            (won: bool, actual_pnl: float, actual_recovered: float) 或 None（失败/不可用）
+        """
+        logger = logging.getLogger(__name__)
+        try:
+            market = self.scanner.get_market(market_id)
+            if market is None:
+                return None
+            up_token = getattr(market, "token_id_up", None)
+            dn_token = getattr(market, "token_id_down", None)
+            if not up_token or not dn_token:
+                return None
+            up_bal = self.client.get_token_balance(up_token)
+            dn_bal = self.client.get_token_balance(dn_token)
+            # get_token_balance 失败返回 -1.0；任一失败 → 放弃链上仲裁走 fallback
+            if up_bal is None or dn_bal is None or up_bal < 0 or dn_bal < 0:
+                logger.warning(
+                    f"[SETTLE_CHAIN] token 余额查询失败，跳过链上仲裁 市场={market_id[:20]} "
+                    f"up_bal={up_bal} dn_bal={dn_bal}"
+                )
+                return None
+            # 结算时刻：UP win → UP token = $1, DOWN = $0；反之亦然
+            up_settle = 1.0 if outcome == "UP" else 0.0
+            dn_settle = 1.0 if outcome == "DOWN" else 0.0
+            actual_recovered = up_bal * up_settle + dn_bal * dn_settle
+            pos = self.pos_mgr.get_position(market_id)
+            if pos is None:
+                return None
+            actual_pnl = actual_recovered - pos.cost
+            won = actual_pnl > 0
+            # 与系统记账对账：差距大时报警
+            system_recovered = pos.shares * (
+                1.0
+                if (
+                    pos.direction == outcome
+                    or pos.direction == "ARB"
+                    or (pos.direction == "ARB_UP_LEG" and outcome == "UP")
+                    or (pos.direction == "ARB_DOWN_LEG" and outcome == "DOWN")
+                )
+                else 0.0
+            )
+            divergence = abs(actual_recovered - system_recovered)
+            if divergence > 1.0:
+                logger.error(
+                    f"🚨 SETTLE_CHAIN_DIVERGE 市场={market_id[:20]} "
+                    f"系统兑现=${system_recovered:.2f} 链上=${actual_recovered:.2f} "
+                    f"差=${divergence:.2f} (UP_bal={up_bal:.2f} DN_bal={dn_bal:.2f}) "
+                    f"持仓 direction={pos.direction} shares={pos.shares:.0f}"
+                )
+            else:
+                logger.debug(
+                    f"[SETTLE_CHAIN] 市场={market_id[:20]} "
+                    f"链上对账一致 (差=${divergence:.2f})"
+                )
+            return (won, actual_pnl, actual_recovered)
+        except Exception as e:
+            logger.warning(f"[SETTLE_CHAIN] 链上结算查询失败 市场={market_id[:20]}: {e}")
+            return None
+
     def _apply_gamma_settlement(self, market_id: str, outcome: str) -> None:
         """应用 Gamma 权威结算结果（同步，可从多处调用）。"""
         logger = logging.getLogger(__name__)
@@ -520,7 +586,19 @@ class TradingEngine:
             won = (outcome == "DOWN")
         else:
             won = (pos.direction == outcome)
-        self.pos_mgr.record_settlement(market_id, won)
+        # ★ Bug 3 fix（May05 #2154087）：先尝试链上 token balance 仲裁
+        chain_result = self._settle_via_chain_balance(market_id, outcome)
+        if chain_result is not None:
+            chain_won, chain_pnl, chain_recovered = chain_result
+            self.pos_mgr.record_settlement(
+                market_id,
+                chain_won,
+                actual_pnl_override=chain_pnl,
+                actual_recovered_override=chain_recovered,
+            )
+            won = chain_won  # 用链上结果覆盖 won，下方 record_loss / log 一致
+        else:
+            self.pos_mgr.record_settlement(market_id, won)
         self.order_mgr.cancel_market_orders(market_id)
         if not won:
             self.risk_mgr.record_loss()
@@ -626,7 +704,19 @@ class TradingEngine:
         else:
             won = (pos.direction == winning_direction)
 
-        self.pos_mgr.record_settlement(market_id, won)
+        # ★ Bug 3 fix（May05 #2154087）：先尝试链上 token balance 仲裁
+        chain_result = self._settle_via_chain_balance(market_id, winning_direction)
+        if chain_result is not None:
+            chain_won, chain_pnl, chain_recovered = chain_result
+            self.pos_mgr.record_settlement(
+                market_id,
+                chain_won,
+                actual_pnl_override=chain_pnl,
+                actual_recovered_override=chain_recovered,
+            )
+            won = chain_won  # 用链上结果覆盖 won，下方 record_loss / log 一致
+        else:
+            self.pos_mgr.record_settlement(market_id, won)
         # 结算后清理该市场的挂单，防止风控仍计数
         await self.order_mgr.cancel_market_orders(market_id)
         # 结算亏损也计入日内亏损限制
@@ -845,12 +935,15 @@ class TradingEngine:
                         f"市场={opp.market_id[:16]} (LOG_ONLY 不执行)"
                     )
                 else:
-                    # === 守卫 A：已有方向持仓的市场跳过 ARB（May05 ARB-direction 双向隔离）===
-                    # 防 record_fill 同 market_id 把 direction 字段从 UP 覆盖成 ARB
+                    # === 守卫 A：已有任何持仓的市场都跳过 ARB ===
+                    # May05 #2154087 教训：原"not startswith('ARB')" 漏掉 ARB_UP_LEG/ARB_DOWN_LEG 持仓
+                    # → 同市场 4 次重 ARB → record_fill 合并成 ARB_UP_LEG 15 share，DOWN 5 share 漏算
+                    # 现在：任何持仓（UP/DOWN/ARB/ARB_UP_LEG/ARB_DOWN_LEG）都拦截重入场
                     _existing_pos = self.pos_mgr.get_position(opp.market_id)
-                    if _existing_pos is not None and not str(_existing_pos.direction or "").startswith("ARB"):
+                    if _existing_pos is not None:
                         logger.debug(
-                            f"[ARB] 守卫A 跳过 — 市场 {opp.market_id[:16]} 已有方向持仓 {_existing_pos.direction}"
+                            f"[ARB] 守卫A 跳过 — 市场 {opp.market_id[:16]} 已有持仓 "
+                            f"{_existing_pos.direction} {_existing_pos.shares}份"
                         )
                         continue
                     # Cooldown：同一市场 N 秒内不重复执行（防止重复检测同一机会）
