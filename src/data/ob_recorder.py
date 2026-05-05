@@ -24,6 +24,7 @@ import asyncio
 import logging
 import sqlite3
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -65,6 +66,7 @@ class OrderBookRecorder:
         n_levels: int = 10,
         flush_interval_s: float = 5.0,
         db_path: Optional[Path | str] = None,
+        daily_split: bool = True,
     ) -> None:
         self.ob_manager = ob_manager
         self.market_resolver = market_resolver
@@ -72,6 +74,10 @@ class OrderBookRecorder:
         self.n_levels = int(n_levels)
         self.flush_interval_s = float(flush_interval_s)
         self.db_path = Path(db_path) if db_path else DEFAULT_DB_PATH
+        # 按 UTC 日期分割文件（May05）：避免单文件无限增长
+        # 启用时 db_path 作为前缀模板：logs/ob_history.sqlite → logs/ob_history_2026-05-05.sqlite
+        self.daily_split = bool(daily_split)
+        self._current_date: Optional[str] = None  # 'YYYY-MM-DD'，用于检测跨日
         self._buffer: list[tuple] = []
         self._task: Optional[asyncio.Task] = None
         self._running = False
@@ -84,19 +90,45 @@ class OrderBookRecorder:
     # 生命周期
     # ------------------------------------------------------------------
 
+    def _current_db_path(self) -> Path:
+        """按 UTC 日期生成数据库路径。daily_split=False 时返回原路径。"""
+        if not self.daily_split:
+            return self.db_path
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        base = self.db_path
+        # logs/ob_history.sqlite → logs/ob_history_2026-05-05.sqlite
+        return base.with_name(f"{base.stem}_{today}{base.suffix}")
+
     def _ensure_db(self) -> None:
+        # 按日切换：检查是否跨日，跨日则关闭旧连接，打开新文件
+        if self.daily_split:
+            today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            if self._conn is not None and self._current_date != today:
+                # 跨日切换：commit + close 旧 DB，下面重新打开新日期文件
+                try:
+                    self._conn.commit()
+                    self._conn.close()
+                except Exception as e:
+                    logger.warning(f"[OBRecorder] 跨日关闭旧 DB 异常: {e}")
+                self._conn = None
+                logger.info(f"[OBRecorder] 跨日切换 {self._current_date} → {today}")
+            self._current_date = today
+
         if self._conn is not None:
             return
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+
+        target_path = self._current_db_path()
+        target_path.parent.mkdir(parents=True, exist_ok=True)
         # check_same_thread=False: 允许 connection 在 asyncio.to_thread worker 中使用
         # 安全前提：所有写入通过 _flush 串行 await，无并发写
-        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._conn = sqlite3.connect(str(target_path), check_same_thread=False)
         self._conn.executescript(_SCHEMA)
         # WAL 提高并发，降低锁竞争
         self._conn.execute("PRAGMA journal_mode=WAL")
         # 异步刷盘（崩溃可能丢最近 1s 数据，可接受）
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.commit()
+        logger.info(f"[OBRecorder] 打开 DB: {target_path}")
 
     async def start(self) -> None:
         if self._running:
@@ -187,6 +219,11 @@ class OrderBookRecorder:
         if not self._buffer:
             self._last_flush_at = time.time()
             return
+        # 跨日检测 + 自动切换文件（May05 daily_split）
+        try:
+            self._ensure_db()
+        except Exception as e:
+            logger.warning(f"[OBRecorder] _ensure_db 失败: {e}")
         rows = self._buffer
         self._buffer = []
         try:
