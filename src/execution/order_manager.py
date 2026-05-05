@@ -568,10 +568,19 @@ class OrderManager:
         if exec_usdc < MIN_ORDER_USDC:
             return False
 
-        # ====== 等量份额计算 ======
-        total_price = opp.ask_up + opp.ask_down
+        # ====== 等量份额计算（May05: 加 slippage buffer 应对市场毫秒级移动）======
+        # 实战发现 6 次 ARB FAK 全部失败："no orders found to match"
+        # 检测时 ask 与下单时 ask 在毫秒间已经变化 → FAK 严格匹配失败
+        # 解决：BUY 价加 1 tick（1 cent）滑点，仍保证净利率 ≥ 2%
+        SLIPPAGE_TICKS = 0.01  # 1 cent buffer
+        bid_up = opp.ask_up + SLIPPAGE_TICKS
+        bid_down = opp.ask_down + SLIPPAGE_TICKS
+        total_price = bid_up + bid_down
         if total_price <= 0 or total_price >= 1.0:
-            logger.warning(f"[ARB] 无套利空间: ask_up + ask_down = {total_price:.3f} >= 1.00")
+            logger.warning(
+                f"[ARB] 加滑点后无套利空间: bid_up+bid_down={total_price:.3f} ≥ 1.00 "
+                f"（原 ask 总和={opp.ask_up + opp.ask_down:.3f}）"
+            )
             return False
 
         shares = int(exec_usdc / total_price)
@@ -583,18 +592,18 @@ class OrderManager:
 
         logger.info(
             f"[ARB] 发现套利: {opp.question} | "
-            f"Up@{opp.ask_up:.2f} + Down@{opp.ask_down:.2f} = {total_price:.3f} | "
+            f"Up@{bid_up:.2f}(ask+1c) + Down@{bid_down:.2f}(ask+1c) = {total_price:.3f} | "
             f"份额={shares:.0f} 成本=${actual_cost:.2f} 预期净利=${actual_profit:.2f}"
         )
 
         # 策略：先下深度更浅（更难成交）的一腿
         if opp.size_up <= opp.size_down:
-            first_token, first_price, first_dir = market.token_id_up, opp.ask_up, "ARB_UP"
-            second_token, second_price, second_dir = market.token_id_down, opp.ask_down, "ARB_DOWN"
+            first_token, first_price, first_dir = market.token_id_up, bid_up, "ARB_UP"
+            second_token, second_price, second_dir = market.token_id_down, bid_down, "ARB_DOWN"
             first_label, second_label = "Up", "Down"
         else:
-            first_token, first_price, first_dir = market.token_id_down, opp.ask_down, "ARB_DOWN"
-            second_token, second_price, second_dir = market.token_id_up, opp.ask_up, "ARB_UP"
+            first_token, first_price, first_dir = market.token_id_down, bid_down, "ARB_DOWN"
+            second_token, second_price, second_dir = market.token_id_up, bid_up, "ARB_UP"
             first_label, second_label = "Down", "Up"
 
         # === 第一腿（shares 份额，非 USDC）===
