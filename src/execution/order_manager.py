@@ -9,6 +9,7 @@
   - 公式: shares = usdc_amount / price; cost_usdc = shares * price
 """
 
+import asyncio
 import logging
 import math
 import time as _time
@@ -950,7 +951,33 @@ class OrderManager:
             logger.info(f"[ARB-SKEW] {leg} 重报价 → {new_price:.3f} 市场={arb.market_id[:20]}")
 
     async def _finalize_arb(self, arb: "ActiveArbState", mid: str, completed: list) -> None:
-        """双腿都成交：撤剩余 + record_fill 单 ARB position"""
+        """双腿都成交：USDC 余额校验 + 撤剩余 + record_fill 单 ARB position
+
+        May05 重要 fix：Polymarket API 实战出现 status=MATCHED matched=5 但实际链上未成交
+        （#2153676 案例：UP API 报双腿但 USDC 余额变化只够 DOWN 单腿）
+        必须用 USDC 实际花费 cross-check API 报告的成交。
+        """
+        eff_shares = min(arb.up_matched, arb.down_matched)
+        expected_cost = eff_shares * (arb.up_avg_fill + arb.down_avg_fill)
+
+        # === USDC 余额校验（May05 — 防 API 撒谎双腿成交）===
+        # 查链上 token 余额作为终极仲裁
+        actual_up_balance = 0.0
+        actual_down_balance = 0.0
+        try:
+            actual_up_balance = await asyncio.to_thread(
+                self.client.get_token_balance, arb.up_token_id
+            )
+            actual_down_balance = await asyncio.to_thread(
+                self.client.get_token_balance, arb.down_token_id
+            )
+        except Exception as e:
+            logger.warning(f"[ARB] finalize 链上余额查询失败 {mid[:16]}: {e}")
+
+        # 如果链上至少一侧 < 50% 期望（API 撒谎）→ 视为单腿
+        up_real = actual_up_balance >= eff_shares * 0.5
+        dn_real = actual_down_balance >= eff_shares * 0.5
+
         # 撤剩余（如有）
         try:
             if arb.up_order_id:
@@ -959,23 +986,55 @@ class OrderManager:
                 await self.client.cancel_order(arb.down_order_id)
         except Exception:
             pass
-        eff_shares = min(arb.up_matched, arb.down_matched)
-        combined_unit_cost = arb.up_avg_fill + arb.down_avg_fill
-        synthetic_token = f"ARB:{arb.up_token_id[:12]}+{arb.down_token_id[:12]}"
-        self.pos_mgr.record_fill(
-            market_id=arb.market_id,
-            token_id=synthetic_token,
-            direction="ARB",
-            shares=eff_shares,
-            fill_price=combined_unit_cost,
-            slug=arb.slug,
-        )
-        logger.info(
-            f"[ARB] ✅ 完成! 市场={arb.market_id[:20]} | "
-            f"{eff_shares:.0f} 对 @ {combined_unit_cost:.3f}/对 "
-            f"(UP={arb.up_avg_fill:.3f} + DOWN={arb.down_avg_fill:.3f}) "
-            f"预期净利={eff_shares * (1.0 - combined_unit_cost):.3f}"
-        )
+
+        if up_real and dn_real:
+            # 双腿真的成交 → 标准 ARB 合成 position
+            combined_unit_cost = arb.up_avg_fill + arb.down_avg_fill
+            synthetic_token = f"ARB:{arb.up_token_id[:12]}+{arb.down_token_id[:12]}"
+            self.pos_mgr.record_fill(
+                market_id=arb.market_id,
+                token_id=synthetic_token,
+                direction="ARB",
+                shares=eff_shares,
+                fill_price=combined_unit_cost,
+                slug=arb.slug,
+            )
+            logger.info(
+                f"[ARB] ✅ 完成! 市场={arb.market_id[:20]} | "
+                f"{eff_shares:.0f} 对 @ {combined_unit_cost:.3f}/对 "
+                f"(UP={arb.up_avg_fill:.3f}+{actual_up_balance:.0f}链上 + DOWN={arb.down_avg_fill:.3f}+{actual_down_balance:.0f}链上) "
+                f"预期净利={eff_shares * (1.0 - combined_unit_cost):.3f}"
+            )
+        elif up_real:
+            # API 报双腿但链上只有 UP → DOWN 是 API 撒谎
+            real_shares = max(MIN_SHARES, actual_up_balance)
+            self.pos_mgr.record_fill(
+                market_id=arb.market_id, token_id=arb.up_token_id,
+                direction="ARB_UP_LEG", shares=real_shares,
+                fill_price=arb.up_avg_fill, slug=arb.slug,
+            )
+            logger.error(
+                f"[ARB] 🚨 API 撒谎: API 报双腿但链上只有 UP {actual_up_balance:.0f}/{eff_shares:.0f} "
+                f"DOWN={actual_down_balance:.0f}/{eff_shares:.0f} → record ARB_UP_LEG (单腿赌 UP) 市场={mid[:20]}"
+            )
+        elif dn_real:
+            # API 报双腿但链上只有 DOWN
+            real_shares = max(MIN_SHARES, actual_down_balance)
+            self.pos_mgr.record_fill(
+                market_id=arb.market_id, token_id=arb.down_token_id,
+                direction="ARB_DOWN_LEG", shares=real_shares,
+                fill_price=arb.down_avg_fill, slug=arb.slug,
+            )
+            logger.error(
+                f"[ARB] 🚨 API 撒谎: API 报双腿但链上只有 DOWN {actual_down_balance:.0f}/{eff_shares:.0f} "
+                f"UP={actual_up_balance:.0f}/{eff_shares:.0f} → record ARB_DOWN_LEG (单腿赌 DOWN) 市场={mid[:20]}"
+            )
+        else:
+            # 链上一侧都没有（极端情况，可能市场结算了或撤销了）
+            logger.error(
+                f"[ARB] 🚨 链上都没有 token: UP={actual_up_balance:.0f} DOWN={actual_down_balance:.0f} "
+                f"但 API 报双腿成交 → 跳过 record（避免错误持仓）市场={mid[:20]}"
+            )
         arb.state = "DONE"
         completed.append(mid)
 
