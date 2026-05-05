@@ -829,6 +829,14 @@ class TradingEngine:
                         f"市场={opp.market_id[:16]} (LOG_ONLY 不执行)"
                     )
                 else:
+                    # === 守卫 A：已有方向持仓的市场跳过 ARB（May05 ARB-direction 双向隔离）===
+                    # 防 record_fill 同 market_id 把 direction 字段从 UP 覆盖成 ARB
+                    _existing_pos = self.pos_mgr.get_position(opp.market_id)
+                    if _existing_pos is not None and not str(_existing_pos.direction or "").startswith("ARB"):
+                        logger.debug(
+                            f"[ARB] 守卫A 跳过 — 市场 {opp.market_id[:16]} 已有方向持仓 {_existing_pos.direction}"
+                        )
+                        continue
                     # Cooldown：同一市场 N 秒内不重复执行（防止重复检测同一机会）
                     last_exec = self._arb_last_exec.get(opp.market_id, 0.0)
                     if _arb_now - last_exec < _arb_cooldown_s:
@@ -1096,6 +1104,20 @@ class TradingEngine:
                     continue  # 已成交，本轮不再入场
 
             if not can_trade:
+                continue
+            # === 守卫 B：已有 ARB 持仓/挂单的市场不允许方向入场（May05 双向隔离）===
+            # 防 record_fill 同 market_id 把 direction 从 ARB 覆盖成 UP/DOWN
+            if (
+                market.market_id in self.order_mgr._active_arbs
+                or (
+                    self.pos_mgr.get_position(market.market_id) is not None
+                    and str(self.pos_mgr.get_position(market.market_id).direction or "").startswith("ARB")
+                )
+            ):
+                if sig.action == "BUY":
+                    logger.info(
+                        f"[守卫B] 信号 BUY 跳过 — 市场 {market.market_id[:16]} 已有 ARB 活动"
+                    )
                 continue
             if market.market_id not in current_market_ids:
                 if sig.action == "BUY":
