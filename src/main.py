@@ -1011,7 +1011,7 @@ class TradingEngine:
         # === Async ARB v2 入场扫描 + lifecycle tick（May05 替代旧 ARB）===
         # detector 找入场机会（5min + T+30s + exp_cost ∈ [0.45,0.55] + vol > 0.012）
         # executor 推进 active arbs（cheap leg / deadline / fail_exit）
-        if self.async_arb_detector.enabled and can_trade and self.btc_feed.last_price:
+        if self.async_arb_detector.enabled and can_trade and self.btc_feed.get_price() is not None:
             try:
                 for _m in self._active_markets:
                     _opp = self.async_arb_detector.should_enter(
