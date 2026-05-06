@@ -1093,7 +1093,10 @@ class TradingEngine:
                         reset_edge_persistence(self.gate_ctx, market.market_id, pos.direction)
                     continue  # 本轮不再对该市场做入场
 
-            # ====== 阶段 2：入场检查（仅当前时间窗口 + 无持仓）======
+            # ====== 阶段 2：入场检查（仅 5/15 min 市场）======
+            # May06：1h 市场仅录制 OB 数据，不入场（信号 / gates / 风控未针对 1h 校准）
+            if market.interval_minutes not in (5, 15):
+                continue
             # 计算入场信号（所有市场都计算，供 TUI 显示）
             sig = self.signal_agg.compute(
                 market, self.btc_feed, self.ob_manager, balance=self._balance

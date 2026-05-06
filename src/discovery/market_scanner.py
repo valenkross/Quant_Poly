@@ -46,8 +46,13 @@ class Market:
 
     @property
     def is_near_resolution(self) -> bool:
-        """最后 60s（5min 市场）或最后 180s（15min 市场）认为临近结算。"""
-        threshold = 60 if self.interval_minutes == 5 else 180
+        """最后 60s（5min）/ 180s（15min）/ 300s（1h）认为临近结算。"""
+        if self.interval_minutes == 5:
+            threshold = 60
+        elif self.interval_minutes == 15:
+            threshold = 180
+        else:  # 60min 1h（May06：仅 OB 录制，不交易，但保守阈值避免逻辑误判）
+            threshold = 300
         return 0 < self.seconds_remaining <= threshold
 
 
@@ -67,12 +72,14 @@ class MarketScanner:
     GAMMA_HOST = "https://gamma-api.polymarket.com"
     SLUG_PREFIX_5M = "btc-updown-5m-"
     SLUG_PREFIX_15M = "btc-updown-15m-"
+    SLUG_PREFIX_1H = "btc-updown-1h-"
 
     def __init__(self, config: dict):
         self.config = config
         self.gamma_host = config["network"].get("gamma_host", self.GAMMA_HOST)
         self.enable_5min = config["markets"].get("btc_5min", True)
         self.enable_15min = config["markets"].get("btc_15min", False)
+        self.enable_1h = config["markets"].get("btc_1h", False)  # May06: OB 录制用
         self._session: Optional[aiohttp.ClientSession] = None
         self._markets: dict[str, Market] = {}  # market_id → Market
 
@@ -116,6 +123,8 @@ class MarketScanner:
                 continue
             if market.interval_minutes == 15 and not self.enable_15min:
                 continue
+            if market.interval_minutes == 60 and not self.enable_1h:
+                continue
             # 保留已注入的 start_price 和 Chainlink 锁定标志
             cached = self._markets.get(market.market_id)
             if cached:
@@ -157,6 +166,13 @@ class MarketScanner:
             for offset in range(-1, 3):
                 ts = base_15m + offset * 900
                 candidate_slugs.append(f"{self.SLUG_PREFIX_15M}{ts}")
+
+        if self.enable_1h:
+            # May06: 当前和未来 2 个周期的 1h 市场（每 3600s 一个）— 仅 OB 录制
+            base_1h = (now_ts // 3600) * 3600
+            for offset in range(-1, 3):  # -1 到 +2 个周期
+                ts = base_1h + offset * 3600
+                candidate_slugs.append(f"{self.SLUG_PREFIX_1H}{ts}")
 
         if not candidate_slugs:
             return []
@@ -204,7 +220,11 @@ class MarketScanner:
 
     def _is_btc_short_market(self, slug: str) -> bool:
         sl = slug.lower()
-        return sl.startswith(self.SLUG_PREFIX_5M) or sl.startswith(self.SLUG_PREFIX_15M)
+        return (
+            sl.startswith(self.SLUG_PREFIX_5M)
+            or sl.startswith(self.SLUG_PREFIX_15M)
+            or sl.startswith(self.SLUG_PREFIX_1H)
+        )
 
     def _detect_interval(self, slug: str) -> Optional[int]:
         sl = slug.lower()
@@ -212,11 +232,15 @@ class MarketScanner:
             return 5
         if sl.startswith(self.SLUG_PREFIX_15M):
             return 15
+        if sl.startswith(self.SLUG_PREFIX_1H):
+            return 60
         # 兼容其他可能的 slug 格式
         if "5m" in sl and "btc" in sl:
             return 5
         if "15m" in sl and "btc" in sl:
             return 15
+        if "1h" in sl and "btc" in sl:
+            return 60
         return None
 
     def _parse_market(self, item: dict) -> Optional[Market]:

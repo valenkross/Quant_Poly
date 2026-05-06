@@ -322,6 +322,7 @@ async_arb_v2:
 markets:
   btc_5min: true
   btc_15min: true          # 启用 15min 市场（M5 跨市场模型需要）
+  btc_1h: true             # May06: 1h 市场仅录制 OB 数据（不交易），未来策略积累
   scan_interval_s: 10      # 市场扫描间隔（秒）
 
 logging:
