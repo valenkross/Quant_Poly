@@ -148,6 +148,10 @@ class OrderManager:
         self.gtc_reprice_threshold = config["execution"].get("gtc_reprice_threshold", 0.03)
         self.gtc_min_fill_pct = config["execution"].get("gtc_min_fill_pct", 0.3)
         self.gtc_cancel_grace_s = config["execution"].get("gtc_cancel_grace_s", 15)
+        # P0 mid_drift 撤单（May06 #2161394 教训）：
+        # GTC 挂单期 mid 远离挂单价 → 市场已远走 → 再被成交 = 接 informed flow 抛盘
+        # 默认 0.15（15c）：信号入场价 vs mid 现在偏离超过此值即撤单
+        self.gtc_mid_drift_max = config["execution"].get("gtc_mid_drift_max", 0.15)
         self._gtc_orders: dict[str, GtcOrderState] = {}  # market_id → GtcOrderState (入场)
         # Maker 退出
         self._exit_gtc: dict[str, GtcOrderState] = {}   # market_id → GtcOrderState (退出 SELL)
@@ -2714,6 +2718,27 @@ class OrderManager:
                 await self._on_gtc_filled(state)
             await self._cancel_gtc(state, reason="near_settlement")
             return state
+
+        # 6.5. ★ mid_drift 硬撤单（May06 #2161394 教训）
+        # GTC 挂单期 mid 远离挂单价 → 市场已远走 → 再被成交 = 接 informed flow 抛盘
+        # 单 3 实战：GTC @0.40 挂 3min，mid 飙到 0.73 后跌回 0.40 时被吃 → 立刻 SL -$0.90
+        # 修复：mid 偏离挂单价 > 15c 立即撤单（不重挂，因为信号已陈旧）
+        if self.ob_manager:
+            _book_mid = self.ob_manager.get_book(state.token_id)
+            if _book_mid and _book_mid.best_bid and _book_mid.best_ask:
+                _mid_now = (_book_mid.best_bid + _book_mid.best_ask) / 2.0
+                _mid_drift_abs = abs(_mid_now - state.price)
+                if _mid_drift_abs > self.gtc_mid_drift_max:
+                    logger.warning(
+                        f"GTC mid_drift 撤单: 挂单@{state.price:.3f} mid_now={_mid_now:.3f} "
+                        f"drift={_mid_drift_abs:.3f} > {self.gtc_mid_drift_max} "
+                        f"({state.direction}) 市场={market_id[:20]} → 防接 informed flow 抛盘"
+                    )
+                    if state.size_filled > 0:
+                        state.status = "PARTIAL"
+                        await self._on_gtc_filled(state)
+                    await self._cancel_gtc(state, reason="mid_drift_far")
+                    return state
 
         # 7. FV 漂移 → 改价（撤旧，下轮自动挂新）
         # T<90s 时跳过改价：晚窗口 GTC 要么成交要么到期，逐秒改价只会触发反复撤挂循环
