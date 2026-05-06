@@ -596,9 +596,17 @@ class TradingEngine:
         elif pos.direction == "ARB_V2":
             won = True
         elif pos.direction == "ARB_V2_LEG_FAILED":
-            # 单腿默认按 expensive_token 是 UP/DOWN 推断
-            # _settle_via_chain_balance 会用链上 token balance 覆盖，这里只是 fallback
-            won = False  # 链上仲裁失败时保守判 LOSS
+            # 单腿持仓 expensive leg → 按 token_id 推断方向：
+            # - token == market.token_id_up → 押 UP，outcome="UP" 时赢
+            # - token == market.token_id_down → 押 DOWN，outcome="DOWN" 时赢
+            # _settle_via_chain_balance 链上仲裁会覆盖此处推断
+            _market_for_arb = self.scanner.get_market(market_id)
+            if _market_for_arb is not None and pos.token_id == _market_for_arb.token_id_up:
+                won = (outcome == "UP")
+            elif _market_for_arb is not None and pos.token_id == _market_for_arb.token_id_down:
+                won = (outcome == "DOWN")
+            else:
+                won = False  # 找不到 market 对象时保守判 LOSS
         elif pos.direction == "ARB_UP_LEG":
             won = (outcome == "UP")
         elif pos.direction == "ARB_DOWN_LEG":
@@ -719,9 +727,16 @@ class TradingEngine:
         if pos.direction == "ARB":
             won = True  # 双腿对冲总有一腿赢
         elif pos.direction == "ARB_V2":
-            won = True
+            won = True  # async hedge 双腿对冲必赢
         elif pos.direction == "ARB_V2_LEG_FAILED":
-            won = False  # 链上仲裁失败时的保守 fallback
+            # 单腿 expensive leg 按 token_id 推断方向
+            _market_for_arb = self.scanner.get_market(market_id)
+            if _market_for_arb is not None and pos.token_id == _market_for_arb.token_id_up:
+                won = (winning_direction == "UP")
+            elif _market_for_arb is not None and pos.token_id == _market_for_arb.token_id_down:
+                won = (winning_direction == "DOWN")
+            else:
+                won = False  # fallback 保守 LOSS
         elif pos.direction == "ARB_UP_LEG":
             won = up_wins
         elif pos.direction == "ARB_DOWN_LEG":

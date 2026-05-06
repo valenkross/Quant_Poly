@@ -400,7 +400,7 @@ class AsyncArbExecutor:
         now_ts = _t.time()
 
         for mid, arb in list(self._active_arbs.items()):
-            if arb.state in ("DONE", "FAILED", "TIMEOUT_EXIT"):
+            if arb.state in ("DONE", "FAILED", "TIMEOUT_EXIT", "TIMEOUT_HOLD"):
                 completed.append(mid)
                 continue
 
@@ -535,103 +535,51 @@ class AsyncArbExecutor:
     # Failure exit: FAK SELL expensive
     # ------------------------------------------------------------------
     async def _fail_exit(self, arb: ActiveArbV2State, reason: str) -> None:
-        """FAK SELL expensive @ best_bid, retry N times (each attempt lower price).
+        """超时/失败：保留 expensive leg 持仓 hold 到结算（不 SELL）。
 
-        All retries fail -> mark FAILED, settlement chain arbitration handles it.
+        May06 实战教训：4 笔 ARB_V2 全亏 -$5，根因 _fail_exit FAK SELL @ best_bid 锁定
+        spread 损失（笔 3 expensive 实际是 winner 但被 SELL @0.39 锁定 -$0.65；
+        若 hold 到 settlement 应得 +$0.49）。
+
+        新设计：
+          - cancel 任何 pending 挂单
+          - 标记 arb.state = "TIMEOUT_HOLD"（区分于旧 TIMEOUT_EXIT）
+          - 从 _active_arbs 移除（由 tick_arb_v2_lifecycle 的 completed list 处理）
+          - 持仓保留为 ARB_V2_LEG_FAILED，由 settle 路径链上仲裁处理（main.py
+            _apply_gamma_settlement / _settle_expired_market 已有 ARB_V2_LEG_FAILED 分支）
+          - 不调用 record_sell（持仓保留）
+          - 仍计入 _consecutive_failures + 检查熔断（防止持续 timeout 占资金）
+          - 不更新 _daily_loss（结算时才知实际损失）
         """
         logger.warning(
-            f"[ARB_V2-FAIL_EXIT] market={arb.market_id[:20]} reason={reason} "
-            f"shares={arb.expensive_shares:.2f} entry_cost={arb.expensive_cost:.3f}"
+            f"[ARB_V2-TIMEOUT_HOLD] market={arb.market_id[:20]} reason={reason} "
+            f"shares={arb.expensive_shares:.2f} entry_cost={arb.expensive_cost:.3f} "
+            f"-> 持仓等结算（不 SELL，由 settle 路径链上仲裁单腿胜负）"
         )
 
-        if self.dry_run:
-            try:
-                book = self.ob_manager.get_book(arb.expensive_token_id)
-                bid = book.best_bid if book is not None else 0.0
-            except Exception:
-                bid = 0.0
-            sell_price = max(0.01, bid - 0.01) if bid > 0 else 0.0
-            est_pnl = (sell_price - arb.expensive_cost) * arb.expensive_shares
-            self._daily_loss += est_pnl
-            self._record_failure(reason, loss_usdc=est_pnl)
-            arb.state = "TIMEOUT_EXIT" if reason == "deadline_timeout" else "FAILED"
-            logger.info(
-                f"[ARB_V2-FAIL_EXIT] DRY simulated SELL @ {sell_price:.3f} "
-                f"est_pnl={est_pnl:+.2f} state={arb.state}"
-            )
-            try:
-                self.pos_mgr.record_sell(
-                    arb.market_id,
-                    sell_price,
-                    exit_reason=f"arb_v2_{reason}",
-                )
-            except Exception:
-                pass
-            self._save_state()
-            return
-
-        attempts = self.fail_exit_retries + 1
-        sold = False
-        for attempt in range(attempts):
-            try:
-                book = self.ob_manager.get_book(arb.expensive_token_id)
-                bid = book.best_bid if book is not None else None
-            except Exception:
-                bid = None
-            if bid is None or bid <= 0:
-                logger.error(f"[ARB_V2-FAIL_EXIT] attempt={attempt+1} bid unavailable, skip")
-                continue
-
-            adjust = self.fail_exit_price_adjust if attempt == 0 else self.fail_exit_retry_adjust
-            sell_price = max(0.01, bid + adjust)
-
-            logger.info(
-                f"[ARB_V2-FAIL_EXIT] attempt={attempt+1}/{attempts} "
-                f"SELL {arb.expensive_shares:.2f} @ {sell_price:.3f} (bid={bid:.3f})"
-            )
-            try:
-                res = await self.client.place_limit_order(
-                    token_id=arb.expensive_token_id,
-                    side="SELL",
-                    price=sell_price,
-                    size=arb.expensive_shares,
-                    order_type=OrderType.FAK,
-                )
-            except Exception as e:
-                logger.error(f"[ARB_V2-FAIL_EXIT] attempt={attempt+1} exception: {e}")
-                res = None
-
-            if res is not None and res.size_matched > 0:
-                actual_sell_price = float(res.avg_fill_price or sell_price)
-                pnl = (actual_sell_price - arb.expensive_cost) * res.size_matched
-                self._daily_loss += pnl
-                self._record_failure(reason, loss_usdc=pnl)
-                arb.state = "TIMEOUT_EXIT" if reason == "deadline_timeout" else "FAILED"
+        # cancel 任何 pending 挂单（expensive 已成交但 cheap leg 可能还挂着）
+        for oid_attr in ("expensive_order_id", "cheap_order_id"):
+            oid = getattr(arb, oid_attr, None)
+            if oid:
                 try:
-                    self.pos_mgr.record_sell(
-                        arb.market_id,
-                        actual_sell_price,
-                        exit_reason=f"arb_v2_{reason}",
-                        sold_shares=res.size_matched,
-                    )
-                except Exception as e:
-                    logger.error(f"[ARB_V2-FAIL_EXIT] record_sell exception: {e}")
-                logger.info(
-                    f"[ARB_V2-FAIL_EXIT] success SELL {res.size_matched:.2f}/{arb.expensive_shares:.2f} "
-                    f"@ {actual_sell_price:.3f} pnl={pnl:+.2f}"
-                )
-                sold = True
-                break
-            else:
-                logger.warning(f"[ARB_V2-FAIL_EXIT] attempt={attempt+1} no fill")
+                    await self.client.cancel_order(oid)
+                except Exception:
+                    pass
 
-        if not sold:
-            arb.state = "FAILED"
-            self._record_failure(reason)
+        # 标记状态（tick_arb_v2_lifecycle 看到此 state 会从 _active_arbs 移除）
+        arb.state = "TIMEOUT_HOLD"
+
+        # 熔断保护：连续 timeout 也算 failure（防止持续占用资金 + 频繁亏损）
+        self._consecutive_failures += 1
+        logger.info(
+            f"[ARB_V2] failure_count +1 -> {self._consecutive_failures}/"
+            f"{self._max_consecutive_failures} (TIMEOUT_HOLD reason={reason})"
+        )
+        if self._consecutive_failures >= self._max_consecutive_failures:
+            self._circuit_paused_until_ts = _t.time() + self._circuit_pause_min * 60
             logger.error(
-                f"[ARB_V2-FAIL_EXIT] {attempts} retries all failed "
-                f"market={arb.market_id[:20]} -> position ARB_V2_LEG_FAILED awaits settlement "
-                f"({arb.expensive_shares:.0f} shares @ {arb.expensive_cost:.3f})"
+                f"[ARB_V2-CIRCUIT] consecutive {self._consecutive_failures} failures "
+                f"(含 timeout_hold) -> pause {self._circuit_pause_min}min"
             )
 
         self._save_state()
