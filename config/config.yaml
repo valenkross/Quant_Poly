@@ -300,8 +300,8 @@ arbitrage:
 # = SR 70%, EV +$0.131/笔（保守 +$0.10 含滑点）
 # 与旧 arbitrage 段独立：detector + executor 都是新模块，可同时启停
 async_arb_v2:
-  enabled: false              # May06 暂停 — 实战 4 笔全亏 -$5（补腿 FAK 0/4 成交，回测 EV +$0.10 不成立）
-  dry_run: true               # 重启回 dry_run，回测 cheap leg 实战 fill 率后再决定
+  enabled: true               # May06 fail_exit 修复后重启 dry_run 验证（commit 963414d）
+  dry_run: true               # 24h dry_run 看 detector 触发频率 + 模拟 SELL 价 vs hold 假设差距
   market_intervals: [5]       # 仅 5min 市场（15min 回测 EV 较低）
   vol_min: 0.012              # mid std > 0.012（中波动以上）
   exp_cost_range: [0.45, 0.55]  # 双方接近 50/50 不确定
