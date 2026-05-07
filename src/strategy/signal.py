@@ -82,6 +82,13 @@ class SignalAggregator:
         strat = config["strategy"]
         self.base_min_edge = strat["min_edge"]
 
+        # Double Discount 配置（May07 — ridark_eth 77% 胜率策略移植）
+        # 入场：mid ≤ fv × entry_pct 才 BUY；退出：mid ≥ fv × exit_target_pct 即卖
+        _dd = strat.get("double_discount", {})
+        self.dd_enabled = bool(_dd.get("enabled", False))
+        self.dd_entry_pct = float(_dd.get("entry_pct", 0.5))
+        self.dd_exit_target_pct = float(_dd.get("exit_target_pct", 0.9))
+
         # 波动率
         self.vol_fallback = strat.get("vol_fallback", 0.80)
 
@@ -1171,6 +1178,29 @@ class SignalAggregator:
                 direction = "NONE"
                 kelly_size = 0.0
 
+        # ====== Double Discount 入场过滤（May07 — ridark_eth 77% 策略移植）======
+        # 仅在 effective_mid ≤ effective_fv × entry_pct 才入场（50% 安全边际）
+        # 适配双向：UP 用 mid_up/fv_up，DOWN 用 (1-mid_up)/(1-fv_up)
+        # 通过统一 return 路径返回 NONE，避免破坏 Signal 必填字段
+        if action == "BUY" and self.dd_enabled and direction in ("UP", "DOWN"):
+            if direction == "UP":
+                _dd_eff_mid = market_mid_up
+                _dd_eff_fv = fv_up
+            else:  # DOWN
+                _dd_eff_mid = 1.0 - market_mid_up
+                _dd_eff_fv = 1.0 - fv_up
+            _dd_threshold = _dd_eff_fv * self.dd_entry_pct
+            if _dd_eff_mid > _dd_threshold:
+                logger.info(
+                    f"⛔ Double Discount 拒入场: {direction} eff_mid={_dd_eff_mid:.3f} > "
+                    f"eff_fv({_dd_eff_fv:.3f}) × {self.dd_entry_pct} = {_dd_threshold:.3f} "
+                    f"(需要更大 50% 折扣，市场未足够低估) 市场={market.market_id[:20]}"
+                )
+                action = "NONE"
+                direction = "NONE"
+                kelly_size = 0.0
+                strategy = "dd_block"
+
         # 日志
         if action == "BUY":
             logger.info(
@@ -1798,6 +1828,32 @@ class SignalAggregator:
 
             # 地板价检查：低于 floor 不触发 TP
             above_floor = sell_price >= floor_px
+
+            # ── Tier 2.5 (Double Discount TP) — mid ≥ fv × exit_target_pct 即卖 ──
+            # ridark_eth 77% 策略：抓 90% 抵达目标价（动态阈值，比 HR_FULL_TP 静态 +12% 智能）
+            # 仅在 dd_enabled 时启用，优先于 HR_FULL_TP（因为 dd 更精准）
+            # eff_mid = 持仓 token mid（book 即持仓 token book，不需要方向分支）
+            # eff_fv = 持 UP 用 fv_up_now，持 DOWN 用 1 - fv_up_now（与 Tier 4 一致，仅 Lognormal）
+            if (self.dd_enabled and book is not None and book.mid_price is not None
+                    and current_btc and market.start_price > 0
+                    and cooldown_ok and above_floor):
+                _dd_eff_mid_exit = book.mid_price
+                # fv_up_now 在 1781 行的 if 块已计算；此处复用（同条件保证已绑定）
+                _dd_eff_fv_exit = (
+                    fv_up_now if position.direction == "UP" else (1.0 - fv_up_now)
+                )
+                _dd_exit_threshold = _dd_eff_fv_exit * self.dd_exit_target_pct
+                if _dd_eff_mid_exit >= _dd_exit_threshold:
+                    position.tp_last_action_ts = _hr_now
+                    logger.info(
+                        f"🎯 DD_TP_90: {position.direction} eff_mid={_dd_eff_mid_exit:.3f} ≥ "
+                        f"eff_fv({_dd_eff_fv_exit:.3f}) × {self.dd_exit_target_pct} = {_dd_exit_threshold:.3f} "
+                        f"sell@{sell_price:.3f} 市场={market.market_id[:20]}"
+                    )
+                    return self._sell_signal(
+                        market, position, sell_price, vol, time_remaining,
+                        exit_reason="dd_target_hit", edge=0.0, exit_ratio=1.0,
+                    )
 
             # ── Tier 3 (Trailing TP) — 利润达 arm 后从 peak 回撤即出 ──
             trailing_armed = peak_pnl_pct >= self.homerun_trailing_arm_pct

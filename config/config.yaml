@@ -11,6 +11,15 @@ strategy:
   vol_window_min: 60      # 滚动波动率计算窗口（分钟）
   vol_fallback: 0.80      # BTC 年化波动率 fallback
 
+  # === Double Discount 规则（May07 — ridark_eth 77% 胜率策略移植）===
+  # 入场：仅在 effective_mid ≤ effective_fv × pct 才 BUY（50% 安全边际）
+  # 退出：当 effective_mid ≥ effective_fv × pct 即卖（抓 90% 利润）
+  # 适配二元市场：持 UP 用 mid_up/fv_up，持 DOWN 用 (1-mid_up)/(1-fv_up)
+  double_discount:
+    enabled: true
+    entry_pct: 0.5        # mid ≤ fv × 0.5 才入场（仅极端低估时入场）
+    exit_target_pct: 0.9  # mid ≥ fv × 0.9 即退出（抓 90% 抵达目标价）
+
   # 微结构信号模型（v2 — BTC tick 数据驱动）
   microstructure:
     enabled: false  # 关闭：49.6% 胜率低于随机，无 alpha
