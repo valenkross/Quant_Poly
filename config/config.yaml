@@ -278,7 +278,7 @@ entry_gates:
   # 单位：BTC 年化已实现波动率（btc_feed.get_volatility 输出，BTC 历史正常 50-80%）
   vol_regime_enabled: true
   vol_regime_window_min: 30          # 30min 滚动 RV 窗口
-  vol_regime_low: 0.30               # May05 ARB+方向并行：RV≤0.30 时方向暂停（横盘期），RV>0.30 时允许方向入场（趋势期保留 alpha 机会）。ARB 不受此影响
+  vol_regime_low: 0.20               # May07 fail-fast 实验：0.30 → 0.20（过去 3 天 rv 上限仅 0.30，方向交易完全停摆 41h+）。已有 daily_loss_limit=$5 + max_daily_losses=8 + circuit_breaker 三层熔断保护。5 笔后看 WR：≥50% 维持，<30% 立即恢复 0.30。
   vol_regime_high: 1.20              # RV ≥ 120% → HIGH（高波动 — 当前仅日志）
   vol_regime_extreme: 2.00           # RV ≥ 200% → EXTREME（极端 — 当前仅日志）
   vol_regime_pause_on_low: true      # LOW 档暂停新入场（仅持仓管理）
