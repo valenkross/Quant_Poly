@@ -1,0 +1,21 @@
+{
+  "lookback": 120,
+  "sample_at_s": 90,
+  "input_size": 8,
+  "hidden_size": 48,
+  "num_layers": 2,
+  "features": [
+    "log_ret_1",
+    "log_ret_5",
+    "log_ret_20",
+    "mid_diff_1",
+    "vol_ratio",
+    "spread_z",
+    "obi_a",
+    "cross_log_ret"
+  ],
+  "val_auc": 0.7045802887185884,
+  "test_auc": 0.6131400842804239,
+  "test_acc": 0.5802816901408451,
+  "baseline_test_auc": 0.5407
+}
