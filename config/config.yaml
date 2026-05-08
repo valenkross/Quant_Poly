@@ -238,6 +238,17 @@ risk:
   max_drawdown_pct: 0.20     # DrawdownController: 余额从峰值回撤超过此比例时熔断（20%）
   drawdown_controller_enabled: false  # DrawdownController 开关（暂时关闭，积累数据后再启用）
 
+  # ====== P1.2 Sharpe Ratio Pause（May08 — Dipper_pol Information Theory）======
+  # 监控最近窗口 SR；低于阈值时暂停新入场（持仓管理不受影响）
+  # SR per-trade = mean(log_return) / std(log_return)
+  #   > 1.0 显著 edge / 0.5-1 边缘 / < 0.5 噪声主导（应暂停） / < 0 系统亏
+  sharpe_pause:
+    enabled: true
+    recent_hours: 24.0          # SR 计算窗口（小时）
+    pause_threshold: 0.3        # 阈值：低于此值暂停新入场（保守 0.3 起步，0.5 后续紧）
+    min_trades: 10              # 至少 N 笔才生效（防小样本噪声）
+    cache_ttl_s: 30.0           # SR 缓存有效期（秒）
+
   # ====== P0 风控加固（2026-05-03，借鉴 Homerun 但用 bid 不是 mid）======
   # 复盘：130 笔实盘平均 LOSS=-41.8%，最大 LOSS=-97.1%，数学期望负
   # 三道独立硬底，先于其他止损（chainlink/btc_reversal）触发

@@ -205,6 +205,26 @@ def build_stats_panel(
     win_style = "bold green" if win_rate >= 0.5 else "bold red"
     stats.append(f"{win_rate:.0%} ({trades}笔)", style=win_style)
 
+    # P1.2 Sharpe Ratio（May08 — Dipper_pol Information Theory）
+    try:
+        sr_stats = pos_mgr.sharpe_stats(recent_hours=24.0)
+        if sr_stats["n_recent"] >= 2:
+            sr_24h = sr_stats["recent_sr"]
+            n24 = sr_stats["n_recent"]
+            sr_color = (
+                "bold green" if sr_24h >= 1.0
+                else "yellow" if sr_24h >= 0.5
+                else "bold red"
+            )
+            stats.append("  SR24h: ", style="dim")
+            stats.append(f"{sr_24h:+.2f}({n24})", style=sr_color)
+        if sr_stats["n_total"] >= 2 and sr_stats["n_total"] != sr_stats["n_recent"]:
+            sr_all = sr_stats["session_sr"]
+            stats.append(" SR全部: ", style="dim")
+            stats.append(f"{sr_all:+.2f}({sr_stats['n_total']})", style="dim white")
+    except Exception:
+        pass
+
     # 行2：网络状态
     if net_mon is not None:
         stats.append("\n")

@@ -629,6 +629,94 @@ class PositionManager:
     def recent_trades(self, n: int = 5) -> list[TradeRecord]:
         return self._trade_history[-n:]
 
+    def sharpe_stats(self, recent_hours: float = 24.0) -> dict:
+        """计算 Sharpe Ratio（May08 P1.2 — Dipper_pol Information Theory）。
+
+        每笔完成交易（SELL/SETTLE）的 log return:
+            r = ln(1 + pnl / cost)
+        其中 cost = BUY 时的 amount_usdc。无对应 BUY 时跳过。
+
+        Returns dict with:
+            - session_sr: 全部交易 SR（mean/std，单位 per-trade）
+            - recent_sr: 最近 recent_hours 小时 SR
+            - n_total / n_recent: 交易笔数
+            - mean_r / std_r / mean_r_recent / std_r_recent
+            - last_pnl_24h: 最近 24h 累计 P&L (USDC)
+
+        SR per-trade 含义:
+            > 1.0  edge 显著大于单笔波动
+            0.5-1  边缘可接受
+            < 0.5  应暂停（噪声主导）
+            < 0    系统亏损
+        """
+        import math
+        from datetime import datetime as _dt, timezone as _tz, timedelta as _td
+
+        # 配对 BUY → SELL/SETTLE 计算 log return
+        buys: dict[str, TradeRecord] = {}
+        # (timestamp_dt, log_return, pnl) 列表
+        returns: list[tuple] = []
+        for rec in self._trade_history:
+            if rec.action == "BUY":
+                buys[rec.market_id] = rec
+            elif rec.action in ("SELL", "SETTLE"):
+                buy_rec = buys.pop(rec.market_id, None)
+                if buy_rec is None or buy_rec.amount_usdc <= 0:
+                    continue
+                cost = buy_rec.amount_usdc
+                ratio = 1.0 + (rec.pnl / cost)
+                if ratio <= 0:  # > 100% 损失（不应发生于多头）
+                    ratio = 0.01
+                r = math.log(ratio)
+                # 解析 timestamp（ISO 格式）
+                try:
+                    ts_dt = _dt.fromisoformat(rec.timestamp.replace("Z", "+00:00"))
+                    if ts_dt.tzinfo is None:
+                        ts_dt = ts_dt.replace(tzinfo=_tz.utc)
+                except Exception:
+                    ts_dt = _dt.now(_tz.utc)
+                returns.append((ts_dt, r, rec.pnl))
+
+        def _sr(rs: list[float]) -> float:
+            n = len(rs)
+            if n < 2:
+                return 0.0
+            mu = sum(rs) / n
+            var = sum((x - mu) ** 2 for x in rs) / (n - 1)
+            sd = math.sqrt(var)
+            if sd < 1e-9:
+                return 0.0
+            return mu / sd
+
+        all_r = [r for _, r, _ in returns]
+        n_total = len(all_r)
+        mean_r = sum(all_r) / n_total if n_total else 0.0
+        std_r = (sum((x - mean_r) ** 2 for x in all_r) / max(n_total - 1, 1)) ** 0.5 if n_total > 1 else 0.0
+        session_sr = _sr(all_r)
+
+        # 最近窗口
+        cutoff = _dt.now(_tz.utc) - _td(hours=recent_hours)
+        recent = [(ts, r, p) for ts, r, p in returns if ts >= cutoff]
+        recent_r = [r for _, r, _ in recent]
+        n_recent = len(recent_r)
+        mean_r_recent = sum(recent_r) / n_recent if n_recent else 0.0
+        std_r_recent = (sum((x - mean_r_recent) ** 2 for x in recent_r) / max(n_recent - 1, 1)) ** 0.5 if n_recent > 1 else 0.0
+        recent_sr = _sr(recent_r)
+        last_pnl_recent = sum(p for _, _, p in recent)
+
+        return {
+            "session_sr": session_sr,
+            "recent_sr": recent_sr,
+            "n_total": n_total,
+            "n_recent": n_recent,
+            "mean_r": mean_r,
+            "std_r": std_r,
+            "mean_r_recent": mean_r_recent,
+            "std_r_recent": std_r_recent,
+            "last_pnl_24h": last_pnl_recent,
+            "recent_hours": recent_hours,
+        }
+
     def completed_trades(self, n: int = 8) -> list[CompletedTrade]:
         """
         将 BUY + SELL/SETTLE 配对为完整交易记录。

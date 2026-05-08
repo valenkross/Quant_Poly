@@ -79,6 +79,15 @@ class RiskManager:
         self._peak_balance: Optional[float] = None
         self._drawdown_killed = False
 
+        # P1.2 Sharpe Ratio Pause（May08 — Dipper_pol Information Theory）
+        sr_cfg = risk_cfg.get("sharpe_pause", {})
+        self.sr_pause_enabled = bool(sr_cfg.get("enabled", False))
+        self.sr_recent_hours = float(sr_cfg.get("recent_hours", 24.0))
+        self.sr_pause_threshold = float(sr_cfg.get("pause_threshold", 0.5))
+        self.sr_min_trades = int(sr_cfg.get("min_trades", 10))
+        self.sr_cache_ttl_s = float(sr_cfg.get("cache_ttl_s", 30.0))
+        self._sr_cache: tuple = (0.0, None)  # (cached_at, stats_dict)
+
     # ------------------------------------------------------------------
     # S8: VPIN 计算与杀生开关
     # ------------------------------------------------------------------
@@ -192,6 +201,21 @@ class RiskManager:
     def is_drawdown_killed(self) -> bool:
         return self._drawdown_killed
 
+    def _cached_sharpe_stats(self) -> Optional[dict]:
+        """缓存 sharpe_stats 调用（cache_ttl_s 内复用）— 防 100Hz 调用过载。"""
+        import time as _t
+        now = _t.time()
+        cached_at, cached = self._sr_cache
+        if cached is not None and (now - cached_at) < self.sr_cache_ttl_s:
+            return cached
+        try:
+            stats = self.pos_mgr.sharpe_stats(recent_hours=self.sr_recent_hours)
+            self._sr_cache = (now, stats)
+            return stats
+        except Exception as _e:
+            logger.debug(f"sharpe_stats 计算失败: {_e}")
+            return None
+
     # ------------------------------------------------------------------
     # 原有风控
     # ------------------------------------------------------------------
@@ -246,6 +270,18 @@ class RiskManager:
         if self.drawdown_enabled and self._drawdown_killed:
             dd = (self._peak_balance - self._get_balance()) / self._peak_balance if self._peak_balance and self._get_balance else 0
             return False, 0.0, f"最大回撤熔断: 回撤={dd:.1%} >= {self.max_drawdown_pct:.1%}，暂停交易"
+
+        # P1.2 Sharpe Ratio Pause: 信息论指标低于阈值时暂停新入场
+        if self.sr_pause_enabled:
+            sr_stats = self._cached_sharpe_stats()
+            if sr_stats and sr_stats["n_recent"] >= self.sr_min_trades:
+                if sr_stats["recent_sr"] < self.sr_pause_threshold:
+                    return False, 0.0, (
+                        f"Sharpe 暂停: SR{self.sr_recent_hours:.0f}h="
+                        f"{sr_stats['recent_sr']:.2f} < {self.sr_pause_threshold:.2f} "
+                        f"(n={sr_stats['n_recent']}, μ={sr_stats['mean_r_recent']:.4f}, "
+                        f"σ={sr_stats['std_r_recent']:.4f})"
+                    )
 
         # Layer 3: USDC 余额硬限制 — 最后防线
         if self._get_balance is not None:
