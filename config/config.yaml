@@ -17,7 +17,7 @@ strategy:
   # 适配二元市场：持 UP 用 mid_up/fv_up，持 DOWN 用 (1-mid_up)/(1-fv_up)
   double_discount:
     enabled: true
-    entry_pct: 0.5        # mid ≤ fv × 0.5 才入场（仅极端低估时入场）
+    entry_pct: 0.7        # May08 0.5→0.7：实战 411 次拦截 11h 0 交易，0.5 在我们短周期 fv≤0.85 市场几乎全拦；0.7 提供 30% 安全边际仍远严于 min_edge=0.08
     exit_target_pct: 0.9  # mid ≥ fv × 0.9 即退出（抓 90% 抵达目标价）
 
   # 微结构信号模型（v2 — BTC tick 数据驱动）
