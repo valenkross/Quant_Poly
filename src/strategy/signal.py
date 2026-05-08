@@ -84,6 +84,17 @@ def kl_divergence_binary(p_mine: float, p_market: float) -> float:
             + q_mine * math.log2(q_mine / q_market))
 
 
+def entropy_binary(p: float) -> float:
+    """Shannon entropy (bits) for binary outcome.
+    May08 P1.1 — Dipper_pol entropy collapse insider detector。
+    p ≈ 0.5 → H ≈ 1 bit（最大不确定性）
+    p ≈ 0/1 → H ≈ 0 bits（确定结果）
+    dH/dt > 3σ 急降 = 信息量瞬间塌缩 = 知情交易者建仓"""
+    p = max(0.01, min(0.99, p))
+    q = 1.0 - p
+    return -(p * math.log2(p) + q * math.log2(q))
+
+
 class SignalAggregator:
     """
     结构性剥削信号引擎 v3。
@@ -104,6 +115,20 @@ class SignalAggregator:
         _kl = strat.get("kl_edge", {})
         self.kl_edge_enabled = bool(_kl.get("enabled", False))
         self.kl_edge_min_bits = float(_kl.get("min_bits", 0.05))
+
+        # Entropy Collapse Insider Alert 配置（May08 P1.1 — Dipper_pol）
+        # 监控持仓 market H(p) 时间序列；dH/dt > k·σ 触发 insider 报警
+        # 方向不利 → 强退（防 #2153676 类 informed flow 损失）
+        _ec = strat.get("entropy_collapse", {})
+        self.ec_enabled = bool(_ec.get("enabled", False))
+        self.ec_sample_interval_s = float(_ec.get("sample_interval_s", 5.0))
+        self.ec_baseline_window = int(_ec.get("baseline_window", 24))   # 24 × 5s = 2min
+        self.ec_k_sigma = float(_ec.get("k_sigma", 3.0))
+        self.ec_min_dH_abs = float(_ec.get("min_dH_abs", 0.02))         # 噪声门槛
+        self.ec_unfavorable_exit = bool(_ec.get("unfavorable_exit", True))
+        # 状态：{market_id: deque[(ts, H), ...]}
+        self._entropy_hist: dict = {}
+        self._entropy_last_alert_ts: dict = {}  # 防同 market 多次告警
 
         # Double Discount 配置（May07 — ridark_eth 77% 胜率策略移植）
         # 入场：mid ≤ fv × entry_pct 才 BUY；退出：mid ≥ fv × exit_target_pct 即卖
@@ -546,6 +571,57 @@ class SignalAggregator:
             logger.debug(f"FV 融合: {parts} → fused={fused:.3f}")
 
         return max(self.fv_min, min(self.fv_max, fused))
+
+    # ------------------------------------------------------------------
+    # Entropy Collapse Insider Detector（May08 P1.1）
+    # ------------------------------------------------------------------
+    def _check_entropy_collapse(self, market_id: str, mid: float, now_ts: float) -> tuple:
+        """记录 mid 的 entropy 时间序列，检测 dH 是否超过 k·σ。
+
+        Returns: (alert: bool, dH: float, sigma: float, collapse_dir: str)
+          collapse_dir: "UP"（mid 朝 1 → entropy ↓）/ "DOWN"（mid 朝 0 → entropy ↓）/ ""
+
+        逻辑：
+          - 仅当距上次采样 ≥ sample_interval_s 才记录新点
+          - 历史样本满 baseline_window 后才能 alert（避免冷启动）
+          - dH = H_now - H_prev（一阶差分）
+          - σ = 历史 dH 滚动 std
+          - alert if |dH| > k·σ AND |dH| > min_dH_abs
+        """
+        if not self.ec_enabled:
+            return (False, 0.0, 0.0, "")
+        H = entropy_binary(mid)
+        hist = self._entropy_hist.get(market_id)
+        if hist is None:
+            hist = deque(maxlen=self.ec_baseline_window + 5)
+            self._entropy_hist[market_id] = hist
+        # 节流：只在间隔 ≥ sample_interval_s 才采样
+        if hist and (now_ts - hist[-1][0]) < self.ec_sample_interval_s:
+            return (False, 0.0, 0.0, "")
+        prev_H = hist[-1][1] if hist else None
+        hist.append((now_ts, H))
+        if prev_H is None or len(hist) < self.ec_baseline_window:
+            return (False, 0.0, 0.0, "")
+        # 计算 dH 和 sigma
+        dH = H - prev_H
+        diffs = [hist[i][1] - hist[i - 1][1] for i in range(1, len(hist))]
+        n = len(diffs)
+        mean_d = sum(diffs) / n
+        var = sum((d - mean_d) ** 2 for d in diffs) / max(n - 1, 1)
+        sigma = var ** 0.5
+        if sigma < 1e-6:
+            return (False, dH, sigma, "")
+        # 触发阈值：|dH| > k·σ 且 |dH| > min_dH_abs（防 0.5±ε 的微噪音）
+        is_alert = (abs(dH) > self.ec_k_sigma * sigma) and (abs(dH) > self.ec_min_dH_abs)
+        if not is_alert:
+            return (False, dH, sigma, "")
+        # entropy 正在下降 (dH < 0) 时方向 = mid - 0.5 的符号
+        # entropy 上升 (dH > 0) 罕见但也记录（市场重新进入 0.5 附近 = 不确定性增加）
+        if dH < 0:  # 塌缩
+            collapse_dir = "UP" if mid > 0.5 else "DOWN"
+        else:       # 反向（不确定增加）— 不算 insider 信号
+            return (False, dH, sigma, "")
+        return (is_alert, dH, sigma, collapse_dir)
 
     # ------------------------------------------------------------------
     # Kelly 仓位计算
@@ -1401,6 +1477,38 @@ class SignalAggregator:
                 )
         except Exception as _e_diag:
             logger.debug(f"POS-DIAG 异常: {_e_diag}")
+
+        # ====== 0.0z: Entropy Collapse Insider Alert（May08 P1.1）======
+        # 监控本市场 H(mid) 时间序列；dH/dt > k·σ 且方向与持仓不利 → 强退
+        # 防 #2153676 类 informed flow（GTC mid_drift 截到的反向损失）
+        if self.ec_enabled and book is not None and book.mid_price:
+            try:
+                _ec_now = _t_mod.time()
+                _ec_alert, _dH, _sigma, _coll_dir = self._check_entropy_collapse(
+                    market.market_id, book.mid_price, _ec_now
+                )
+                if _ec_alert:
+                    _last_alert = self._entropy_last_alert_ts.get(market.market_id, 0.0)
+                    # 同 market 30s 内不重复 alert
+                    if _ec_now - _last_alert >= 30:
+                        self._entropy_last_alert_ts[market.market_id] = _ec_now
+                        _unfavorable = (
+                            (position.direction == "UP" and _coll_dir == "DOWN")
+                            or (position.direction == "DOWN" and _coll_dir == "UP")
+                        )
+                        logger.warning(
+                            f"[ENTROPY_COLLAPSE] {position.direction} 市场={market.market_id[:20]} "
+                            f"mid={book.mid_price:.3f} dH={_dH:+.4f} σ={_sigma:.4f} "
+                            f"k={abs(_dH) / max(_sigma, 1e-6):.1f}σ collapse→{_coll_dir} "
+                            f"{'UNFAVORABLE 强退' if _unfavorable else 'FAVORABLE 继续持仓'}"
+                        )
+                        if _unfavorable and self.ec_unfavorable_exit and sell_price > 0:
+                            return self._sell_signal(
+                                market, position, sell_price, vol, time_remaining,
+                                exit_reason="entropy_collapse", edge=0.0,
+                            )
+            except Exception as _ec_err:
+                logger.debug(f"Entropy collapse check 异常: {_ec_err}")
 
         # ====== 0.0a: SPIKE + MEDIUM protection (3 层 SL 覆盖盲区) ======
         # 2026-05-04 v4 增加 medium-window SL（30s/15%），覆盖 5-30s 慢崩盲区

@@ -28,6 +28,18 @@ strategy:
     enabled: true
     min_bits: 0.05        # KL bits 阈值（文章推荐 0.10，先 0.05 保守起步）
 
+  # === Entropy Collapse Insider Alert（May08 P1.1 — Dipper_pol）===
+  # 持仓 market 的 H(mid) 时间序列；dH/dt > k·σ 触发 insider 报警
+  # 方向不利 → 强退（防 #2153676 类 informed flow 损失）
+  # 文章用 5min 间隔，我们用 5s（更短 react time 适合 5min 市场）
+  entropy_collapse:
+    enabled: true
+    sample_interval_s: 5     # 每 5s 采样一次 H(mid)
+    baseline_window: 24      # 24 × 5s = 2min 滚动 σ 基线
+    k_sigma: 3.0             # 3-sigma 阈值（文章推荐）
+    min_dH_abs: 0.02         # 噪声门槛（|dH| < 0.02 bits 视为无信息）
+    unfavorable_exit: true   # 方向不利时强退（false = 仅日志）
+
   # 微结构信号模型（v2 — BTC tick 数据驱动）
   microstructure:
     enabled: false  # 关闭：49.6% 胜率低于随机，无 alpha
