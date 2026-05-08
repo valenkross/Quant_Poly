@@ -69,6 +69,21 @@ class Signal:
     ask_dn: float = 0.0              # DOWN token 实时 ask 价（用于 GTC 定价）
 
 
+def kl_divergence_binary(p_mine: float, p_market: float) -> float:
+    """KL divergence (bits) for binary outcome.
+    May08 移植自 Dipper_pol Information Theory 文章。
+    p_mine: 我方概率估计（fv_up 或 fv_dn）
+    p_market: 市场价格（mid_up 或 mid_dn）
+    Returns: bits of edge（信息量），跨价格区间一致的 edge 度量
+    阈值参考：< 0.05 弱 edge / 0.10-0.20 真 edge / > 0.30 数学错"""
+    p_mine = max(0.01, min(0.99, p_mine))
+    p_market = max(0.01, min(0.99, p_market))
+    q_mine = 1.0 - p_mine
+    q_market = 1.0 - p_market
+    return (p_mine * math.log2(p_mine / p_market)
+            + q_mine * math.log2(q_mine / q_market))
+
+
 class SignalAggregator:
     """
     结构性剥削信号引擎 v3。
@@ -81,6 +96,14 @@ class SignalAggregator:
         self.config = config
         strat = config["strategy"]
         self.base_min_edge = strat["min_edge"]
+
+        # D_KL edge 配置（May08 — Dipper_pol Information Theory 移植）
+        # 用 KL-divergence (bits) 替代百分比 edge 作为主过滤
+        # 跨价格区间一致：mid≈0.5 时严格，mid≈0/1 时合理放宽
+        # 文章推荐 0.10 bits（pro zone），先 0.05 保守起步
+        _kl = strat.get("kl_edge", {})
+        self.kl_edge_enabled = bool(_kl.get("enabled", False))
+        self.kl_edge_min_bits = float(_kl.get("min_bits", 0.05))
 
         # Double Discount 配置（May07 — ridark_eth 77% 胜率策略移植）
         # 入场：mid ≤ fv × entry_pct 才 BUY；退出：mid ≥ fv × exit_target_pct 即卖
@@ -925,6 +948,18 @@ class SignalAggregator:
                 f"disp={btc_displacement_pct:.4f}% start=${start_price:,.2f} "
                 f"BTC=${current_price:,.2f}({'CL' if current_price != exchange_price else 'EX'}) vol={vol}"
             )
+
+        # D_KL bits 主过滤（May08 — Dipper_pol Information Theory）
+        # 跨价格区间一致的 edge 度量；优先于百分比 abs_edge
+        if self.kl_edge_enabled:
+            _kl_bits = kl_divergence_binary(fv_up, market_mid_up)
+            if _kl_bits < self.kl_edge_min_bits:
+                logger.info(
+                    f"[D_KL] Edge 不足: {_kl_bits:.4f} bits < {self.kl_edge_min_bits} "
+                    f"(fv_up={fv_up:.3f} mid={market_mid_up:.3f}) 市场={market.market_id[:16]}"
+                )
+                direction = "NONE"
+                action = "NONE"
 
         if abs_edge < effective_min_edge:
             direction = "NONE"
