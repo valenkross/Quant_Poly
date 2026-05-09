@@ -1,0 +1,27 @@
+{
+  "lookback": 120,
+  "sample_at_s": 90,
+  "input_size": 8,
+  "hidden_size": 48,
+  "num_layers": 2,
+  "features": [
+    "log_ret_1",
+    "log_ret_5",
+    "log_ret_20",
+    "mid_diff_1",
+    "vol_ratio",
+    "spread_z",
+    "obi_a",
+    "cross_log_ret"
+  ],
+  "val_auc": 0.6345613587025922,
+  "test_auc": 0.7259839777081156,
+  "test_acc": 0.6843657817109144,
+  "test_brier": 0.21283544600009918,
+  "train_size": 653,
+  "val_size": 355,
+  "test_size": 339,
+  "split": "walk-forward: May05+06 train / May07 val / May08 test",
+  "baseline_v2_test_auc": 0.6131,
+  "baseline_v2_may08_walkforward_auc": 0.6971
+}
