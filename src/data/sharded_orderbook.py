@@ -52,6 +52,13 @@ class ShardedOrderbookManager:
         # 把 rest_prefilter 开关传递到每个 shard
         for s in self.shards:
             s.rest_prefilter_enabled = rest_prefilter
+        # May09 OB stale 修复：主动清理已结算市场 token，防 WS 被无效 token 周期性毒化
+        # token_id → unix expiry timestamp（市场 resolution time）
+        self._token_expiry: dict[str, float] = {}
+        self._cleanup_task: Optional[asyncio.Task] = None
+        self._cleanup_interval_s = 2.0
+        self._cleanup_grace_s = 5.0  # 过期后等 5s 再移除（防边界市场误清）
+        self._cleanup_total = 0      # 累计主动清理 token 数（监控用）
         logger.info(
             f"ShardedOrderbookManager 初始化: {num_shards} 个分片, "
             f"rest_prefilter={'on' if rest_prefilter else 'off'}"
@@ -79,14 +86,88 @@ class ShardedOrderbookManager:
     # ------------------------------------------------------------------
     async def start(self) -> None:
         await asyncio.gather(*[s.start() for s in self.shards])
-        logger.info(f"分片订单簿启动完成: {self.num_shards} 条独立 WS 连接")
+        # May09: 启动 expiry cleanup 后台任务
+        self._cleanup_task = asyncio.create_task(self._expiry_cleanup_loop())
+        logger.info(f"分片订单簿启动完成: {self.num_shards} 条独立 WS 连接 + expiry cleanup")
 
     async def stop(self) -> None:
+        if self._cleanup_task and not self._cleanup_task.done():
+            self._cleanup_task.cancel()
+            try:
+                await self._cleanup_task
+            except (asyncio.CancelledError, Exception):
+                pass
         await asyncio.gather(
             *[s.stop() for s in self.shards],
             return_exceptions=True,
         )
         logger.info("分片订单簿已停止")
+
+    # ------------------------------------------------------------------
+    # May09 主动 expiry 清理（防 WS 被无效 token 毒化）
+    # ------------------------------------------------------------------
+    def register_token_expiry(self, token_id: str, expiry_ts: float) -> None:
+        """登记 token 的市场 resolution timestamp。
+        过期后 cleanup loop 会主动移除该 token 出 _subscribed，
+        防下次 WS 重连再带上它（导致 INVALID OPERATION 反复重连）。"""
+        # 仅更新到更晚的 expiry（防止覆盖：同 token 可能被多个 market 引用，理论上不应发生）
+        prev = self._token_expiry.get(token_id)
+        if prev is None or expiry_ts > prev:
+            self._token_expiry[token_id] = expiry_ts
+
+    def _all_subscribed_tokens(self) -> set[str]:
+        """返回所有分片已订阅 token 的并集（含 _subscribed 与 _ws_subscribed）。"""
+        s: set[str] = set()
+        for shard in self.shards:
+            s |= shard._subscribed
+            s |= shard._ws_subscribed
+        return s
+
+    async def _expiry_cleanup_loop(self) -> None:
+        """每 2s 检查 _subscribed 中是否有已过期市场的 token，主动移除。
+
+        逻辑：
+          - 已知 expiry 且 expiry + grace < now → 移除
+          - 未登记 expiry 的 token 不动（让原 cleanup_stale 在 scan_loop 里处理）
+        """
+        import time as _t
+        while True:
+            try:
+                now = _t.time()
+                cutoff = now - self._cleanup_grace_s
+                # 找出已过期 token（仅看已登记 expiry 的）
+                expired = {
+                    tid for tid, ts in self._token_expiry.items()
+                    if ts < cutoff
+                }
+                if expired:
+                    # 与当前订阅集合取交集（只清还在订阅的）
+                    subscribed = self._all_subscribed_tokens()
+                    to_remove = expired & subscribed
+                    if to_remove:
+                        # cleanup_stale: 保留所有"非过期"的订阅 token
+                        active = subscribed - to_remove
+                        self.cleanup_stale(active)
+                        self._cleanup_total += len(to_remove)
+                        logger.info(
+                            f"[OB_EXPIRY] 主动清理 {len(to_remove)} 个过期 token "
+                            f"(累计 {self._cleanup_total}, 当前订阅 {len(subscribed) - len(to_remove)})"
+                        )
+                # GC：超过 10min 的 expiry 记录删掉（节省内存）
+                gc_cutoff = now - 600
+                if len(self._token_expiry) > 200:
+                    self._token_expiry = {
+                        tid: ts for tid, ts in self._token_expiry.items()
+                        if ts > gc_cutoff
+                    }
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.warning(f"[OB_EXPIRY] cleanup loop 异常: {e}")
+            try:
+                await asyncio.sleep(self._cleanup_interval_s)
+            except asyncio.CancelledError:
+                raise
 
     # ------------------------------------------------------------------
     # 公开 API（与 OrderbookManager 一致）

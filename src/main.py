@@ -456,6 +456,22 @@ class TradingEngine:
                     await self.ob_manager.subscribe(all_token_ids)
                 self.ob_manager.cleanup_stale(set(all_active_ids))
 
+                # May09 OB stale 修复：登记每个 token 的 market resolution time，
+                # 让 ShardedOrderbookManager._expiry_cleanup_loop 在过期后主动移除，
+                # 防 Polymarket WS 因订阅已结算 token 反复发 INVALID OPERATION 毒化连接
+                if hasattr(self.ob_manager, "register_token_expiry"):
+                    import time as _t_exp
+                    _now_exp = _t_exp.time()
+                    for m in eligible:
+                        _exp_ts = _now_exp + max(m.seconds_remaining, 0.0)
+                        self.ob_manager.register_token_expiry(m.token_id_up, _exp_ts)
+                        self.ob_manager.register_token_expiry(m.token_id_down, _exp_ts)
+                    if early_window:
+                        for m in early_window:
+                            _exp_ts = _now_exp + max(m.seconds_remaining, 0.0)
+                            self.ob_manager.register_token_expiry(m.token_id_up, _exp_ts)
+                            self.ob_manager.register_token_expiry(m.token_id_down, _exp_ts)
+
                 # ====== 自动结算检测 ======
                 # 方式1：上一轮存在、本轮消失的市场 → 已结算
                 current_ids = {m.market_id for m in markets}
