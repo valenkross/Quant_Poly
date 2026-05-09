@@ -28,6 +28,19 @@ strategy:
     enabled: true
     min_bits: 0.05        # KL bits 阈值（文章推荐 0.10，先 0.05 保守起步）
 
+  # === OB Health Gate（May09 调参 — 诊断后放宽）===
+  # 4.5h 实战：85.5% 信号 conf=0.00 来自 OB_HEALTH 把 conf 强制设为 0
+  # stale 7,955 次 UP_stale + 2,838 次 DOWN_stale 占绝大多数
+  # 5s 阈值在 BTC 静止期过严（token 7-10s 无更新被误判不健康）
+  # 放宽到 15s 容忍正常静止期，预期 OB_HEALTH 拦截 -50%+
+  ob_health:
+    enabled: true
+    window_s: 30.0           # 30s 滚动窗口
+    stale_threshold_s: 15.0  # May09: 5.0 → 15.0（诊断后放宽）
+    extreme_imbalance: 0.02  # 0.02/0.98 极端深度枯竭判定
+    degrade_multiplier: 0.5  # 1-2 次 → conf×0.5
+    block_event_count: 3     # ≥3 次 → conf×0（拦截）
+
   # === Entropy Collapse Insider Alert（May08 P1.1 — Dipper_pol）===
   # 持仓 market 的 H(mid) 时间序列；dH/dt > k·σ 触发 insider 报警
   # 方向不利 → 强退（防 #2153676 类 informed flow 损失）
@@ -321,7 +334,7 @@ entry_gates:
   vol_regime_low: 0.20               # May07 fail-fast 实验：0.30 → 0.20（过去 3 天 rv 上限仅 0.30，方向交易完全停摆 41h+）。已有 daily_loss_limit=$5 + max_daily_losses=8 + circuit_breaker 三层熔断保护。5 笔后看 WR：≥50% 维持，<30% 立即恢复 0.30。
   vol_regime_high: 1.20              # RV ≥ 120% → HIGH（高波动 — 当前仅日志）
   vol_regime_extreme: 2.00           # RV ≥ 200% → EXTREME（极端 — 当前仅日志）
-  vol_regime_pause_on_low: true      # LOW 档暂停新入场（仅持仓管理）
+  vol_regime_pause_on_low: false     # May09: true → false（诊断后关闭）— 4.5h 拦 1,073 次，BTC 60min vol=0.20 边界值频繁触发；改仅日志
 
 arbitrage:
   enabled: false             # May05 11:51 UTC 暂停 — #2154087 灾难案例（系统-$5.75 vs 实际+$4.32 差$10）实证 ARB 模块 3 bug 未修：守卫A 漏拦/record合并/结算漏算 DOWN
