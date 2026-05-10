@@ -259,7 +259,7 @@ risk:
     enabled: true
     recent_hours: 24.0          # SR 计算窗口（小时）
     pause_threshold: 0.3        # 阈值：低于此值暂停新入场（保守 0.3 起步，0.5 后续紧）
-    min_trades: 10              # 至少 N 笔才生效（防小样本噪声）
+    min_trades: 30              # May10: 10→30，13 笔 SR=0.05 触发死锁，提高样本要求防小样本误暂停
     cache_ttl_s: 30.0           # SR 缓存有效期（秒）
 
   # ====== P0 风控加固（2026-05-03，借鉴 Homerun 但用 bid 不是 mid）======
