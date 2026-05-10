@@ -129,6 +129,8 @@ class SignalAggregator:
         # 状态：{market_id: deque[(ts, H), ...]}
         self._entropy_hist: dict = {}
         self._entropy_last_alert_ts: dict = {}  # 防同 market 多次告警
+        self._entropy_last_alert_dir: dict = {}  # May10 修复：存最近告警方向，供入场过滤
+        self._entropy_block_window_s: float = 30.0  # 告警 30s 内拦截入场
 
         # Double Discount 配置（May07 — ridark_eth 77% 胜率策略移植）
         # 入场：mid ≤ fv × entry_pct 才 BUY；退出：mid ≥ fv × exit_target_pct 即卖
@@ -621,6 +623,9 @@ class SignalAggregator:
             collapse_dir = "UP" if mid > 0.5 else "DOWN"
         else:       # 反向（不确定增加）— 不算 insider 信号
             return (False, dH, sigma, "")
+        # May10 修复：记录最近告警方向（供入场过滤使用，否则节流期间会丢）
+        self._entropy_last_alert_ts[market_id] = now_ts
+        self._entropy_last_alert_dir[market_id] = collapse_dir
         return (is_alert, dH, sigma, collapse_dir)
 
     # ------------------------------------------------------------------
@@ -839,6 +844,12 @@ class SignalAggregator:
         else:
             logger.debug(f"订单簿完全为空，跳过信号: 市场={market.market_id[:20]}")
             return None
+
+        # May10 修复：市场层面采样 entropy（不只是持仓时），让入场前已有 baseline
+        # 修复 May10 -$4.92 屠杀：7/9 笔 5-30s 内被 informed flow spike 击穿，
+        # 因 entropy 仅在 compute_exit 采样，入场时 0 历史无法预警
+        if self.ec_enabled:
+            self._check_entropy_collapse(market.market_id, market_mid_up, _t_mod.time())
 
         # ask 价格 = 实际买入成本（mid 只是参考，不是执行价）
         # DOWN token 订阅失败时 last_update=0 或数据超过 20s 未更新 → 使用补集 fallback
@@ -1059,6 +1070,28 @@ class SignalAggregator:
         else:
             direction = "UP" if combined_edge > 0 else "DOWN"
             action = "BUY"
+
+        # ====== Entropy Collapse 入场过滤（May10 修复 -$4.92 屠杀）======
+        # 最近 30s 内若有 entropy collapse 告警且方向与入场相反 → 拦截
+        # 防 informed flow / news event 把我们当反指
+        if action == "BUY" and self.ec_enabled:
+            _last_alert_at = self._entropy_last_alert_ts.get(market.market_id, 0.0)
+            _last_alert_dir = self._entropy_last_alert_dir.get(market.market_id, "")
+            _now_ts = _t_mod.time()
+            if (_now_ts - _last_alert_at < self._entropy_block_window_s) and _last_alert_dir:
+                _unfavorable = (
+                    (direction == "UP" and _last_alert_dir == "DOWN")
+                    or (direction == "DOWN" and _last_alert_dir == "UP")
+                )
+                if _unfavorable:
+                    _age_s = _now_ts - _last_alert_at
+                    logger.warning(
+                        f"[ENTROPY_BLOCK_ENTRY] {direction} 入场被 entropy collapse 拦截: "
+                        f"collapse→{_last_alert_dir} (alert {_age_s:.0f}s 前) 与入场方向反 "
+                        f"市场={market.market_id[:16]}"
+                    )
+                    direction = "NONE"
+                    action = "NONE"
 
         # ====== Spread 检查 ======
         if action == "BUY" and book_up is not None:
