@@ -1,0 +1,26 @@
+{
+  "lookback": 120,
+  "sample_at_s": 90,
+  "input_size": 8,
+  "hidden_size": 48,
+  "num_layers": 2,
+  "features": [
+    "log_ret_1",
+    "log_ret_5",
+    "log_ret_20",
+    "mid_diff_1",
+    "vol_ratio",
+    "spread_z",
+    "obi_a",
+    "cross_log_ret"
+  ],
+  "val_auc": 0.6921601450791658,
+  "test_auc": 0.7312898653437279,
+  "test_acc": 0.6785714285714286,
+  "test_brier": 0.21495823562145233,
+  "train_size": 1347,
+  "val_size": 339,
+  "test_size": 336,
+  "split": "walk-forward: May5+6+7+8 train / May9 val / May10 test (informed flow day)",
+  "baseline_v3_test_auc": 0.726
+}
