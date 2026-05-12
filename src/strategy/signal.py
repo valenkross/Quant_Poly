@@ -130,7 +130,9 @@ class SignalAggregator:
         self._entropy_hist: dict = {}
         self._entropy_last_alert_ts: dict = {}  # 防同 market 多次告警
         self._entropy_last_alert_dir: dict = {}  # May10 修复：存最近告警方向，供入场过滤
-        self._entropy_block_window_s: float = 30.0  # 告警 30s 内拦截入场
+        # 入场过滤开关（May 12 验证: 4/4 反指 → 默认关闭，保留 compute_exit 持仓过滤）
+        self._entropy_block_entry_enabled: bool = bool(_ec.get("entry_block_enabled", False))
+        self._entropy_block_window_s: float = float(_ec.get("entry_block_window_s", 30.0))
 
         # Double Discount 配置（May07 — ridark_eth 77% 胜率策略移植）
         # 入场：mid ≤ fv × entry_pct 才 BUY；退出：mid ≥ fv × exit_target_pct 即卖
@@ -1071,10 +1073,12 @@ class SignalAggregator:
             direction = "UP" if combined_edge > 0 else "DOWN"
             action = "BUY"
 
-        # ====== Entropy Collapse 入场过滤（May10 修复 -$4.92 屠杀）======
-        # 最近 30s 内若有 entropy collapse 告警且方向与入场相反 → 拦截
-        # 防 informed flow / news event 把我们当反指
-        if action == "BUY" and self.ec_enabled:
+        # ====== Entropy Collapse 入场过滤（默认关闭 — May12 4/4 反指验证）======
+        # May 10: 部署用以预防 informed flow，但 ml/verify_entropy_blocks.py 验证发现
+        # collapse 方向与最终结果反向（4/4 反指）。短窗口 dH < 0 不代表 informed flow，
+        # 实测是市场对错误信号的过度反应。保留 compute_exit 持仓过滤（P1.1 原用法）。
+        if (action == "BUY" and self.ec_enabled
+                and self._entropy_block_entry_enabled):
             _last_alert_at = self._entropy_last_alert_ts.get(market.market_id, 0.0)
             _last_alert_dir = self._entropy_last_alert_dir.get(market.market_id, "")
             _now_ts = _t_mod.time()
