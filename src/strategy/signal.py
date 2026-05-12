@@ -301,9 +301,30 @@ class SignalAggregator:
         # market_id → deque[timestamp]（不健康事件）
         self._ob_health_events: dict[str, deque] = {}
 
+        # LSTM v4 Fusion 占位（set_lstm_filter 注入后才真启用）
+        self.lstm_filter = None
+        self.feature_buffer = None
+        self.lstm_shadow_mode: bool = True
+        self.lstm_min_conf: float = 0.70
+        self.lstm_enabled_flag: bool = False
+
     def set_chainlink_feed(self, feed: ChainlinkFeed) -> None:
         """注入 Chainlink 喂价源（由 TradingEngine 在启动时调用）。"""
         self._chainlink_feed = feed
+
+    def set_lstm_filter(self, lstm_filter, feature_buffer) -> None:
+        """注入 LSTM v4 fusion 依赖（May12 Phase 0 影子模式，docs/lstm_fusion_design.md）。"""
+        self.lstm_filter = lstm_filter
+        self.feature_buffer = feature_buffer
+        _cfg = self.config["strategy"].get("lstm_filter", {})
+        self.lstm_shadow_mode = bool(_cfg.get("shadow_mode", True))
+        self.lstm_min_conf = float(_cfg.get("min_conf", 0.70))
+        self.lstm_enabled_flag = bool(_cfg.get("enabled", False))
+        if self.lstm_enabled_flag and lstm_filter is not None:
+            logger.info(
+                f"[LSTM] filter 已激活: shadow_mode={self.lstm_shadow_mode} "
+                f"min_conf={self.lstm_min_conf}"
+            )
 
     # ------------------------------------------------------------------
     # Token 级 OB 健康分（May04 信号质量优化 P1）
@@ -1096,6 +1117,36 @@ class SignalAggregator:
                     )
                     direction = "NONE"
                     action = "NONE"
+
+        # ====== LSTM v4 Fusion (May 12 Phase 0 影子模式) ======
+        # 最后一道入场过滤：LSTM 看不准 → 拦截（仅 shadow_mode=false 时真拦）
+        # shadow_mode=true 时仅日志 [LSTM_SHADOW]，用于校准期对比
+        if (action == "BUY" and self.lstm_enabled_flag
+                and self.lstm_filter is not None and self.feature_buffer is not None):
+            try:
+                _feat = self.feature_buffer.get_feature_window(market.market_id)
+                if _feat is not None:
+                    _p_up = self.lstm_filter.predict(_feat)
+                    if _p_up is not None:
+                        _lstm_conf = _p_up if direction == "UP" else (1.0 - _p_up)
+                        _would_block = _lstm_conf < self.lstm_min_conf
+                        if self.lstm_shadow_mode:
+                            logger.info(
+                                f"[LSTM_SHADOW] {direction} 市场={market.market_id[:16]} "
+                                f"p_up={_p_up:.3f} lstm_conf={_lstm_conf:.3f} "
+                                f"would_block={_would_block} (min_conf={self.lstm_min_conf})"
+                            )
+                        elif _would_block:
+                            logger.warning(
+                                f"[LSTM_BLOCK_ENTRY] {direction} 入场被 LSTM 拦截: "
+                                f"p_up={_p_up:.3f} → conf={_lstm_conf:.3f} < {self.lstm_min_conf} "
+                                f"市场={market.market_id[:16]}"
+                            )
+                            direction = "NONE"
+                            action = "NONE"
+                # _feat is None 或 _p_up is None → fallback 不拦
+            except Exception as _lstm_err:
+                logger.debug(f"[LSTM] compute() 异常 fallback: {_lstm_err}")
 
         # ====== Spread 检查 ======
         if action == "BUY" and book_up is not None:

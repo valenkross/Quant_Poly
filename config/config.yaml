@@ -52,6 +52,23 @@ strategy:
     k_sigma: 3.0             # 3-sigma 阈值（文章推荐）
     min_dH_abs: 0.02         # 噪声门槛（|dH| < 0.02 bits 视为无信息）
     unfavorable_exit: true   # 方向不利时强退（false = 仅日志）
+    entry_block_enabled: false   # May12 验证 4/4 反指 → 默认关闭（详见 verify_entropy_blocks.py）
+    entry_block_window_s: 30.0   # 仅 entry_block_enabled=true 时生效
+
+  # === LSTM v4 Fusion (May 12 Phase 0 — shadow-only) ===
+  # 设计文档: docs/lstm_fusion_design.md
+  # 训练: ml/train_lstm_v4.py，6 天 walk-forward，May 10 测试 AUC 0.7313
+  # Phase 0: enabled=true + shadow_mode=true → 仅日志 [LSTM_SHADOW]，不真拦截
+  # Phase 1 (1-2 天后): shadow_mode=false → 真拦截 |p-0.5| < 0.20
+  lstm_filter:
+    enabled: false                       # 默认关闭：先看 entropy off 后裸规则信号 WR
+    shadow_mode: true                    # true: 仅日志不拦；false: 真拦
+    model_path: ml/lstm_v4_weights.pt
+    scaler_path: ml/lstm_v4_scaler.pkl
+    meta_path: ml/lstm_v4_meta.json
+    min_conf: 0.70                       # |p_up - 0.5| ≥ 0.20 才入场
+    sample_interval_s: 0.5               # 特征采样节流，匹配训练 0.5s
+    lookback: 120                        # 60s 窗口 = 120 × 0.5s
 
   # 微结构信号模型（v2 — BTC tick 数据驱动）
   microstructure:

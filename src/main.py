@@ -147,6 +147,34 @@ class TradingEngine:
         self.chainlink_feed = ChainlinkFeed(config, poll_interval_s=cl_poll)
         self.signal_agg.set_chainlink_feed(self.chainlink_feed)
 
+        # LSTM v4 Fusion (May 12 Phase 0 — docs/lstm_fusion_design.md)
+        _lstm_cfg = config["strategy"].get("lstm_filter", {})
+        self.feature_buffer = None
+        self.lstm_filter = None
+        if _lstm_cfg.get("enabled", False):
+            try:
+                from src.ml.lstm_inference import LSTMSignalFilter
+                from src.data.feature_buffer import FeatureBuffer
+                self.lstm_filter = LSTMSignalFilter(
+                    model_path=_lstm_cfg["model_path"],
+                    scaler_path=_lstm_cfg["scaler_path"],
+                    meta_path=_lstm_cfg["meta_path"],
+                )
+                if self.lstm_filter.ready:
+                    self.feature_buffer = FeatureBuffer(
+                        lookback=int(_lstm_cfg.get("lookback", 120)),
+                        sample_interval_s=float(_lstm_cfg.get("sample_interval_s", 0.5)),
+                    )
+                else:
+                    self.lstm_filter = None
+            except Exception as _lstm_init_err:
+                logging.getLogger(__name__).warning(
+                    f"[LSTM] 初始化失败 fallback 关闭: {_lstm_init_err}"
+                )
+                self.lstm_filter = None
+                self.feature_buffer = None
+        self.signal_agg.set_lstm_filter(self.lstm_filter, self.feature_buffer)
+
         # 模型注册中心（多模型并行架构）
         from src.strategy.model_registry import ModelRegistry
         self.model_registry = ModelRegistry(config)
@@ -471,6 +499,21 @@ class TradingEngine:
                             _exp_ts = _now_exp + max(m.seconds_remaining, 0.0)
                             self.ob_manager.register_token_expiry(m.token_id_up, _exp_ts)
                             self.ob_manager.register_token_expiry(m.token_id_down, _exp_ts)
+
+                # LSTM v4 Fusion — 每市场推一次 OB 快照到 feature_buffer（节流到 0.5s）
+                if self.feature_buffer is not None:
+                    import time as _t_fb
+                    _now_fb = _t_fb.time()
+                    for m in eligible:
+                        try:
+                            self.feature_buffer.push(
+                                m.market_id, self.ob_manager,
+                                m.token_id_up, m.token_id_down, _now_fb,
+                            )
+                        except Exception as _fb_err:
+                            logger.debug(f"[feature_buffer] push 异常: {_fb_err}")
+                    # 清理已结算市场避免内存泄漏
+                    self.feature_buffer.cleanup({m.market_id for m in eligible})
 
                 # ====== 自动结算检测 ======
                 # 方式1：上一轮存在、本轮消失的市场 → 已结算
