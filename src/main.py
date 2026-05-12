@@ -829,6 +829,44 @@ class TradingEngine:
             f"P&L=${pos.market_value - pos.cost:+.2f}"
         )
 
+    async def run_feature_push_loop(self) -> None:
+        """LSTM v4 feature buffer 专用高频喂样循环（May 12 修复）。
+
+        训练用 0.5s 采样，scan_loop 10s 太慢，trading_loop 5s 也不够。
+        此循环按 feature_buffer.sample_interval_s（默认 0.5s）喂 OB 快照，
+        让 LSTM 推理需要的 120-样本窗口能在合理时间（~60s）填满。
+        """
+        logger = logging.getLogger(__name__)
+        if self.feature_buffer is None:
+            return
+        interval = max(0.2, self.feature_buffer.sample_interval_s)
+        logger.info(f"[LSTM] feature_buffer 喂样循环启动: {interval}s 间隔")
+        while True:
+            try:
+                import time as _t_fp
+                _now_fp = _t_fp.time()
+                # 只喂当前活跃的 5min/15min markets（与 trading_loop 选择一致）
+                for m in self._active_markets:
+                    if m.interval_minutes not in (5, 15):
+                        continue
+                    if m.seconds_remaining <= 0:
+                        continue
+                    try:
+                        self.feature_buffer.push(
+                            m.market_id, self.ob_manager,
+                            m.token_id_up, m.token_id_down, _now_fp,
+                        )
+                    except Exception as _push_err:
+                        logger.debug(f"[feature_buffer] push 异常 {m.market_id[:16]}: {_push_err}")
+            except asyncio.CancelledError:
+                raise
+            except Exception as _loop_err:
+                logger.debug(f"[feature_buffer] loop 异常: {_loop_err}")
+            try:
+                await asyncio.sleep(interval)
+            except asyncio.CancelledError:
+                raise
+
     async def run_trading_loop(self) -> None:
         """
         主交易循环：计算信号 → 风控 → 下单。
@@ -1661,6 +1699,7 @@ class TradingEngine:
             await asyncio.gather(
                 self.run_scan_loop(),
                 self.run_trading_loop(),
+                self.run_feature_push_loop(),
                 self.run_keyboard_loop(),
             )
         except asyncio.CancelledError:
