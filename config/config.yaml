@@ -61,8 +61,8 @@ strategy:
   # Phase 0: enabled=true + shadow_mode=true → 仅日志 [LSTM_SHADOW]，不真拦截
   # Phase 1 (1-2 天后): shadow_mode=false → 真拦截 |p-0.5| < 0.20
   lstm_filter:
-    enabled: false                       # 默认关闭：先看 entropy off 后裸规则信号 WR
-    shadow_mode: true                    # true: 仅日志不拦；false: 真拦
+    enabled: true                        # May13 Phase 1 启用真拦截（影子分析：65% WR @ 46 笔，+12pp vs baseline）
+    shadow_mode: false                   # false: 真拦截 |p-0.5| < 0.20 的入场
     model_path: ml/lstm_v4_weights.pt
     scaler_path: ml/lstm_v4_scaler.pkl
     meta_path: ml/lstm_v4_meta.json
