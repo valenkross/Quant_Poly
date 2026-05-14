@@ -107,9 +107,10 @@ class GateConfig:
     vol_regime_enabled: bool = True
     vol_regime_window_min: int = 30           # 计算 RV 的窗口（分钟）
     vol_regime_low: float = 0.30              # RV ≤ 30% 年化 → LOW（暂停）
-    vol_regime_high: float = 1.20             # RV ≥ 120% → HIGH（提门槛 + 缩仓）— 当前版本仅记录
-    vol_regime_extreme: float = 2.00          # RV ≥ 200% → EXTREME — 当前版本仅记录
+    vol_regime_high: float = 1.20             # RV ≥ 120% → HIGH（May14 启用拦截）
+    vol_regime_extreme: float = 2.00          # RV ≥ 200% → EXTREME（May14 启用拦截）
     vol_regime_pause_on_low: bool = True      # LOW 档是否暂停（建议 true）
+    vol_regime_pause_on_high: bool = False    # May14 新增：HIGH/EXTREME 暂停（4 笔 spike 屠杀 -$5.45 触发）
 
     @classmethod
     def from_dict(cls, cfg: dict) -> "GateConfig":
@@ -607,7 +608,15 @@ def _check_volatility_regime(
             rv,
             f"VolRegime=LOW rv={rv:.3f} ≤ {ctx.config.vol_regime_low:.2f} → 横盘暂停入场",
         )
-    # 高波动档暂不拦截（仅日志可见，留作后续 size 调整 hook）
+    # May14: HIGH/EXTREME + pause_on_high=true 时拦截（4 笔 spike 屠杀 -$5.45 后启用）
+    # informed-flow 日 BTC 波动剧烈，5min 二元市场 spike 频繁，规则信号无法预测
+    if regime in ("HIGH", "EXTREME") and ctx.config.vol_regime_pause_on_high:
+        return (
+            "volatility_regime",
+            ctx.config.vol_regime_high,
+            rv,
+            f"VolRegime={regime} rv={rv:.3f} ≥ {ctx.config.vol_regime_high:.2f} → 高波动暂停（防 spike 屠杀）",
+        )
     return None
 
 

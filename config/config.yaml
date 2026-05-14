@@ -257,7 +257,7 @@ execution:
   closing_loss_pct: 0.25            # 临近结算止损：T<90s + BTC确认方向 + 亏损>25% → 强制FAK（忽略spread）
 
 risk:
-  max_position_usdc: 5.0   # 小额实盘验证阶段（原值 8.0，验证通过后恢复）
+  max_position_usdc: 2.0   # May14 缩仓：4 笔 spike 屠杀 -$5.45 后从 $5 → $2 控损（理论日最坏 -$8/4 笔→ -$3）
   max_total_usdc: 200.0    # 跨所有市场最大总敞口（USDC）
   kelly_fraction: 0.15     # Kelly 系数（1/6.7 Kelly — 更保守，配合高频小额策略）
   stop_loss_pct: 0.20      # 止损阈值（持仓亏损 20% 时平仓）
@@ -349,9 +349,10 @@ entry_gates:
   vol_regime_enabled: true
   vol_regime_window_min: 30          # 30min 滚动 RV 窗口
   vol_regime_low: 0.20               # May07 fail-fast 实验：0.30 → 0.20（过去 3 天 rv 上限仅 0.30，方向交易完全停摆 41h+）。已有 daily_loss_limit=$5 + max_daily_losses=8 + circuit_breaker 三层熔断保护。5 笔后看 WR：≥50% 维持，<30% 立即恢复 0.30。
-  vol_regime_high: 1.20              # RV ≥ 120% → HIGH（高波动 — 当前仅日志）
-  vol_regime_extreme: 2.00           # RV ≥ 200% → EXTREME（极端 — 当前仅日志）
-  vol_regime_pause_on_low: false     # May09: true → false（诊断后关闭）— 4.5h 拦 1,073 次，BTC 60min vol=0.20 边界值频繁触发；改仅日志
+  vol_regime_high: 0.80              # May14: 1.20 → 0.80（spike 日 BTC vol 常在 0.8-1.0，1.2 阈值无效）
+  vol_regime_extreme: 1.50           # May14: 2.00 → 1.50（极端波动期）
+  vol_regime_pause_on_low: false     # May09: true → false（诊断后关闭）
+  vol_regime_pause_on_high: true     # May14 启用：HIGH/EXTREME 暂停新入场（防 spike 屠杀，4 笔 -$5.45 实证）
 
 arbitrage:
   enabled: false             # May05 11:51 UTC 暂停 — #2154087 灾难案例（系统-$5.75 vs 实际+$4.32 差$10）实证 ARB 模块 3 bug 未修：守卫A 漏拦/record合并/结算漏算 DOWN
