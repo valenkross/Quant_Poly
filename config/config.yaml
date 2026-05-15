@@ -61,12 +61,12 @@ strategy:
   # Phase 0: enabled=true + shadow_mode=true → 仅日志 [LSTM_SHADOW]，不真拦截
   # Phase 1 (1-2 天后): shadow_mode=false → 真拦截 |p-0.5| < 0.20
   lstm_filter:
-    enabled: true                        # May14 切 V5：9 天数据，May13 test acc 80%@thr0.7，方向平衡（UP 74% / DOWN 83%）
-    shadow_mode: false                   # false: 真拦截 |p-0.5| < 0.20 的入场
-    model_path: ml/lstm_v5_weights.pt    # V5: train May5-11 / val May12 / test May13 → AUC 0.6935
-    scaler_path: ml/lstm_v5_scaler.pkl
-    meta_path: ml/lstm_v5_meta.json
-    min_conf: 0.70                       # |p_up - 0.5| ≥ 0.20 才入场
+    enabled: true                        # May15 切 V6：未来函数严格隔离，May14 test AUC 0.7038
+    shadow_mode: true                    # May15 Phase 0：仅记录 V6 决策对比离线，验证 live-vs-offline 40pp gap
+    model_path: ml/lstm_v6_weights.pt    # V6: train May5-12 / val May13 / test May14
+    scaler_path: ml/lstm_v6_scaler.pkl
+    meta_path: ml/lstm_v6_meta.json
+    min_conf: 0.70                       # |p_up - 0.5| ≥ 0.20 才入场（shadow 期不真拦）
     sample_interval_s: 0.5               # 特征采样节流，匹配训练 0.5s
     lookback: 120                        # 60s 窗口 = 120 × 0.5s
 

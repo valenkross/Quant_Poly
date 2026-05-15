@@ -1,0 +1,27 @@
+{
+  "lookback": 120,
+  "sample_at_s": 90,
+  "input_size": 8,
+  "hidden_size": 48,
+  "num_layers": 2,
+  "features": [
+    "log_ret_1",
+    "log_ret_5",
+    "log_ret_20",
+    "mid_diff_1",
+    "vol_ratio",
+    "spread_z",
+    "obi_a",
+    "cross_log_ret"
+  ],
+  "val_auc": 0.6803701255783212,
+  "test_auc": 0.7037660256410256,
+  "test_acc": 0.6504424778761062,
+  "test_brier": 0.22500455379486084,
+  "train_size": 2717,
+  "val_size": 348,
+  "test_size": 226,
+  "split": "walk-forward: May5-12 train (8d) / May13 val / May14 test (massacre day)",
+  "no_future_leak": "asserted: train.max_ts < val.min_ts < test.min_ts AND no market_id overlap",
+  "v5_test_auc_may13": 0.6935
+}
