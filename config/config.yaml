@@ -306,6 +306,20 @@ risk:
     hold_seconds: 600         # 10 min
     loss_pct: 0.08            # -8%（持仓 10min+ 还亏 8%+ → 不等反转，强退）
 
+# ====== Hold-to-Settle 实验（2026-05-16 方案 A）======
+# 验证 V6 LSTM allow → hold-to-settlement 离线模拟（58.5% WR / EV +$0.167/笔）的实盘 EV
+# 命中 3 道严格门 → 标记 Position.hold_to_settlement=True，跳过所有早退止损（HARD_SL/MEDIUM/SPIKE/entropy）
+# 预算 $40 / 20 笔自动停。计数器持久化在 counter_file。
+hold_to_settlement_experiment:
+  enabled: true
+  per_trade_usdc: 2.0      # 单笔固定（Polymarket 限价单 5 股 × $0.40 = $2 最低）
+  max_trades: 20           # 触发 20 笔自动停（计数器持久化跨重启）
+  counter_file: "data/hold_experiment_counter.json"
+  filters:
+    require_direction: "DOWN"   # 模拟显示 100% DOWN，V6 几乎不出 UP 信号
+    min_lstm_conf: 0.75         # 避开 [0.70, 0.75) 的 -EV 桶
+    min_entry_ask: 0.55         # "市场+模型双共识"，模拟 0.55+ 子集 WR > 65%
+
 # ====== 入场否决门系统（2026-05-04 Homerun-inspired，11 gates）======
 # 11 个独立 gate 在风控通过后、下单前过滤入场
 # 任一 gate 拒绝即不入场，所有拒绝写入 logs/gate_rejections.sqlite 供离线分析

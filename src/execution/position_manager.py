@@ -37,6 +37,9 @@ class Position:
     dynamic_sl_pct: float = 0.0   # 0=用配置默认；>0=被 Bayesian EV enhance 改写为 breakeven
     is_partially_closed: bool = False  # tier1 阶梯 TP 是否已触发过
     tp_last_action_ts: float = 0.0     # 上次 TP 动作时间（cooldown 用）
+    # Hold-to-Settle 实验标记（May16 方案 A）
+    # True → 跳过所有止损（HARD_SL/MEDIUM/SPIKE/entropy/check_stop_loss）赌结算
+    hold_to_settlement: bool = False
 
     @property
     def cost(self) -> float:
@@ -142,6 +145,7 @@ class PositionManager:
                     "dynamic_sl_pct": pos.dynamic_sl_pct,
                     "is_partially_closed": pos.is_partially_closed,
                     "tp_last_action_ts": pos.tp_last_action_ts,
+                    "hold_to_settlement": pos.hold_to_settlement,
                 }
             with open(self._positions_path, "w") as f:
                 json.dump(data, f, indent=2)
@@ -285,6 +289,7 @@ class PositionManager:
                     dynamic_sl_pct=info.get("dynamic_sl_pct", 0.0),
                     is_partially_closed=info.get("is_partially_closed", False),
                     tp_last_action_ts=info.get("tp_last_action_ts", 0.0),
+                    hold_to_settlement=info.get("hold_to_settlement", False),
                 )
                 count += 1
             if count > 0:
@@ -381,8 +386,11 @@ class PositionManager:
         fill_price: float,
         slug: str = "",
         entry_side: str = "BUY",
+        hold_to_settlement: bool = False,
     ) -> None:
-        """记录成交，更新持仓。"""
+        """记录成交，更新持仓。
+
+        hold_to_settlement=True 时该仓位会被打上 HTS 实验标记，跳过所有早退止损。"""
         if market_id in self._settled_ids:
             logger.warning(f"市场 {market_id[:20]} 已结算，拒绝记录新成交")
             return
@@ -416,7 +424,13 @@ class PositionManager:
                 entry_ts=_time.time(),
                 slug=slug,
                 entry_side=entry_side,
+                hold_to_settlement=hold_to_settlement,
             )
+            if hold_to_settlement:
+                logger.warning(
+                    f"[HOLD_TO_SETTLE] 仓位创建 {direction} {shares:.2f}份@{fill_price:.3f} "
+                    f"市场={market_id[:20]} → 关闭所有早退止损，仅自然结算"
+                )
 
         record = TradeRecord(
             timestamp=datetime.now(timezone.utc).isoformat(),

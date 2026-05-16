@@ -126,10 +126,12 @@ class OrderManager:
     """
 
     def __init__(self, config: dict, client: PolymarketClient, position_manager: PositionManager,
-                 ob_manager: OrderbookManager = None):
+                 ob_manager: OrderbookManager = None, risk_manager=None):
         self.client = client
         self.pos_mgr = position_manager
         self.ob_manager = ob_manager
+        # Hold-to-Settle 实验额度/计数器（May16 方案 A，通过 set_risk_manager 注入也可）
+        self.risk_mgr = risk_manager
         self.order_size_usdc = config["execution"]["order_size_usdc"]
         self.price_tick = config["execution"]["price_tick"]
         self.refresh_threshold = config["execution"]["refresh_threshold"]
@@ -377,14 +379,36 @@ class OrderManager:
             size_usdc = min(kelly_usdc, allowed_size_usdc)
         else:
             size_usdc = min(self.order_size_usdc, allowed_size_usdc)
+
+        # Hold-to-Settle 实验（May16 方案 A）：覆盖仓位、检查额度、否则取消 HTS 标记
+        _hts_signal = bool(getattr(signal, 'hold_to_settlement', False))
+        _hts_active = False
+        if _hts_signal:
+            _quota = self.risk_mgr.hts_quota_remaining() if hasattr(self, 'risk_mgr') and self.risk_mgr else 0
+            if _quota <= 0:
+                logger.info(
+                    f"[HTS] 实验额度已用完 → 按普通信号入场（无止损豁免）市场={market_id[:20]}"
+                )
+                signal.hold_to_settlement = False  # 清标记
+            else:
+                _hts_per = float(self.risk_mgr.hts_per_trade_usdc)
+                size_usdc = min(_hts_per, allowed_size_usdc)
+                _hts_active = True
+                logger.warning(
+                    f"[HTS] 实验入场：仓位={size_usdc:.2f} USDC (剩余额度 {_quota}) "
+                    f"市场={market_id[:20]}"
+                )
+
         # 高价缩仓：入场价 > threshold 时赔率不对称，按乘数缩减仓位
-        hp_mult = self._high_price_size_mult(target_price)
-        if hp_mult < 1.0:
-            size_usdc *= hp_mult
-            logger.info(
-                f"高价缩仓(FAK): 入场价{target_price:.2f} > {self.high_price_size_threshold:.2f} "
-                f"→ 仓位×{hp_mult:.0%} ({size_usdc:.2f} USDC) 市场={market_id[:20]}"
-            )
+        # （HTS 实验信号刻意要 ask≥0.55 — 不缩，保留全额测试 EV）
+        if not _hts_active:
+            hp_mult = self._high_price_size_mult(target_price)
+            if hp_mult < 1.0:
+                size_usdc *= hp_mult
+                logger.info(
+                    f"高价缩仓(FAK): 入场价{target_price:.2f} > {self.high_price_size_threshold:.2f} "
+                    f"→ 仓位×{hp_mult:.0%} ({size_usdc:.2f} USDC) 市场={market_id[:20]}"
+                )
         if size_usdc < MIN_ORDER_USDC or target_price <= 0:
             logger.debug(f"风控限制，允许金额 {allowed_size_usdc:.2f} < {MIN_ORDER_USDC} USDC，跳过下单")
             return None
@@ -472,7 +496,10 @@ class OrderManager:
                     shares=filled_shares,
                     fill_price=actual_fill_price,
                     slug=market_slug,
+                    hold_to_settlement=_hts_active,
                 )
+                if _hts_active and self.risk_mgr is not None:
+                    self.risk_mgr.hts_increment()
             else:
                 logger.debug(
                     f"刷新挂单（不重复记仓）: 市场={market_id[:20]} "
@@ -539,7 +566,10 @@ class OrderManager:
                                         shares=filled_shares,
                                         fill_price=actual_fill,
                                         slug=market_slug,
+                                        hold_to_settlement=_hts_active,
                                     )
+                                    if _hts_active and self.risk_mgr is not None:
+                                        self.risk_mgr.hts_increment()
                                 return order
                             else:
                                 logger.info(
@@ -617,7 +647,10 @@ class OrderManager:
                             shares=filled_shares,
                             fill_price=actual_fill,
                             slug=market_slug,
+                            hold_to_settlement=_hts_active,
                         )
+                        if _hts_active and self.risk_mgr is not None:
+                            self.risk_mgr.hts_increment()
                         return order
                     else:
                         logger.info(

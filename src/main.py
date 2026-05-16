@@ -129,6 +129,8 @@ class TradingEngine:
             order_manager=self.order_mgr,
             balance_func=lambda: self._balance,
         )
+        # 反向注入 risk_mgr 给 order_mgr 以读 HTS 实验额度/per_trade
+        self.order_mgr.risk_mgr = self.risk_mgr
         self.signal_agg = SignalAggregator(config)
         self.arb_detector = ArbitrageDetector(config)
         # ARB 执行去重缓存（market_id → last_exec_ts）
@@ -1453,6 +1455,9 @@ class TradingEngine:
                 and sig.edge >= self.order_mgr.fak_edge_threshold
                 and _fv_mid_gap < 0.25  # fv-mid差异≥25c时OB正在重定价，禁用force_fak
             )
+            # HTS 实验信号强制 FAK：HTS 要求 ask≥0.55，吃单 +1c 成本可控；GTC 挂着可能错过实验额度
+            if getattr(sig, 'hold_to_settlement', False):
+                _is_force_fak = True
             if _fv_mid_gap >= 0.25:
                 logger.info(
                     f"[OB重定价] force_fak已禁用 fv_up={sig.fair_value_up:.3f} mid={mid_up:.3f} "

@@ -88,6 +88,27 @@ class RiskManager:
         self.sr_cache_ttl_s = float(sr_cfg.get("cache_ttl_s", 30.0))
         self._sr_cache: tuple = (0.0, None)  # (cached_at, stats_dict)
 
+        # Hold-to-Settle 实验计数器（May16 方案 A）
+        import os as _os
+        import json as _json
+        hts_cfg = config.get("hold_to_settlement_experiment", {})
+        self.hts_enabled: bool = bool(hts_cfg.get("enabled", False))
+        self.hts_per_trade_usdc: float = float(hts_cfg.get("per_trade_usdc", 2.0))
+        self.hts_max_trades: int = int(hts_cfg.get("max_trades", 20))
+        self.hts_counter_path: str = hts_cfg.get("counter_file", "data/hold_experiment_counter.json")
+        self._hts_counter: int = 0
+        try:
+            if _os.path.exists(self.hts_counter_path):
+                with open(self.hts_counter_path, "r") as _f:
+                    self._hts_counter = int(_json.load(_f).get("count", 0))
+        except Exception as _e:
+            logger.warning(f"[HTS] 计数器读取失败 from={self.hts_counter_path}: {_e}")
+        if self.hts_enabled:
+            logger.warning(
+                f"[HTS] Hold-to-Settle 实验启用: 进度 {self._hts_counter}/{self.hts_max_trades} "
+                f"per_trade=${self.hts_per_trade_usdc}"
+            )
+
     # ------------------------------------------------------------------
     # S8: VPIN 计算与杀生开关
     # ------------------------------------------------------------------
@@ -385,6 +406,32 @@ class RiskManager:
         size = bankroll * kelly_pct * self.kelly_fraction
         return min(size, self.max_position_usdc)
 
+    # ------------------------------------------------------------------
+    # Hold-to-Settle 实验计数器（May16 方案 A）
+    # ------------------------------------------------------------------
+    def hts_quota_remaining(self) -> int:
+        """剩余实验额度。0 表示已用完。"""
+        if not self.hts_enabled:
+            return 0
+        return max(0, self.hts_max_trades - self._hts_counter)
+
+    def hts_increment(self) -> None:
+        """HTS 仓位真实创建后调用。持久化到磁盘以防重启丢失计数。"""
+        import os as _os
+        import json as _json
+        self._hts_counter += 1
+        logger.warning(
+            f"[HTS] 计数器 +1 → {self._hts_counter}/{self.hts_max_trades} "
+            f"({self.hts_max_trades - self._hts_counter} 笔剩余)"
+        )
+        try:
+            _os.makedirs(_os.path.dirname(self.hts_counter_path) or ".", exist_ok=True)
+            with open(self.hts_counter_path, "w") as _f:
+                _json.dump({"count": self._hts_counter,
+                            "max_trades": self.hts_max_trades}, _f)
+        except Exception as _e:
+            logger.warning(f"[HTS] 计数器写入失败: {_e}")
+
     def check_stop_loss(self, market_id: str) -> bool:
         """
         检查指定市场是否触发止损。
@@ -394,6 +441,9 @@ class RiskManager:
         """
         pos = self.pos_mgr.get_position(market_id)
         if pos is None:
+            return False
+        # Hold-to-Settle 实验仓位 → 绝不止损
+        if getattr(pos, 'hold_to_settlement', False):
             return False
         # current_price 默认为 0，未更新前不触发止损
         if pos.current_price <= 0:

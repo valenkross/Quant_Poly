@@ -67,6 +67,8 @@ class Signal:
     confidence: float = 1.0          # 信心系数 [0, 1]
     ask_up: float = 0.0              # UP token 实时 ask 价（用于 GTC 定价）
     ask_dn: float = 0.0              # DOWN token 实时 ask 价（用于 GTC 定价）
+    # Hold-to-Settle 实验标记（May16 方案 A）
+    hold_to_settlement: bool = False
 
 
 def kl_divergence_binary(p_mine: float, p_market: float) -> float:
@@ -307,6 +309,14 @@ class SignalAggregator:
         self.lstm_shadow_mode: bool = True
         self.lstm_min_conf: float = 0.70
         self.lstm_enabled_flag: bool = False
+
+        # Hold-to-Settle 实验配置（May16 方案 A）
+        _hts = config.get("hold_to_settlement_experiment", {})
+        self.hts_enabled: bool = bool(_hts.get("enabled", False))
+        _hts_filters = _hts.get("filters", {})
+        self.hts_require_dir: str = str(_hts_filters.get("require_direction", "DOWN")).upper()
+        self.hts_min_conf: float = float(_hts_filters.get("min_lstm_conf", 0.75))
+        self.hts_min_ask: float = float(_hts_filters.get("min_entry_ask", 0.55))
 
     def set_chainlink_feed(self, feed: ChainlinkFeed) -> None:
         """注入 Chainlink 喂价源（由 TradingEngine 在启动时调用）。"""
@@ -1121,6 +1131,8 @@ class SignalAggregator:
         # ====== LSTM v4 Fusion (May 12 Phase 0 影子模式) ======
         # 最后一道入场过滤：LSTM 看不准 → 拦截（仅 shadow_mode=false 时真拦）
         # shadow_mode=true 时仅日志 [LSTM_SHADOW]，用于校准期对比
+        # 同时为 Hold-to-Settle 实验（May16 方案 A）评估 3 道严格门，标记 _hts_tagged
+        _hts_tagged = False
         if (action == "BUY" and self.lstm_enabled_flag
                 and self.lstm_filter is not None and self.feature_buffer is not None):
             try:
@@ -1144,6 +1156,18 @@ class SignalAggregator:
                             )
                             direction = "NONE"
                             action = "NONE"
+                        # Hold-to-Settle 候选评估（即使 LSTM 主门拦截也无所谓 — direction 会被清空 → 最终不标）
+                        if self.hts_enabled and action == "BUY":
+                            _entry_ask_hts = ask_down if direction == "DOWN" else ask_up
+                            if (direction == self.hts_require_dir
+                                    and _lstm_conf >= self.hts_min_conf
+                                    and _entry_ask_hts >= self.hts_min_ask):
+                                _hts_tagged = True
+                                logger.warning(
+                                    f"[HOLD_TO_SETTLE_CANDIDATE] {direction} 市场={market.market_id[:16]} "
+                                    f"conf={_lstm_conf:.3f}≥{self.hts_min_conf} "
+                                    f"ask={_entry_ask_hts:.3f}≥{self.hts_min_ask} → 标记 hold_to_settlement"
+                                )
                 # _feat is None 或 _p_up is None → fallback 不拦
             except Exception as _lstm_err:
                 logger.debug(f"[LSTM] compute() 异常 fallback: {_lstm_err}")
@@ -1434,6 +1458,8 @@ class SignalAggregator:
             confidence=confidence,
             ask_up=ask_up,
             ask_dn=ask_down,
+            # 若任何下游门把 action 清成 NONE，HTS 标记自动作废
+            hold_to_settlement=(_hts_tagged and action == "BUY"),
         )
 
     # ------------------------------------------------------------------
@@ -1464,6 +1490,13 @@ class SignalAggregator:
         exchange_btc = btc_feed.get_price()
         vol = btc_feed.get_volatility() or self.vol_fallback
         time_remaining = market.seconds_remaining
+
+        # ====== Hold-to-Settle 实验持仓：完全跳过所有早退（May16 方案 A）======
+        # 这类仓位由 HTS 实验创建，刻意承受 -100% 风险换取自然结算 EV
+        # 不走 entropy / SPIKE / MEDIUM / HARD_SL / borderline_exit / dynamic_stop
+        # 唯一退出路径：market.is_settled = True（自然到期，由 main.py 结算逻辑接管）
+        if getattr(position, 'hold_to_settlement', False):
+            return self._hold_signal(market, position, vol, time_remaining)
 
         # ====== ARB 持仓特殊处理（May05 修复）======
         # ARB 双腿对冲：数学保证 P(YES)+P(NO)=$1，必有一边赢 → 直接 hold（不能 SELL 否则丢锁定利润）
