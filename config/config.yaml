@@ -257,7 +257,7 @@ execution:
   closing_loss_pct: 0.25            # 临近结算止损：T<90s + BTC确认方向 + 亏损>25% → 强制FAK（忽略spread）
 
 risk:
-  max_position_usdc: 3.0   # May15 修：$2 < $2.5 Polymarket 最小单 → 全拦死锁；调 $3 仍控损（spike 单笔 ~-$0.60）
+  max_position_usdc: 5.0   # May16 二次修：$3 在 2 连亏后缩量 ×0.7=$2.1 又死锁；回 $5，配合连亏缩量 ×0.7=$3.5 / ×0.5=$2.5（仍 ≥ Polymarket 最小）
   max_total_usdc: 200.0    # 跨所有市场最大总敞口（USDC）
   kelly_fraction: 0.15     # Kelly 系数（1/6.7 Kelly — 更保守，配合高频小额策略）
   stop_loss_pct: 0.20      # 止损阈值（持仓亏损 20% 时平仓）
