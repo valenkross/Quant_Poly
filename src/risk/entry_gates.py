@@ -658,6 +658,16 @@ def check_all_gates(
     edge = getattr(signal, "edge", 0.0)
     confidence = getattr(signal, "confidence", 0.0)
 
+    # HTS 实验信号（May16 方案 A / F1 修复）：一次性绕过所有 11 entry gates
+    # 理由：HTS 持仓到结算 → 无早退依赖 → OB 质量 / 趋势 / cancel_cluster 等
+    # 保护对其无意义。Polymarket 协议层（spread 上限/max_entry_price/REST 校验）保留。
+    if getattr(signal, "hold_to_settlement", False):
+        logger.warning(
+            f"[HTS_GATES_BYPASS] {direction} 市场={market.market_id[:20]} "
+            f"跳过 11 entry_gates（LSTM 高 conf + 持仓到结算）"
+        )
+        return None
+
     for gate_name, gate_fn in _GATES:
         try:
             result = gate_fn(ctx, market, signal, ob_manager, btc_feed)

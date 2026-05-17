@@ -1331,7 +1331,8 @@ class SignalAggregator:
         # 保留保护：低edge逆势仍拒绝；高edge逆势（真实结构性错价）允许穿越
         # 来源：2012527 复盘 — BTC 15min 整体上涨，系统做 DOWN，流动性崩盘 -$4.72
         # v8.3: 同步改用 trend_slope_pct（OLS），覆盖中间路径信息
-        if action == "BUY" and self.trend_filter_enabled:
+        # F1（May17）: HTS 信号跳过 — LSTM 已综合趋势 + 持仓到结算无流动性风险
+        if action == "BUY" and self.trend_filter_enabled and not _hts_tagged:
             long_chg = [btc_feed.trend_slope_pct(s) for s in self.long_lookback_s]
             long_valid = [c for c in long_chg if c is not None]
             if len(long_valid) >= 1:
