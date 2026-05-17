@@ -1405,7 +1405,9 @@ class SignalAggregator:
         # 仅在 effective_mid ≤ effective_fv × entry_pct 才入场（50% 安全边际）
         # 适配双向：UP 用 mid_up/fv_up，DOWN 用 (1-mid_up)/(1-fv_up)
         # 通过统一 return 路径返回 NONE，避免破坏 Signal 必填字段
-        if action == "BUY" and self.dd_enabled and direction in ("UP", "DOWN"):
+        # HTS 实验信号（May16 方案 A）跳过 DD：DD 找"超低估"，HTS 找"共识+赌结算"，
+        # 二者哲学相反；HTS 已放弃所有止损保护，gate 对其无意义
+        if action == "BUY" and self.dd_enabled and direction in ("UP", "DOWN") and not _hts_tagged:
             if direction == "UP":
                 _dd_eff_mid = market_mid_up
                 _dd_eff_fv = fv_up
@@ -1423,6 +1425,10 @@ class SignalAggregator:
                 direction = "NONE"
                 kelly_size = 0.0
                 strategy = "dd_block"
+        elif action == "BUY" and self.dd_enabled and _hts_tagged:
+            logger.warning(
+                f"[HTS_DD_BYPASS] {direction} 市场={market.market_id[:20]} 跳过 DD gate"
+            )
 
         # 日志
         if action == "BUY":
