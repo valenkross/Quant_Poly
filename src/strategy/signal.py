@@ -1399,7 +1399,9 @@ class SignalAggregator:
                 strategy = "mean_reversion"  # 无大幅波动 → 均值回归
 
             # T<120s 禁止 mean_reversion 入场：流动性枯竭风险
-            if action == "BUY" and strategy == "mean_reversion" and time_remaining < 120:
+            # HTS 实验（May16 方案 A）跳过：HTS 持仓到结算，不需要退出流动性；
+            # 短 T 反而降低反转窗口，对 HTS 有利
+            if action == "BUY" and strategy == "mean_reversion" and time_remaining < 120 and not _hts_tagged:
                 logger.info(
                     f"[mean_reversion拦截] T={time_remaining:.0f}s < 120s，禁止均值回归入场 "
                     f"市场={market.market_id[:20]}"
@@ -1407,6 +1409,11 @@ class SignalAggregator:
                 action = "NONE"
                 direction = "NONE"
                 kelly_size = 0.0
+            elif action == "BUY" and strategy == "mean_reversion" and time_remaining < 120 and _hts_tagged:
+                logger.warning(
+                    f"[HTS_MR_BYPASS] {direction} 市场={market.market_id[:20]} "
+                    f"T={time_remaining:.0f}s < 120s 但 HTS 放行（持仓到结算无退出风险）"
+                )
 
         # ====== Double Discount 入场过滤（May07 — ridark_eth 77% 策略移植）======
         # 仅在 effective_mid ≤ effective_fv × entry_pct 才入场（50% 安全边际）
