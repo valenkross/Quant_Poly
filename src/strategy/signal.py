@@ -1211,14 +1211,21 @@ class SignalAggregator:
 
         # ====== 最低置信度过滤 ======
         # v9: 0.35→0.70（conf<0.40段实测准确率60%，conf>0.70段69-78%）
+        # HTS 信号（May16 方案 A）跳过此 gate：LSTM 自带 conf 判断，且 OB_HEALTH
+        # 在 stale 时会把 confidence×0，HTS 由 LSTM 高 conf 入场不受影响
         min_confidence = self.min_confidence
-        if action == "BUY" and confidence < min_confidence:
+        if action == "BUY" and confidence < min_confidence and not _hts_tagged:
             logger.info(
                 f"置信度不足: {direction} conf={confidence:.2f} < {min_confidence} "
                 f"edge={abs_edge:.4f} disp={btc_displacement_pct:.3f}% 市场={market.market_id[:16]}"
             )
             action = "NONE"
             direction = "NONE"
+        elif action == "BUY" and confidence < min_confidence and _hts_tagged:
+            logger.warning(
+                f"[HTS_CONF_FLOOR_BYPASS] {direction} 市场={market.market_id[:16]} "
+                f"conf={confidence:.2f} < {min_confidence} 但 HTS 放行（LSTM 自带高 conf）"
+            )
 
         # ====== 低价入场严格过滤 ======
         # 低价 = 逆市场共识，需要强BTC方向信号才能入场
