@@ -409,13 +409,27 @@ class OrderManager:
                     f"高价缩仓(FAK): 入场价{target_price:.2f} > {self.high_price_size_threshold:.2f} "
                     f"→ 仓位×{hp_mult:.0%} ({size_usdc:.2f} USDC) 市场={market_id[:20]}"
                 )
-        if size_usdc < MIN_ORDER_USDC or target_price <= 0:
-            logger.debug(f"风控限制，允许金额 {allowed_size_usdc:.2f} < {MIN_ORDER_USDC} USDC，跳过下单")
+        # HTS 实验仓位（May16 方案 A）允许低至 $1.5（Polymarket 限价单 5 股最低，$0.30 价位 = $1.5）
+        # 普通策略仍受 $2.5 floor 保护
+        _min_order_eff = 1.5 if _hts_active else MIN_ORDER_USDC
+        if size_usdc < _min_order_eff or target_price <= 0:
+            if _hts_active:
+                logger.warning(
+                    f"[HTS] 仓位 {size_usdc:.2f} < {_min_order_eff} USDC 仍拦截 市场={market_id[:20]}"
+                )
+            else:
+                logger.debug(f"风控限制，允许金额 {allowed_size_usdc:.2f} < {MIN_ORDER_USDC} USDC，跳过下单")
             return None
 
         shares = int(size_usdc / target_price)
         if shares < MIN_SHARES:
-            logger.debug(f"计算份额 {shares:.2f} < {MIN_SHARES}，跳过下单")
+            if _hts_active:
+                logger.warning(
+                    f"[HTS] 计算份额 {shares} < {MIN_SHARES} 仍拦截 市场={market_id[:20]} "
+                    f"(size=${size_usdc:.2f} price={target_price:.3f})"
+                )
+            else:
+                logger.debug(f"计算份额 {shares:.2f} < {MIN_SHARES}，跳过下单")
             return None
 
         if self.ob_manager:
