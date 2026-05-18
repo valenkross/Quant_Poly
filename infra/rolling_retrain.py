@@ -17,9 +17,11 @@ UTC 00:15 触发：sqlite 已 rollover，可读完整昨日数据。
 from __future__ import annotations
 
 import csv
+import gzip
 import json
 import os
 import pickle
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -45,6 +47,7 @@ OB_ARCHIVE = PROJECT_ROOT / "logs"  # 服务器上 sqlite 在 logs/
 ML_DIR = PROJECT_ROOT / "ml"
 INFRA_LOG = PROJECT_ROOT / "logs" / "infra.log"
 RETRAIN_LOG_CSV = ML_DIR / "retrain_log.csv"
+TMP_TRAIN = Path("/home/ubuntu/tmp_train")  # /tmp 太小（953MB），用 /home/ubuntu 下（30G 可用）
 
 # 超参（与 v7 完全一致）
 LOOKBACK = 120
@@ -85,6 +88,37 @@ class TradingLSTM(nn.Module):
     def forward(self, x):
         out, _ = self.lstm(x)
         return torch.sigmoid(self.fc(self.dropout(out[:, -1, :]))).squeeze(-1)
+
+
+def resolve_sqlite(date_str: str) -> tuple[Path | None, bool]:
+    """检查指定日期 sqlite 是否可用（.sqlite 或 .sqlite.gz）。
+    返回 (sqlite_path_for_read, is_temp_decompressed)。
+    若是 .gz 则解压到 TMP_TRAIN 并返回 temp 路径 + True（调用方需 cleanup）。
+    """
+    raw = OB_ARCHIVE / f"ob_history_{date_str}.sqlite"
+    gz = OB_ARCHIVE / f"ob_history_{date_str}.sqlite.gz"
+    if raw.exists():
+        return raw, False
+    if gz.exists():
+        TMP_TRAIN.mkdir(parents=True, exist_ok=True)
+        tmp_path = TMP_TRAIN / f"ob_history_{date_str}.sqlite"
+        if not tmp_path.exists():
+            log(f"  decompressing {gz.name} -> {tmp_path}")
+            with gzip.open(gz, 'rb') as f_in, open(tmp_path, 'wb') as f_out:
+                shutil.copyfileobj(f_in, f_out)
+        return tmp_path, True
+    return None, False
+
+
+def cleanup_tmp_train() -> None:
+    """删除 TMP_TRAIN 下所有 ob_history_*.sqlite。"""
+    if not TMP_TRAIN.exists():
+        return
+    for f in TMP_TRAIN.glob("ob_history_*.sqlite"):
+        try:
+            f.unlink()
+        except Exception as e:
+            log(f"cleanup failed {f.name}: {e}")
 
 
 def extract_with_timestamps(db_path: Path):
@@ -222,25 +256,34 @@ def main() -> int:
     train_dates = [today - timedelta(days=d) for d in range(2, 12)]  # 10 天
     log(f"target: train {train_dates[-1]}~{train_dates[0]}, val {val_date}")
 
-    # 1. 检查数据完整性
-    db_train = [OB_ARCHIVE / f"ob_history_{d.isoformat()}.sqlite" for d in train_dates]
-    db_val = OB_ARCHIVE / f"ob_history_{val_date.isoformat()}.sqlite"
-    missing = [str(p.name) for p in [*db_train, db_val] if not p.exists()]
+    # 1. 检查数据完整性（接受 .sqlite 或 .sqlite.gz）
+    train_resolved = []  # list[(date_str, path, is_temp)]
+    missing = []
+    for d in train_dates:
+        path, is_temp = resolve_sqlite(d.isoformat())
+        if path is None:
+            missing.append(f"ob_history_{d.isoformat()}.sqlite[.gz]")
+        else:
+            train_resolved.append((d.isoformat(), path, is_temp))
+    val_path, val_is_temp = resolve_sqlite(val_date.isoformat())
+    if val_path is None:
+        missing.append(f"ob_history_{val_date.isoformat()}.sqlite[.gz]")
     if missing:
         msg = f"missing sqlites: {missing}"
         log(f"SKIP — {msg}")
         append_retrain_log(today.isoformat(), "SKIP_MISSING_DATA", None, 0, msg)
+        cleanup_tmp_train()
         return 0
 
     # 2. 抽取数据
     log("extracting train data...")
     train_parts = []
-    for db in db_train:
+    for date_str, db, _ in train_resolved:
         X, y, ts, mids = extract_with_timestamps(db)
         if X is None:
-            log(f"  {db.name}: 0 samples")
+            log(f"  {date_str}: 0 samples")
             continue
-        log(f"  {db.name}: {len(X)} samples")
+        log(f"  {date_str}: {len(X)} samples")
         train_parts.append((X, y, ts, mids))
     if not train_parts:
         msg = "no train data extracted"
@@ -253,11 +296,12 @@ def main() -> int:
     mids_train = np.concatenate([p[3] for p in train_parts])
 
     log("extracting val data...")
-    X_val, y_val, ts_val, mids_val = extract_with_timestamps(db_val)
+    X_val, y_val, ts_val, mids_val = extract_with_timestamps(val_path)
     if X_val is None or len(X_val) < 50:
         msg = f"val data insufficient ({len(X_val) if X_val is not None else 0})"
         log(f"SKIP — {msg}")
         append_retrain_log(today.isoformat(), "SKIP_NO_VAL", None, len(X_train), msg)
+        cleanup_tmp_train()
         return 0
 
     log(f"train: {len(X_train)} | val: {len(X_val)}")
@@ -347,6 +391,7 @@ def main() -> int:
 
     append_retrain_log(today.isoformat(), "DEPLOYED", val_auc, len(X_train),
                        f"val_acc={val_acc:.3f}")
+    cleanup_tmp_train()
     log("done")
     return 0
 
