@@ -1,0 +1,19 @@
+# Quant_Poly infra cron — 所有时间 UTC
+# 安装：
+#   crontab -e
+#   粘贴下面所有非注释行
+#
+# PATH 防止 cron 找不到 python/tmux
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+# #2 OOS rolling WR 监控 — 每 30 分钟
+*/30 * * * * cd /home/ubuntu/Quant_Poly && /home/ubuntu/Quant_Poly/venv/bin/python infra/check_rolling_wr.py >> logs/infra.log 2>&1
+
+# #3 conf 子集日报 — UTC 00:30（昨日所有市场已结算）
+30 0 * * * cd /home/ubuntu/Quant_Poly && /home/ubuntu/Quant_Poly/venv/bin/python infra/daily_conf_report.py >> logs/infra.log 2>&1
+
+# #1 LSTM 自动重训 — UTC 00:15（sqlite 已 rollover，避开 23:55 daily_report）
+15 0 * * * cd /home/ubuntu/Quant_Poly && /home/ubuntu/Quant_Poly/venv/bin/python infra/rolling_retrain.py >> logs/infra.log 2>&1
+
+# #4 链上每日对账 — UTC 01:15（settlement 事件已上链）
+15 1 * * * cd /home/ubuntu/Quant_Poly && /home/ubuntu/Quant_Poly/venv/bin/python infra/daily_chain_reconcile.py >> logs/infra.log 2>&1

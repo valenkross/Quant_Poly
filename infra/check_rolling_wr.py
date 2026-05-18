@@ -1,0 +1,171 @@
+"""基建 #2: 监控最近 N 笔 WR，低于阈值 → kill tmux + 写 kill_switch.json
+
+完全隔离设计：
+  - 不 import src/*
+  - 读 logs/trades.csv（只读）
+  - 写 data/kill_switch.json 和 logs/infra.log
+  - 用 subprocess 执行 tmux kill-session（不入侵主进程代码）
+
+退出码:
+  0 = 正常（数据足够 OR WR 健康 OR 已 kill）
+  1 = trades.csv 缺失或读失败
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import os
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+# === 配置 ===
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+TRADES_CSV = PROJECT_ROOT / "logs" / "trades.csv"
+KILL_SWITCH = PROJECT_ROOT / "data" / "kill_switch.json"
+INFRA_LOG = PROJECT_ROOT / "logs" / "infra.log"
+BASELINE_FILE = PROJECT_ROOT / "data" / "monitor_baseline.json"  # 监控基线时间戳
+
+ROLLING_N = 100                   # 最近 N 笔（在 baseline 之后）
+MIN_DECIDED = 50                  # 至少这么多 decided 才出判断
+WR_THRESHOLD = 0.65               # 低于此值触发
+TMUX_SESSION = "trading"          # 要停的 tmux session
+
+
+def log(msg: str) -> None:
+    """统一日志（stdout + infra.log）。"""
+    line = f"{datetime.now(timezone.utc).isoformat()} [check_rolling_wr] {msg}"
+    print(line)
+    INFRA_LOG.parent.mkdir(parents=True, exist_ok=True)
+    with open(INFRA_LOG, "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+
+
+def read_baseline_ts() -> str | None:
+    """读取监控基线时间戳。返回 ISO 字符串或 None。"""
+    if not BASELINE_FILE.exists():
+        return None
+    try:
+        return json.load(open(BASELINE_FILE)).get("baseline_ts")
+    except Exception:
+        return None
+
+
+def write_baseline_ts(ts: str | None = None) -> None:
+    """写入基线时间戳。"""
+    ts = ts or datetime.now(timezone.utc).isoformat()
+    BASELINE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with open(BASELINE_FILE, "w", encoding="utf-8") as f:
+        json.dump({"baseline_ts": ts, "set_at": datetime.now(timezone.utc).isoformat()}, f, indent=2)
+    log(f"baseline reset to {ts}")
+
+
+def read_trades() -> list[dict]:
+    """读 trades.csv，返回 list[dict]。Baseline 后的行才被纳入。"""
+    if not TRADES_CSV.exists():
+        log(f"trades.csv missing: {TRADES_CSV}")
+        return []
+    try:
+        with open(TRADES_CSV, encoding="utf-8") as f:
+            all_rows = list(csv.DictReader(f))
+    except Exception as e:
+        log(f"read trades.csv failed: {e}")
+        return []
+    baseline = read_baseline_ts()
+    if baseline:
+        all_rows = [t for t in all_rows if t.get("timestamp", "") >= baseline]
+    return all_rows
+
+
+def compute_rolling_wr(trades: list[dict], n: int = ROLLING_N) -> tuple[int, int, float]:
+    """返回 (n_decided, n_wins, wr) — 仅看最近 n 笔 SELL/SETTLE 行。"""
+    decided = [t for t in trades if t.get("outcome") in ("WIN", "LOSS")]
+    recent = decided[-n:]
+    wins = sum(1 for t in recent if t.get("outcome") == "WIN")
+    wr = wins / len(recent) if recent else 0.0
+    return len(recent), wins, wr
+
+
+def is_killed() -> bool:
+    """检查是否已触发 kill_switch（避免重复触发）。"""
+    return KILL_SWITCH.exists()
+
+
+def trigger_kill(n_decided: int, wins: int, wr: float) -> None:
+    """触发：写 kill_switch + 停 tmux。"""
+    payload = {
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "reason": f"rolling WR {wr:.1%} < {WR_THRESHOLD:.0%} ({wins}W/{n_decided}, last {ROLLING_N})",
+        "n_decided": n_decided,
+        "n_wins": wins,
+        "wr": wr,
+        "threshold": WR_THRESHOLD,
+        "rolling_window": ROLLING_N,
+    }
+    KILL_SWITCH.parent.mkdir(parents=True, exist_ok=True)
+    # 原子写：先写 .tmp 再 rename
+    tmp = KILL_SWITCH.with_suffix(".json.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+    os.replace(tmp, KILL_SWITCH)
+    log(f"[KILL_SWITCH] TRIGGERED: {payload['reason']}")
+
+    # 停 tmux session（执行交易的进程会自然退出）
+    try:
+        result = subprocess.run(
+            ["tmux", "kill-session", "-t", TMUX_SESSION],
+            capture_output=True, text=True, timeout=10
+        )
+        if result.returncode == 0:
+            log(f"tmux kill-session OK: {TMUX_SESSION}")
+        else:
+            log(f"tmux kill-session failed (rc={result.returncode}): {result.stderr.strip()}")
+    except FileNotFoundError:
+        log("tmux not installed — skipping kill-session (kill_switch.json 仍然写入)")
+    except Exception as e:
+        log(f"tmux kill-session 异常: {e}")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dry-run", action="store_true",
+                    help="只打印判断，不写 kill_switch 也不停 tmux")
+    ap.add_argument("--reset-baseline", action="store_true",
+                    help="重置监控基线为 now（部署或恢复时调用）")
+    args = ap.parse_args()
+
+    if args.reset_baseline:
+        write_baseline_ts()
+        return 0
+
+    trades = read_trades()
+    if not trades:
+        log("no trades available")
+        return 1
+
+    if is_killed() and not args.dry_run:
+        ks = json.load(open(KILL_SWITCH))
+        log(f"kill_switch 已激活 ({ks.get('reason', 'unknown')}) — 跳过检查")
+        return 0
+
+    n_decided, wins, wr = compute_rolling_wr(trades, ROLLING_N)
+    log(f"rolling WR check: {wins}W/{n_decided} = {wr:.1%}")
+
+    if n_decided < MIN_DECIDED:
+        log(f"样本不足 ({n_decided} < {MIN_DECIDED}) — skip")
+        return 0
+
+    if wr < WR_THRESHOLD:
+        if args.dry_run:
+            log(f"[DRY_RUN] would KILL: WR {wr:.1%} < {WR_THRESHOLD:.0%}")
+        else:
+            trigger_kill(n_decided, wins, wr)
+    else:
+        log(f"WR {wr:.1%} >= {WR_THRESHOLD:.0%} 健康，无动作")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
