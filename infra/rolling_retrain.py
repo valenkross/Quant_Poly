@@ -90,10 +90,16 @@ class TradingLSTM(nn.Module):
         return torch.sigmoid(self.fc(self.dropout(out[:, -1, :]))).squeeze(-1)
 
 
+def sqlite_available(date_str: str) -> bool:
+    """检查指定日期 sqlite 是否可用（.sqlite 或 .sqlite.gz），不解压。"""
+    raw = OB_ARCHIVE / f"ob_history_{date_str}.sqlite"
+    gz = OB_ARCHIVE / f"ob_history_{date_str}.sqlite.gz"
+    return raw.exists() or gz.exists()
+
+
 def resolve_sqlite(date_str: str) -> tuple[Path | None, bool]:
-    """检查指定日期 sqlite 是否可用（.sqlite 或 .sqlite.gz）。
-    返回 (sqlite_path_for_read, is_temp_decompressed)。
-    若是 .gz 则解压到 TMP_TRAIN 并返回 temp 路径 + True（调用方需 cleanup）。
+    """返回 (sqlite_path_for_read, is_temp_decompressed)。
+    若是 .gz 则解压到 TMP_TRAIN 并返回 temp 路径 + True（调用方必须 cleanup 释放磁盘）。
     """
     raw = OB_ARCHIVE / f"ob_history_{date_str}.sqlite"
     gz = OB_ARCHIVE / f"ob_history_{date_str}.sqlite.gz"
@@ -256,30 +262,35 @@ def main() -> int:
     train_dates = [today - timedelta(days=d) for d in range(2, 12)]  # 10 天
     log(f"target: train {train_dates[-1]}~{train_dates[0]}, val {val_date}")
 
-    # 1. 检查数据完整性（接受 .sqlite 或 .sqlite.gz）
-    train_resolved = []  # list[(date_str, path, is_temp)]
+    # 1. 检查数据完整性（不解压，只 stat）
     missing = []
     for d in train_dates:
-        path, is_temp = resolve_sqlite(d.isoformat())
-        if path is None:
+        if not sqlite_available(d.isoformat()):
             missing.append(f"ob_history_{d.isoformat()}.sqlite[.gz]")
-        else:
-            train_resolved.append((d.isoformat(), path, is_temp))
-    val_path, val_is_temp = resolve_sqlite(val_date.isoformat())
-    if val_path is None:
+    if not sqlite_available(val_date.isoformat()):
         missing.append(f"ob_history_{val_date.isoformat()}.sqlite[.gz]")
     if missing:
         msg = f"missing sqlites: {missing}"
         log(f"SKIP — {msg}")
         append_retrain_log(today.isoformat(), "SKIP_MISSING_DATA", None, 0, msg)
-        cleanup_tmp_train()
         return 0
 
-    # 2. 抽取数据
-    log("extracting train data...")
+    # 2. 抽取数据 — 流式：解压 1 个 → extract → 立刻删除 → 下一个
+    # 避免一次性解压 10 个 sqlite (~30GB) 撑爆磁盘
+    log("extracting train data (streaming decompress)...")
     train_parts = []
-    for date_str, db, _ in train_resolved:
-        X, y, ts, mids = extract_with_timestamps(db)
+    for d in train_dates:
+        date_str = d.isoformat()
+        path, is_temp = resolve_sqlite(date_str)
+        if path is None:
+            log(f"  {date_str}: resolve failed")
+            continue
+        try:
+            X, y, ts, mids = extract_with_timestamps(path)
+        finally:
+            # 关键：抽完立刻释放 ~3GB
+            if is_temp and path.exists():
+                path.unlink()
         if X is None:
             log(f"  {date_str}: 0 samples")
             continue
@@ -296,7 +307,12 @@ def main() -> int:
     mids_train = np.concatenate([p[3] for p in train_parts])
 
     log("extracting val data...")
-    X_val, y_val, ts_val, mids_val = extract_with_timestamps(val_path)
+    val_path, val_is_temp = resolve_sqlite(val_date.isoformat())
+    try:
+        X_val, y_val, ts_val, mids_val = extract_with_timestamps(val_path)
+    finally:
+        if val_is_temp and val_path and val_path.exists():
+            val_path.unlink()
     if X_val is None or len(X_val) < 50:
         msg = f"val data insufficient ({len(X_val) if X_val is not None else 0})"
         log(f"SKIP — {msg}")

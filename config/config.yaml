@@ -61,11 +61,11 @@ strategy:
   # Phase 0: enabled=true + shadow_mode=true → 仅日志 [LSTM_SHADOW]，不真拦截
   # Phase 1 (1-2 天后): shadow_mode=false → 真拦截 |p-0.5| < 0.20
   lstm_filter:
-    enabled: true                        # May15 切 V6：未来函数严格隔离，May14 test AUC 0.7038
-    shadow_mode: true                    # May15 Phase 0：仅记录 V6 决策对比离线，验证 live-vs-offline 40pp gap
-    model_path: ml/lstm_v6_weights.pt    # V6: train May5-12 / val May13 / test May14
-    scaler_path: ml/lstm_v6_scaler.pkl
-    meta_path: ml/lstm_v6_meta.json
+    enabled: true                        # May18 切 lstm_latest_* symlink：自动跟随每日 cron retrain
+    shadow_mode: true                    # 仍 SHADOW 验证期，下次主进程重启后即加载 latest model
+    model_path: ml/lstm_latest_weights.pt    # symlink → 最新版本（当前 v_2026-05-18，val_auc 0.7396）
+    scaler_path: ml/lstm_latest_scaler.pkl
+    meta_path: ml/lstm_latest_meta.json
     min_conf: 0.70                       # |p_up - 0.5| ≥ 0.20 才入场（shadow 期不真拦）
     sample_interval_s: 0.5               # 特征采样节流，匹配训练 0.5s
     lookback: 120                        # 60s 窗口 = 120 × 0.5s
@@ -202,7 +202,7 @@ execution:
     bvr_flip_threshold: 0.20    # buy_vol_ratio 5s vs 30s 偏差门槛 → 方向翻转触发
     cooldown_s: 0.5             # 触发后冷却（秒），防止单次大行情多次触发
     fallback_interval_s: 3.0    # 无触发时最长等待（秒），防WS静默
-  dry_run: false          # 实盘模式
+  dry_run: true           # May17 V7 SHADOW 验证期：24-48h 只观察 LSTM 决策，不下单
   min_order_usdc: 5.0     # Kelly 计算后的最低下单金额
   sell_cooldown_s: 15     # 卖出后冷却期（秒），防止振荡交易，冷却后允许同市场重入
 
@@ -311,7 +311,7 @@ risk:
 # 命中 3 道严格门 → 标记 Position.hold_to_settlement=True，跳过所有早退止损（HARD_SL/MEDIUM/SPIKE/entropy）
 # 预算 $40 / 20 笔自动停。计数器持久化在 counter_file。
 hold_to_settlement_experiment:
-  enabled: true
+  enabled: false           # May17 暂停：先用 V7 SHADOW 验证 24-48h；若 conf≥0.75 子集 WR 持续 ≥80% 再 enable
   per_trade_usdc: 2.0      # 单笔固定（Polymarket 限价单 5 股 × $0.40 = $2 最低）
   max_trades: 20           # 触发 20 笔自动停（计数器持久化跨重启）
   counter_file: "data/hold_experiment_counter.json"
