@@ -380,6 +380,9 @@ def main() -> int:
             "features": ['log_ret_1', 'log_ret_5', 'log_ret_20', 'mid_diff_1', 'vol_ratio',
                          'spread_z', 'obi_a', 'cross_log_ret'],
             "val_auc": float(val_auc), "val_acc": float(val_acc), "val_brier": float(val_brier),
+            "test_auc": float(val_auc),  # 兼容字段：rolling retrain 无独立 test set，回退 val_auc
+            "test_acc": float(val_acc),
+            "test_brier": float(val_brier),
             "train_size": len(X_train), "val_size": len(X_val),
             "trained_at_utc": datetime.now(timezone.utc).isoformat(),
             "train_dates": [d.isoformat() for d in train_dates],

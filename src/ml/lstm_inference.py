@@ -57,10 +57,11 @@ class LSTMSignalFilter:
             self._model.eval()
             torch.set_num_threads(1)  # 单线程公平 latency（已在 ml/latency_test.py 验证 p95=1.33ms）
             self.ready = True
+            _auc = self._meta.get('test_auc', self._meta.get('val_auc', 0.0))
             logger.info(
                 f"[LSTM] 加载完成: input={self._meta['input_size']} "
                 f"hidden={self._meta['hidden_size']} layers={self._meta['num_layers']} "
-                f"lookback={self._meta['lookback']} test_auc={self._meta['test_auc']:.4f}"
+                f"lookback={self._meta['lookback']} auc={_auc:.4f}"
             )
         except Exception as e:
             logger.warning(f"[LSTM] 加载失败，filter 不可用: {e}")
