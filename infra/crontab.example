@@ -17,3 +17,9 @@ PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 # #4 链上每日对账 — UTC 01:15（settlement 事件已上链）
 15 1 * * * cd /home/ubuntu/Quant_Poly && /home/ubuntu/Quant_Poly/venv/bin/python infra/daily_chain_reconcile.py >> logs/infra.log 2>&1
+
+# #5 SHADOW 复盘 — 每 4 小时（自动检测最新 V7_START）
+0 */4 * * * cd /home/ubuntu/Quant_Poly && /home/ubuntu/Quant_Poly/venv/bin/python ml/shadow_review_v7.py >> logs/shadow_review.log 2>&1
+
+# #6 主进程重启加载新模型 — UTC 00:40（retrain 在 00:15-00:35 完成；20min 后保证 symlink 已更新）
+40 0 * * * tmux kill-session -t trading 2>/dev/null; sleep 5; bash /home/ubuntu/Quant_Poly/start.sh > /tmp/restart_cron.log 2>&1
