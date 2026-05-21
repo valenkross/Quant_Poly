@@ -359,6 +359,25 @@ def main() -> int:
     val_brier = brier_score_loss(y_val, val_pred)
     log(f"val_auc={val_auc:.4f} val_acc={val_acc:.4f} val_brier={val_brier:.4f}")
 
+    # Temperature scaling (May 21): LBFGS 在 val set 最小化 NLL 拟合 T
+    val_probs_clipped = np.clip(val_pred, 1e-6, 1 - 1e-6)
+    val_logits = np.log(val_probs_clipped / (1.0 - val_probs_clipped))
+    val_logits_t = torch.FloatTensor(val_logits)
+    val_y_t = torch.FloatTensor(y_val.astype(np.float32))
+    T_param = torch.nn.Parameter(torch.ones(1))
+    T_opt = torch.optim.LBFGS([T_param], lr=0.01, max_iter=50)
+
+    def _t_closure() -> torch.Tensor:
+        T_opt.zero_grad()
+        scaled = torch.sigmoid(val_logits_t / T_param.clamp(min=0.1))
+        loss = nn.functional.binary_cross_entropy(scaled, val_y_t)
+        loss.backward()
+        return loss
+
+    T_opt.step(_t_closure)
+    temperature = float(T_param.clamp(min=0.1).item())
+    log(f"temperature fit: T={temperature:.4f} (val NLL minimized)")
+
     # 5. 部署门槛
     if val_auc < MIN_VAL_AUC:
         msg = f"val_auc {val_auc:.4f} < {MIN_VAL_AUC} 不部署"
@@ -383,6 +402,7 @@ def main() -> int:
             "test_auc": float(val_auc),  # 兼容字段：rolling retrain 无独立 test set，回退 val_auc
             "test_acc": float(val_acc),
             "test_brier": float(val_brier),
+            "temperature": temperature,  # May 21 校准修复，inference 用
             "train_size": len(X_train), "val_size": len(X_val),
             "trained_at_utc": datetime.now(timezone.utc).isoformat(),
             "train_dates": [d.isoformat() for d in train_dates],

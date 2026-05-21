@@ -1133,6 +1133,28 @@ class SignalAggregator:
         # shadow_mode=true 时仅日志 [LSTM_SHADOW]，用于校准期对比
         # 同时为 Hold-to-Settle 实验（May16 方案 A）评估 3 道严格门，标记 _hts_tagged
         _hts_tagged = False
+
+        # ====== 前置 Gate (May 21 5-20 归因) ======
+        # 5-20 SHADOW 数据归因发现 LSTM 在两类场景下系统性失效：
+        #   Gate A: UTC 00-08 段 WR=51% (vs 12-24 段 77%) → 凌晨低流动性
+        #   Gate B: chop 行情 (|5min BTC chg| < 0.05%) WR=64% (vs trending 78%)
+        if action == "BUY" and self.lstm_enabled_flag and self.lstm_filter is not None:
+            _utc_hour = datetime.now(timezone.utc).hour
+            _gate_reason = None
+            if 0 <= _utc_hour < 8:
+                _gate_reason = f"hour={_utc_hour}<8 (low-liquidity)"
+            else:
+                _btc_5m_pct = btc_feed.price_change_pct(300)
+                if _btc_5m_pct is not None and abs(_btc_5m_pct) < 0.05:
+                    _gate_reason = f"chop |5m_chg|={abs(_btc_5m_pct):.3f}%<0.05%"
+            if _gate_reason:
+                logger.warning(
+                    f"[LSTM_GATE_BLOCK] {direction} 入场被前置 gate 拦截: "
+                    f"{_gate_reason} 市场={market.market_id[:16]}"
+                )
+                direction = "NONE"
+                action = "NONE"
+
         if (action == "BUY" and self.lstm_enabled_flag
                 and self.lstm_filter is not None and self.feature_buffer is not None):
             try:

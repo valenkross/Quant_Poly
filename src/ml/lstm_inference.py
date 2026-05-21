@@ -3,6 +3,7 @@
 """
 import json
 import logging
+import math
 import pickle
 from typing import Optional
 
@@ -56,12 +57,15 @@ class LSTMSignalFilter:
             self._model.load_state_dict(state)
             self._model.eval()
             torch.set_num_threads(1)  # 单线程公平 latency（已在 ml/latency_test.py 验证 p95=1.33ms）
+            # 温度缩放（May 21 校准修复）：5-20 SHADOW 数据显示 conf 0.80 桶 WR 65.6%（过度自信）
+            # T=1.0 即关闭；retrain 拟合后写入 meta；老 meta 无该字段时回退 1.5（经验值）
+            self._temperature: float = float(self._meta.get("temperature", 1.5))
             self.ready = True
             _auc = self._meta.get('test_auc', self._meta.get('val_auc', 0.0))
             logger.info(
                 f"[LSTM] 加载完成: input={self._meta['input_size']} "
                 f"hidden={self._meta['hidden_size']} layers={self._meta['num_layers']} "
-                f"lookback={self._meta['lookback']} auc={_auc:.4f}"
+                f"lookback={self._meta['lookback']} auc={_auc:.4f} T={self._temperature:.3f}"
             )
         except Exception as e:
             logger.warning(f"[LSTM] 加载失败，filter 不可用: {e}")
@@ -87,7 +91,12 @@ class LSTMSignalFilter:
             x_scaled = self._scaler.transform(x_2d).reshape(feature_window.shape).astype(np.float32)
             with torch.no_grad():
                 pred = self._model(torch.FloatTensor(x_scaled).unsqueeze(0))
-            return float(pred.item())
+            prob = float(pred.item())
+            # 温度缩放：T>1 软化高 conf（高度自信被压回更合理的概率）
+            if self._temperature != 1.0 and 0.0 < prob < 1.0:
+                logit = math.log(prob / (1.0 - prob))
+                prob = 1.0 / (1.0 + math.exp(-logit / self._temperature))
+            return prob
         except Exception as e:
             logger.debug(f"[LSTM] 推理异常: {e}")
             return None
