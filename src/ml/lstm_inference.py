@@ -57,9 +57,11 @@ class LSTMSignalFilter:
             self._model.load_state_dict(state)
             self._model.eval()
             torch.set_num_threads(1)  # 单线程公平 latency（已在 ml/latency_test.py 验证 p95=1.33ms）
-            # 温度缩放（May 21 校准修复）：5-20 SHADOW 数据显示 conf 0.80 桶 WR 65.6%（过度自信）
-            # T=1.0 即关闭；retrain 拟合后写入 meta；老 meta 无该字段时回退 1.5（经验值）
-            self._temperature: float = float(self._meta.get("temperature", 1.5))
+            # 温度缩放：retrain 用 LBFGS 在 val set 拟合 T 写入 meta；老 meta 无该字段时回退 1.0（无缩放）
+            # 历史教训 (May 21): 曾把 fallback 设为 1.5（基于 v_2026-05-19 5-20 归因），但 v_2026-05-22
+            # retrain 实际拟合出 T=0.95 → 不同模型/不同 val set 最优 T 差异很大。固定 fallback 会
+            # 让没拟合 T 的旧模型沉默或失真。退回 1.0 保证 retrain 故障时不破坏模型原生行为。
+            self._temperature: float = float(self._meta.get("temperature", 1.0))
             self.ready = True
             _auc = self._meta.get('test_auc', self._meta.get('val_auc', 0.0))
             logger.info(
