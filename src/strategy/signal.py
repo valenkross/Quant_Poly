@@ -310,6 +310,10 @@ class SignalAggregator:
         self.lstm_min_conf: float = 0.70
         self.lstm_enabled_flag: bool = False
 
+        # LSTM Ensemble consensus (May 22 D1)：top-N secondary 模型方向投票
+        self.lstm_ensemble = None
+        self.lstm_consensus_min: int = 999  # 不可达，等价于关闭（set_lstm_ensemble 注入后启用）
+
         # Hold-to-Settle 实验配置（May16 方案 A）
         _hts = config.get("hold_to_settlement_experiment", {})
         self.hts_enabled: bool = bool(_hts.get("enabled", False))
@@ -334,6 +338,16 @@ class SignalAggregator:
             logger.info(
                 f"[LSTM] filter 已激活: shadow_mode={self.lstm_shadow_mode} "
                 f"min_conf={self.lstm_min_conf}"
+            )
+
+    def set_lstm_ensemble(self, lstm_ensemble, consensus_min: int) -> None:
+        """注入 ensemble secondary 模型 + consensus 最低同意数（May 22 D1）。"""
+        self.lstm_ensemble = lstm_ensemble
+        self.lstm_consensus_min = int(consensus_min)
+        if lstm_ensemble is not None:
+            logger.info(
+                f"[Ensemble] consensus gate 已激活: N={lstm_ensemble.n_models} "
+                f"min_agree={self.lstm_consensus_min} (含 primary)"
             )
 
     # ------------------------------------------------------------------
@@ -1164,16 +1178,38 @@ class SignalAggregator:
                     if _p_up is not None:
                         _lstm_conf = _p_up if direction == "UP" else (1.0 - _p_up)
                         _would_block = _lstm_conf < self.lstm_min_conf
+
+                        # Ensemble consensus check (May 22 D1)：含 primary 在内的同向票数
+                        _consensus_str = ""
+                        _consensus_block = False
+                        if self.lstm_ensemble is not None:
+                            _dirs = self.lstm_ensemble.predict_directions(_feat)
+                            if _dirs is not None:
+                                _primary_dir = 1 if _p_up > 0.5 else 0
+                                _agree = sum(1 for d in _dirs if d == _primary_dir) + 1  # +1 含 primary
+                                _total = self.lstm_ensemble.n_models + 1
+                                _consensus_str = f" consensus={_agree}/{_total}"
+                                _consensus_block = _agree < self.lstm_consensus_min
+
                         if self.lstm_shadow_mode:
                             logger.info(
                                 f"[LSTM_SHADOW] {direction} 市场={market.market_id[:16]} "
-                                f"p_up={_p_up:.3f} lstm_conf={_lstm_conf:.3f} "
+                                f"p_up={_p_up:.3f} lstm_conf={_lstm_conf:.3f}"
+                                f"{_consensus_str} "
                                 f"would_block={_would_block} (min_conf={self.lstm_min_conf})"
                             )
                         elif _would_block:
                             logger.warning(
                                 f"[LSTM_BLOCK_ENTRY] {direction} 入场被 LSTM 拦截: "
                                 f"p_up={_p_up:.3f} → conf={_lstm_conf:.3f} < {self.lstm_min_conf} "
+                                f"市场={market.market_id[:16]}"
+                            )
+                            direction = "NONE"
+                            action = "NONE"
+                        elif _consensus_block:
+                            logger.warning(
+                                f"[LSTM_CONSENSUS_BLOCK] {direction} 入场被 ensemble 拦截:"
+                                f"{_consensus_str} < {self.lstm_consensus_min} "
                                 f"市场={market.market_id[:16]}"
                             )
                             direction = "NONE"

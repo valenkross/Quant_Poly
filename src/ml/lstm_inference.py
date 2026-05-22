@@ -5,7 +5,7 @@ import json
 import logging
 import math
 import pickle
-from typing import Optional
+from typing import Optional, List, Dict
 
 import numpy as np
 import torch
@@ -101,4 +101,75 @@ class LSTMSignalFilter:
             return prob
         except Exception as e:
             logger.debug(f"[LSTM] 推理异常: {e}")
+            return None
+
+
+class LSTMEnsembleFilter:
+    """Secondary 模型 ensemble，用于 consensus check（May 22 D1 方案）。
+
+    阶段 0.5 验证：top-3 模型 (5-20, 5-21, 5-22) 在 val set 上 3/3 一致样本 acc 72.8%
+    vs 全部样本 acc 68.9% (+4.0pp)。conf 0.55-0.70 区间提升 +1.5~3.1pp。
+
+    用法：调用方先用 primary LSTMSignalFilter.predict() 拿 p_up，再用本类
+    predict_directions() 拿 secondary 们的方向，计算同向数。
+    """
+
+    def __init__(self, model_specs: List[Dict[str, str]]):
+        """
+        model_specs: [{"weights": p, "scaler": p, "meta": p}, ...]
+        """
+        self.models = []  # [(_TradingLSTM, scaler, T, version_tag), ...]
+        for spec in model_specs:
+            try:
+                w_path = spec["weights"]
+                s_path = spec["scaler"]
+                m_path = spec["meta"]
+                with open(m_path, "r", encoding="utf-8") as f:
+                    meta = json.load(f)
+                with open(s_path, "rb") as f:
+                    scaler = pickle.load(f)
+                model = _TradingLSTM(
+                    input_size=meta["input_size"],
+                    hidden_size=meta["hidden_size"],
+                    num_layers=meta["num_layers"],
+                )
+                state = torch.load(w_path, map_location="cpu", weights_only=True)
+                model.load_state_dict(state)
+                model.eval()
+                T = float(meta.get("temperature", 1.0))
+                # 版本标签从 weights 路径推断（如 lstm_v_2026-05-20_weights.pt → 2026-05-20）
+                tag = w_path.split("lstm_v_")[-1].split("_weights")[0] if "lstm_v_" in w_path else w_path
+                self.models.append((model, scaler, T, tag))
+                logger.info(
+                    f"[Ensemble] 加载 secondary: {tag} "
+                    f"auc={meta.get('val_auc', 0):.4f} T={T:.3f}"
+                )
+            except Exception as e:
+                logger.warning(f"[Ensemble] 加载 {spec.get('weights')} 失败: {e}")
+        self.n_models = len(self.models)
+        self.ready = self.n_models > 0
+        if self.ready:
+            logger.info(f"[Ensemble] 就绪，N={self.n_models} secondary 模型")
+        else:
+            logger.warning("[Ensemble] 无可用 secondary 模型，consensus 检查将跳过")
+
+    def predict_directions(self, feature_window: Optional[np.ndarray]) -> Optional[List[int]]:
+        """返回每个 secondary 模型的方向：1=UP, 0=DOWN。
+        feature_window 应与 primary 模型形状一致。失败一律返回 None。"""
+        if not self.ready or feature_window is None:
+            return None
+        try:
+            x_2d = feature_window.reshape(-1, feature_window.shape[-1])
+            dirs = []
+            for model, scaler, T, _tag in self.models:
+                x_scaled = scaler.transform(x_2d).reshape(feature_window.shape).astype(np.float32)
+                with torch.no_grad():
+                    p = float(model(torch.FloatTensor(x_scaled).unsqueeze(0)).item())
+                if T != 1.0 and 0.0 < p < 1.0:
+                    logit = math.log(p / (1.0 - p))
+                    p = 1.0 / (1.0 + math.exp(-logit / T))
+                dirs.append(1 if p > 0.5 else 0)
+            return dirs
+        except Exception as e:
+            logger.debug(f"[Ensemble] 推理异常: {e}")
             return None

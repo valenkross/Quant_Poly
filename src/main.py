@@ -153,9 +153,10 @@ class TradingEngine:
         _lstm_cfg = config["strategy"].get("lstm_filter", {})
         self.feature_buffer = None
         self.lstm_filter = None
+        self.lstm_ensemble = None
         if _lstm_cfg.get("enabled", False):
             try:
-                from src.ml.lstm_inference import LSTMSignalFilter
+                from src.ml.lstm_inference import LSTMSignalFilter, LSTMEnsembleFilter
                 from src.data.feature_buffer import FeatureBuffer
                 self.lstm_filter = LSTMSignalFilter(
                     model_path=_lstm_cfg["model_path"],
@@ -167,6 +168,14 @@ class TradingEngine:
                         lookback=int(_lstm_cfg.get("lookback", 120)),
                         sample_interval_s=float(_lstm_cfg.get("sample_interval_s", 0.5)),
                     )
+                    # Ensemble consensus filter (May 22 D1)
+                    _ens_cfg = _lstm_cfg.get("ensemble", {})
+                    if _ens_cfg.get("enabled", False):
+                        _specs = _ens_cfg.get("models", [])
+                        if _specs:
+                            self.lstm_ensemble = LSTMEnsembleFilter(_specs)
+                            if not self.lstm_ensemble.ready:
+                                self.lstm_ensemble = None
                 else:
                     self.lstm_filter = None
             except Exception as _lstm_init_err:
@@ -175,7 +184,11 @@ class TradingEngine:
                 )
                 self.lstm_filter = None
                 self.feature_buffer = None
+                self.lstm_ensemble = None
         self.signal_agg.set_lstm_filter(self.lstm_filter, self.feature_buffer)
+        if self.lstm_ensemble is not None:
+            self.signal_agg.set_lstm_ensemble(self.lstm_ensemble,
+                                              int(_lstm_cfg.get("ensemble", {}).get("consensus_min", 999)))
 
         # 模型注册中心（多模型并行架构）
         from src.strategy.model_registry import ModelRegistry

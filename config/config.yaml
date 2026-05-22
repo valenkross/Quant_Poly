@@ -69,6 +69,19 @@ strategy:
     min_conf: 0.70                       # |p_up - 0.5| ≥ 0.20 才入场（shadow 期不真拦）
     sample_interval_s: 0.5               # 特征采样节流，匹配训练 0.5s
     lookback: 120                        # 60s 窗口 = 120 × 0.5s
+    # Ensemble consensus gate (May 22 D1)：secondary 模型方向投票
+    # Stage 0.5 验证：3/3 一致样本 acc 72.8% vs 全体 68.9% (+4.0pp)
+    # consensus_min = primary + secondary 同向数门槛（3 = 全部一致）
+    ensemble:
+      enabled: true
+      consensus_min: 3                   # primary + 2 secondary 必须 3/3 一致
+      models:
+        - weights: ml/lstm_v_2026-05-20_weights.pt
+          scaler: ml/lstm_v_2026-05-20_scaler.pkl
+          meta: ml/lstm_v_2026-05-20_meta.json
+        - weights: ml/lstm_v_2026-05-21_weights.pt
+          scaler: ml/lstm_v_2026-05-21_scaler.pkl
+          meta: ml/lstm_v_2026-05-21_meta.json
 
   # 微结构信号模型（v2 — BTC tick 数据驱动）
   microstructure:
