@@ -1148,15 +1148,17 @@ class SignalAggregator:
         # 同时为 Hold-to-Settle 实验（May16 方案 A）评估 3 道严格门，标记 _hts_tagged
         _hts_tagged = False
 
-        # ====== 前置 Gate (May 21 5-20 归因) ======
-        # 5-20 SHADOW 数据归因发现 LSTM 在两类场景下系统性失效：
-        #   Gate A: UTC 00-08 段 WR=51% (vs 12-24 段 77%) → 凌晨低流动性
+        # ====== 前置 Gate (May 21 5-20 归因, May 24 multi-day 复核) ======
+        # 5-15→5-20 6 天 multi-day 归因 (2231 笔):
+        #   Gate A: UTC 00-06 段 conf>=0.75 WR=51% (vs 欧盘 78%) → 凌晨结构性失效
+        #     - 5-24 复核: UTC 06-08 WR 不再显著差 (06:00 n=7 WR 86%), 仅 00-05 真崩
+        #     - 故 Gate A 从 0-8 收窄到 0-6, 释放 06-08 两小时
         #   Gate B: chop 行情 (|5min BTC chg| < 0.05%) WR=64% (vs trending 78%)
         if action == "BUY" and self.lstm_enabled_flag and self.lstm_filter is not None:
             _utc_hour = datetime.now(timezone.utc).hour
             _gate_reason = None
-            if 0 <= _utc_hour < 8:
-                _gate_reason = f"hour={_utc_hour}<8 (low-liquidity)"
+            if 0 <= _utc_hour < 6:
+                _gate_reason = f"hour={_utc_hour}<6 (low-liquidity)"
             else:
                 _btc_5m_pct = btc_feed.price_change_pct(300)
                 if _btc_5m_pct is not None and abs(_btc_5m_pct) < 0.05:
