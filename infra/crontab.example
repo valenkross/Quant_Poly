@@ -21,5 +21,8 @@ PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 # #5 SHADOW 复盘 — 每 4 小时（自动检测最新 V7_START）
 0 */4 * * * cd /home/ubuntu/Quant_Poly && /home/ubuntu/Quant_Poly/venv/bin/python ml/shadow_review_v7.py >> logs/shadow_review.log 2>&1
 
+# #5b Walk-forward T 拟合 — UTC 00:45（retrain 00:32 后 + restart 00:55 前，每天用实战数据校准 T）
+45 0 * * * cd /home/ubuntu/Quant_Poly && /home/ubuntu/Quant_Poly/venv/bin/python infra/refit_temperature.py >> logs/infra.log 2>&1
+
 # #6 主进程重启加载新模型 — UTC 00:55（retrain 时长不稳定 38s~9min，35min buffer 兜底；5-23 修）
 55 0 * * * tmux kill-session -t trading 2>/dev/null; sleep 5; bash /home/ubuntu/Quant_Poly/start.sh > /tmp/restart_cron.log 2>&1
