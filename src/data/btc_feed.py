@@ -19,21 +19,21 @@ import websockets
 logger = logging.getLogger(__name__)
 
 # 各交易所 WS 配置：(url, 订阅消息函数, 价格解析函数)
+# 顺序 = 优先级（May24 P0 测量：Binance tick 密度 13/s vs OKX 1.6/s，延迟相同 ~105ms）
+# → Binance 主源；OKX/Bybit 仅在 Binance 不可用时 fail-over（历史上 Binance 偶发封禁）
 WS_SOURCES = [
     {
-        "name": "OKX",
-        "url": "wss://ws.okx.com:8443/ws/v5/public",
-        "subscribe": lambda: json.dumps({
-            "op": "subscribe",
-            "args": [{"channel": "trades", "instId": "BTC-USDT"}]
-        }),
-        # 返回 (price, ts, volume, side)；side="buy"|"sell"（taker方向）
+        "name": "Binance",
+        "url": "wss://stream.binance.com:9443/ws/btcusdt@trade",
+        "subscribe": None,
+        # m=True: 买方是做市商(被动) → taker是卖方 → side="sell"
+        # m=False: 卖方是做市商(被动) → taker是买方 → side="buy"
         "parse": lambda msg: (
-            float(msg["data"][0]["px"]),
-            float(msg["data"][0]["ts"]) / 1000.0,
-            float(msg["data"][0]["sz"]),
-            msg["data"][0].get("side", "buy"),
-        ) if msg.get("data") and msg.get("arg", {}).get("channel") == "trades" else None,
+            float(msg["p"]),
+            float(msg["T"]) / 1000.0,
+            float(msg["q"]),
+            "sell" if msg.get("m", False) else "buy",
+        ) if "p" in msg and "T" in msg else None,
     },
     {
         "name": "Bybit",
@@ -50,17 +50,19 @@ WS_SOURCES = [
         ) if msg.get("data") and msg.get("topic", "").startswith("publicTrade") else None,
     },
     {
-        "name": "Binance",
-        "url": "wss://stream.binance.com:9443/ws/btcusdt@trade",
-        "subscribe": None,
-        # m=True: 买方是做市商(被动) → taker是卖方 → side="sell"
-        # m=False: 卖方是做市商(被动) → taker是买方 → side="buy"
+        "name": "OKX",
+        "url": "wss://ws.okx.com:8443/ws/v5/public",
+        "subscribe": lambda: json.dumps({
+            "op": "subscribe",
+            "args": [{"channel": "trades", "instId": "BTC-USDT"}]
+        }),
+        # 返回 (price, ts, volume, side)；side="buy"|"sell"（taker方向）
         "parse": lambda msg: (
-            float(msg["p"]),
-            float(msg["T"]) / 1000.0,
-            float(msg["q"]),
-            "sell" if msg.get("m", False) else "buy",
-        ) if "p" in msg and "T" in msg else None,
+            float(msg["data"][0]["px"]),
+            float(msg["data"][0]["ts"]) / 1000.0,
+            float(msg["data"][0]["sz"]),
+            msg["data"][0].get("side", "buy"),
+        ) if msg.get("data") and msg.get("arg", {}).get("channel") == "trades" else None,
     },
 ]
 
