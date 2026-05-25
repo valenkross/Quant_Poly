@@ -39,12 +39,12 @@ KILL_SWITCH_MAX_AGE_DAYS = 3      # kill_switch.json 超过此天数自动清理
 
 
 def log(msg: str) -> None:
-    """统一日志（stdout + infra.log）。"""
+    """统一日志。May25 修：不再 print + 写文件双写（cron `>> infra.log 2>&1` 会导致同行写两次）。
+    cron 调用时：stdout 重定向到 infra.log（写一次）
+    交互调用时：stdout 直接显示（写一次）
+    """
     line = f"{datetime.now(timezone.utc).isoformat()} [check_rolling_wr] {msg}"
-    print(line)
-    INFRA_LOG.parent.mkdir(parents=True, exist_ok=True)
-    with open(INFRA_LOG, "a", encoding="utf-8") as f:
-        f.write(line + "\n")
+    print(line, flush=True)
 
 
 def read_baseline_ts() -> str | None:

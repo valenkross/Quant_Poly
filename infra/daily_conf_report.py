@@ -47,11 +47,9 @@ def _to_sec(s: str) -> float:
 
 
 def log(msg: str) -> None:
+    """May25 修：不再 print + 写文件双写（cron `>> infra.log 2>&1` 会导致双写）。"""
     line = f"{datetime.now(timezone.utc).isoformat()} [daily_conf_report] {msg}"
-    print(line)
-    INFRA_LOG.parent.mkdir(parents=True, exist_ok=True)
-    with open(INFRA_LOG, "a", encoding="utf-8") as f:
-        f.write(line + "\n")
+    print(line, flush=True)
 
 
 def parse_shadow_with_ask(date_filter: str) -> list[dict]:

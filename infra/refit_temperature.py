@@ -43,11 +43,9 @@ SHADOW_RE = re.compile(
 
 
 def log(msg: str) -> None:
+    """May25 修：不再 print + 写文件双写（cron `>> infra.log 2>&1` 会导致双写）。"""
     line = f"{datetime.now(timezone.utc).isoformat()} [refit_temperature] {msg}"
-    print(line)
-    INFRA_LOG.parent.mkdir(parents=True, exist_ok=True)
-    with open(INFRA_LOG, "a", encoding="utf-8") as f:
-        f.write(line + "\n")
+    print(line, flush=True)
 
 
 def fetch_outcome(market_id: str) -> str:
