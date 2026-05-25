@@ -34,6 +34,8 @@ WR_THRESHOLD = 0.65               # WR 低于此值触发（保留作 fallback�
 # May25 EV pivot: 真正应该看的是单笔平均 P&L，WR 高但 P&L 负 = 在赔钱
 EV_THRESHOLD = 0.0                # 单笔平均 pnl 低于此值触发（cumulative > 0 = 不赔钱）
 TMUX_SESSION = "trading"          # 要停的 tmux session
+KILL_SWITCH_MAX_AGE_DAYS = 3      # kill_switch.json 超过此天数自动清理 + reset baseline
+                                  # 教训：5-21 stale kill_switch 让监测罢工 5 天直到 5-25 才被发现
 
 
 def log(msg: str) -> None:
@@ -114,6 +116,30 @@ def is_killed() -> bool:
     return KILL_SWITCH.exists()
 
 
+def auto_clear_stale_kill_switch() -> bool:
+    """如果 kill_switch.json 存在且超过 KILL_SWITCH_MAX_AGE_DAYS 天，自动清理 + reset baseline。
+
+    返回 True 如果做了清理。教训：5-21 触发的 kill_switch 静默 5 天阻止监测。
+    """
+    if not KILL_SWITCH.exists():
+        return False
+    try:
+        ks = json.load(open(KILL_SWITCH))
+        ts_str = ks.get("ts", "")
+        ts_dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+        age = datetime.now(timezone.utc) - ts_dt
+        if age.days < KILL_SWITCH_MAX_AGE_DAYS:
+            return False
+        log(f"[AUTO_CLEAR] kill_switch.json 已 stale {age.days} 天 (> {KILL_SWITCH_MAX_AGE_DAYS}d) "
+            f"原因 '{ks.get('reason','?')}' — 自动清理 + reset baseline")
+        KILL_SWITCH.unlink()
+        write_baseline_ts()  # baseline 重置到 now，避免旧数据污染新监测
+        return True
+    except Exception as e:
+        log(f"[AUTO_CLEAR] 解析 kill_switch 失败: {e} — 跳过自动清理")
+        return False
+
+
 def trigger_kill(n_decided: int, wins: int, wr: float, reason: str,
                  total_pnl: float = 0.0, avg_pnl: float = 0.0) -> None:
     """触发：写 kill_switch + 停 tmux。"""
@@ -164,6 +190,9 @@ def main() -> int:
     if args.reset_baseline:
         write_baseline_ts()
         return 0
+
+    # May25: 入口先检查 stale kill_switch，>3d 自动清理（防 5-21 那样静默罢工）
+    auto_clear_stale_kill_switch()
 
     trades = read_trades()
     if not trades:
