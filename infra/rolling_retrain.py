@@ -128,14 +128,18 @@ def cleanup_tmp_train() -> None:
 
 
 def extract_with_timestamps(db_path: Path):
-    """与 train_lstm_v7.py 同款提取（独立 import 太重，直接 inline）。"""
+    """与 train_lstm_v7.py 同款提取（独立 import 太重，直接 inline）。
+
+    May25 EV pivot: 额外返回每样本在决策时刻 (idx-1) 的 a_ask / b_ask，用于 val EV 计算。
+    """
     if not db_path.exists():
-        return None, None, None, None
+        return None, None, None, None, None, None
     conn = sqlite3.connect(str(db_path))
     market_ids = [r[0] for r in conn.execute(
         "SELECT market_id FROM ob_snapshots WHERE level=0 GROUP BY market_id HAVING COUNT(*) > 500"
     )]
     X_list, y_list, ts_list, mids_list = [], [], [], []
+    ask_a_list, ask_b_list = [], []  # May25: 决策时刻 ask 价（用于 val EV）
     for mid in market_ids:
         rows = conn.execute(
             "SELECT timestamp_ms, token_id, side, level, price, size "
@@ -195,11 +199,15 @@ def extract_with_timestamps(db_path: Path):
         else: continue
         X_list.append(feat); y_list.append(lbl)
         ts_list.append(int(df['ts'].iloc[idx - 1])); mids_list.append(mid)
+        # 决策时刻 ask（idx-1 是 feature window 最后一格，即"现在"）
+        ask_a_list.append(float(df['a_ask'].iloc[idx - 1]))
+        ask_b_list.append(float(df['b_ask'].iloc[idx - 1]))
     conn.close()
     if not X_list:
-        return None, None, None, None
+        return None, None, None, None, None, None
     return (np.array(X_list, dtype=np.float32), np.array(y_list),
-            np.array(ts_list, dtype=np.int64), np.array(mids_list))
+            np.array(ts_list, dtype=np.int64), np.array(mids_list),
+            np.array(ask_a_list, dtype=np.float32), np.array(ask_b_list, dtype=np.float32))
 
 
 def train(model, train_loader, val_loader):
@@ -286,7 +294,7 @@ def main() -> int:
             log(f"  {date_str}: resolve failed")
             continue
         try:
-            X, y, ts, mids = extract_with_timestamps(path)
+            X, y, ts, mids, ask_a, ask_b = extract_with_timestamps(path)
         finally:
             # 关键：抽完立刻释放 ~3GB
             if is_temp and path.exists():
@@ -295,7 +303,7 @@ def main() -> int:
             log(f"  {date_str}: 0 samples")
             continue
         log(f"  {date_str}: {len(X)} samples")
-        train_parts.append((X, y, ts, mids))
+        train_parts.append((X, y, ts, mids, ask_a, ask_b))
     if not train_parts:
         msg = "no train data extracted"
         log(f"SKIP — {msg}")
@@ -305,11 +313,14 @@ def main() -> int:
     y_train = np.concatenate([p[1] for p in train_parts])
     ts_train = np.concatenate([p[2] for p in train_parts])
     mids_train = np.concatenate([p[3] for p in train_parts])
+    # train ask 暂不用（仅 val EV 用），但保留供未来使用
+    # ask_a_train = np.concatenate([p[4] for p in train_parts])
+    # ask_b_train = np.concatenate([p[5] for p in train_parts])
 
     log("extracting val data...")
     val_path, val_is_temp = resolve_sqlite(val_date.isoformat())
     try:
-        X_val, y_val, ts_val, mids_val = extract_with_timestamps(val_path)
+        X_val, y_val, ts_val, mids_val, ask_a_val, ask_b_val = extract_with_timestamps(val_path)
     finally:
         if val_is_temp and val_path and val_path.exists():
             val_path.unlink()
@@ -378,6 +389,50 @@ def main() -> int:
     temperature = float(T_param.clamp(min=0.1).item())
     log(f"temperature fit: T={temperature:.4f} (val NLL minimized)")
 
+    # === May25 EV pivot: val EV 计算 ===
+    # 模型预测 P(token_a wins) = p。决策：p>0.5 买 a，else 买 b。
+    # 与 live system 一致：用 T-scaled 概率作为 conf。
+    FEE = 0.02
+    p_cal = 1.0 / (1.0 + np.exp(-val_logits / max(temperature, 0.1)))  # T-calibrated prob of a winning
+
+    def _compute_ev(mask: np.ndarray, p: np.ndarray, y: np.ndarray,
+                    ask_a: np.ndarray, ask_b: np.ndarray) -> tuple[int, float, float, float]:
+        """返回 (n, wr, avg_ask, ev_per_share)"""
+        if not mask.any():
+            return 0, 0.0, 0.0, 0.0
+        # 方向：p>0.5 买 a, 否则买 b
+        buy_a = p > 0.5
+        # ask 价
+        ask = np.where(buy_a, ask_a, ask_b)
+        # 命中：买 a 且 a 赢 (y=1), 或 买 b 且 b 赢 (y=0)
+        won = np.where(buy_a, y == 1, y == 0)
+        # EV per share
+        ev_per_share = np.where(won, 1 - ask - FEE, -ask - FEE)
+        sub_mask = mask
+        sub_ask = ask[sub_mask]
+        sub_won = won[sub_mask]
+        sub_ev = ev_per_share[sub_mask]
+        return (int(sub_mask.sum()), float(sub_won.mean()),
+                float(sub_ask.mean()), float(sub_ev.mean()))
+
+    # conf = max(p, 1-p) = 信号对自己预测的把握度
+    conf_cal = np.maximum(p_cal, 1 - p_cal)
+    # 全样本 EV (任意 conf)
+    n_all, wr_all, ask_all, ev_all = _compute_ev(
+        np.ones_like(conf_cal, dtype=bool), p_cal, y_val.astype(int), ask_a_val, ask_b_val)
+    # conf>=0.65 / 0.70 / 0.75 / 0.80 (live 触发段)
+    ev_buckets = {}
+    for thr in (0.65, 0.70, 0.75, 0.80):
+        mask = conf_cal >= thr
+        n, wr, ask, ev = _compute_ev(mask, p_cal, y_val.astype(int), ask_a_val, ask_b_val)
+        ev_buckets[f"conf>={thr:.2f}"] = {"n": n, "wr": round(wr, 3),
+                                           "avg_ask": round(ask, 3),
+                                           "ev_per_share": round(ev, 4)}
+    log(f"val EV (all): n={n_all} WR={wr_all*100:.1f}% avg_ask={ask_all:.3f} EV/sh={ev_all:+.4f}$")
+    for thr in (0.75, 0.80):
+        b = ev_buckets[f"conf>={thr:.2f}"]
+        log(f"val EV (conf>={thr}): n={b['n']} WR={b['wr']*100:.1f}% avg_ask={b['avg_ask']:.3f} EV/sh={b['ev_per_share']:+.4f}$")
+
     # 5. 部署门槛
     if val_auc < MIN_VAL_AUC:
         msg = f"val_auc {val_auc:.4f} < {MIN_VAL_AUC} 不部署"
@@ -403,6 +458,9 @@ def main() -> int:
             "test_acc": float(val_acc),
             "test_brier": float(val_brier),
             "temperature": temperature,  # May 21 校准修复，inference 用
+            # May25 EV pivot: 真正衡量"模型能否赚钱"的指标
+            "val_ev_all_per_share": round(ev_all, 4),
+            "val_ev_buckets": ev_buckets,  # conf>=0.65/0.70/0.75/0.80 各桶 EV
             "train_size": len(X_train), "val_size": len(X_val),
             "trained_at_utc": datetime.now(timezone.utc).isoformat(),
             "train_dates": [d.isoformat() for d in train_dates],

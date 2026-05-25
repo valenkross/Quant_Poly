@@ -30,7 +30,9 @@ BASELINE_FILE = PROJECT_ROOT / "data" / "monitor_baseline.json"  # 监控基线�
 
 ROLLING_N = 100                   # 最近 N 笔（在 baseline 之后）
 MIN_DECIDED = 50                  # 至少这么多 decided 才出判断
-WR_THRESHOLD = 0.65               # 低于此值触发
+WR_THRESHOLD = 0.65               # WR 低于此值触发（保留作 fallback）
+# May25 EV pivot: 真正应该看的是单笔平均 P&L，WR 高但 P&L 负 = 在赔钱
+EV_THRESHOLD = 0.0                # 单笔平均 pnl 低于此值触发（cumulative > 0 = 不赔钱）
 TMUX_SESSION = "trading"          # 要停的 tmux session
 
 
@@ -88,20 +90,43 @@ def compute_rolling_wr(trades: list[dict], n: int = ROLLING_N) -> tuple[int, int
     return len(recent), wins, wr
 
 
+def compute_rolling_ev(trades: list[dict], n: int = ROLLING_N) -> tuple[int, float, float]:
+    """返回 (n_decided, total_pnl, avg_pnl_per_trade) — 最近 n 笔 decided 的累计盈亏。
+
+    May25 pivot: EV/笔 才是真正的"是否赚钱"指标。WR 高不等于赚钱（高 conf 通常买价也高）。
+    pnl 列已是 fees-净化的实现 P&L。
+    """
+    decided = [t for t in trades if t.get("outcome") in ("WIN", "LOSS")]
+    recent = decided[-n:]
+    pnls = []
+    for t in recent:
+        try:
+            pnls.append(float(t.get("pnl", 0)))
+        except (ValueError, TypeError):
+            pass
+    total = sum(pnls)
+    avg = total / len(pnls) if pnls else 0.0
+    return len(pnls), total, avg
+
+
 def is_killed() -> bool:
     """检查是否已触发 kill_switch（避免重复触发）。"""
     return KILL_SWITCH.exists()
 
 
-def trigger_kill(n_decided: int, wins: int, wr: float) -> None:
+def trigger_kill(n_decided: int, wins: int, wr: float, reason: str,
+                 total_pnl: float = 0.0, avg_pnl: float = 0.0) -> None:
     """触发：写 kill_switch + 停 tmux。"""
     payload = {
         "ts": datetime.now(timezone.utc).isoformat(),
-        "reason": f"rolling WR {wr:.1%} < {WR_THRESHOLD:.0%} ({wins}W/{n_decided}, last {ROLLING_N})",
+        "reason": reason,
         "n_decided": n_decided,
         "n_wins": wins,
         "wr": wr,
-        "threshold": WR_THRESHOLD,
+        "total_pnl_usdc": round(total_pnl, 4),
+        "avg_pnl_per_trade_usdc": round(avg_pnl, 4),
+        "threshold_wr": WR_THRESHOLD,
+        "threshold_ev": EV_THRESHOLD,
         "rolling_window": ROLLING_N,
     }
     KILL_SWITCH.parent.mkdir(parents=True, exist_ok=True)
@@ -151,19 +176,33 @@ def main() -> int:
         return 0
 
     n_decided, wins, wr = compute_rolling_wr(trades, ROLLING_N)
-    log(f"rolling WR check: {wins}W/{n_decided} = {wr:.1%}")
+    n_ev, total_pnl, avg_pnl = compute_rolling_ev(trades, ROLLING_N)
+    log(f"rolling check: {wins}W/{n_decided} WR={wr:.1%} | total_pnl=${total_pnl:+.2f} avg_pnl=${avg_pnl:+.4f}/trade")
 
     if n_decided < MIN_DECIDED:
         log(f"样本不足 ({n_decided} < {MIN_DECIDED}) — skip")
         return 0
 
-    if wr < WR_THRESHOLD:
+    # May25 EV pivot: 双门槛触发，任一不满足即 kill
+    #   1. avg_pnl <= EV_THRESHOLD (0.0): 正在亏钱（即使 WR 看起来还行）
+    #   2. wr < WR_THRESHOLD (0.65): WR 崩盘（fallback 兜底）
+    # EV 优先 — WR 高但 -EV 也要 kill，因为高 WR + 高买价 = 仍亏钱
+    if avg_pnl <= EV_THRESHOLD:
+        reason = (f"rolling EV亏 avg_pnl=${avg_pnl:+.4f}/trade total=${total_pnl:+.2f} "
+                  f"({wins}W/{n_decided} WR={wr:.1%}, last {ROLLING_N})")
         if args.dry_run:
-            log(f"[DRY_RUN] would KILL: WR {wr:.1%} < {WR_THRESHOLD:.0%}")
+            log(f"[DRY_RUN] would KILL: {reason}")
         else:
-            trigger_kill(n_decided, wins, wr)
+            trigger_kill(n_decided, wins, wr, reason, total_pnl, avg_pnl)
+    elif wr < WR_THRESHOLD:
+        reason = (f"rolling WR {wr:.1%} < {WR_THRESHOLD:.0%} ({wins}W/{n_decided}, last {ROLLING_N}) "
+                  f"[但 avg_pnl=${avg_pnl:+.4f} 仍 +EV — 矛盾，检查 fee/价格异常]")
+        if args.dry_run:
+            log(f"[DRY_RUN] would KILL: {reason}")
+        else:
+            trigger_kill(n_decided, wins, wr, reason, total_pnl, avg_pnl)
     else:
-        log(f"WR {wr:.1%} >= {WR_THRESHOLD:.0%} 健康，无动作")
+        log(f"WR {wr:.1%} ≥ {WR_THRESHOLD:.0%} 且 avg_pnl ${avg_pnl:+.4f} > {EV_THRESHOLD} — 健康")
     return 0
 
 

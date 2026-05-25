@@ -11,6 +11,7 @@ UTC 00:30 触发：昨日所有 5min/15min/1h 市场都已结算。
 """
 from __future__ import annotations
 
+import bisect
 import csv
 import json
 import re
@@ -34,8 +35,15 @@ SHADOW_RE = re.compile(
     r'^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+ \[\w+\] .*'
     r'\[LSTM_SHADOW\] (UP|DOWN) 市场=(\d+) p_up=([\d.]+) lstm_conf=([\d.]+)'
 )
+TS_RE = re.compile(r'^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})')
+ASK_RE = re.compile(r'ask_up=([\d.]+) ask_dn=([\d.]+)')
 
 CONF_THRESHOLDS = (0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85)
+FEE = 0.02  # Polymarket taker fee approx (May25 EV pivot)
+
+
+def _to_sec(s: str) -> float:
+    return datetime.fromisoformat(s.replace(" ", "T")).timestamp()
 
 
 def log(msg: str) -> None:
@@ -46,26 +54,63 @@ def log(msg: str) -> None:
         f.write(line + "\n")
 
 
-def parse_shadow(date_filter: str) -> list[dict]:
-    """提取 date_filter 那一天的 [LSTM_SHADOW] 事件。"""
+def parse_shadow_with_ask(date_filter: str) -> list[dict]:
+    """提取 date_filter 那一天的 [LSTM_SHADOW] 事件，并匹配 ±10s 内最近的 [DIAG] ask 价格。
+
+    May25 EV pivot: ask 价对盈亏判断必需。
+    """
     if not SYSTEM_LOG.exists():
         log(f"system.log missing: {SYSTEM_LOG}")
         return []
     events = []
-    date_prefix = date_filter  # e.g. "2026-05-17"
+    diag_records: list[tuple[float, float, float]] = []  # (ts_sec, ask_up, ask_dn)
+    date_prefix = date_filter
     with open(SYSTEM_LOG, encoding="utf-8", errors="ignore") as f:
         for line in f:
             if date_prefix not in line[:11]:
-                continue  # 快速短路：行首不是目标日期
-            m = SHADOW_RE.search(line)
-            if not m:
                 continue
-            ts, direction, market, p_up, conf = m.groups()
-            events.append({
-                "ts": ts, "dir": direction, "market": market,
-                "p_up": float(p_up), "conf": float(conf),
-            })
+            m = SHADOW_RE.search(line)
+            if m:
+                ts, direction, market, p_up, conf = m.groups()
+                events.append({
+                    "ts": ts, "ts_sec": _to_sec(ts),
+                    "dir": direction, "market": market,
+                    "p_up": float(p_up), "conf": float(conf),
+                })
+                continue
+            if "[DIAG]" in line and "ask_up=" in line:
+                tm = TS_RE.match(line)
+                am = ASK_RE.search(line)
+                if tm and am:
+                    diag_records.append((_to_sec(tm.group(1)), float(am.group(1)), float(am.group(2))))
+
+    # 时间匹配 ask（±10s）
+    diag_records.sort()
+    diag_ts = [d[0] for d in diag_records]
+    matched = 0
+    for ev in events:
+        idx = bisect.bisect_left(diag_ts, ev["ts_sec"])
+        best, best_dt = None, 999
+        for i in (idx - 1, idx, idx + 1):
+            if 0 <= i < len(diag_records):
+                dt = abs(diag_records[i][0] - ev["ts_sec"])
+                if dt < best_dt and dt <= 10:
+                    best_dt = dt
+                    best = diag_records[i]
+        if best:
+            _, ask_up, ask_dn = best
+            ev["ask"] = ask_up if ev["dir"] == "UP" else ask_dn
+            matched += 1
+        else:
+            ev["ask"] = None
+    if events:
+        log(f"matched ask: {matched}/{len(events)} ({matched/len(events)*100:.0f}%)")
     return events
+
+
+# 兼容旧名称
+def parse_shadow(date_filter: str) -> list[dict]:
+    return parse_shadow_with_ask(date_filter)
 
 
 def dedupe_first(events: list[dict]) -> list[dict]:
@@ -132,31 +177,55 @@ def main() -> int:
             continue
         decided.append({**u, "outcome": res, "won": (u["dir"] == res)})
 
-    # Bucket
-    buckets = {}
-    for thr in CONF_THRESHOLDS:
-        bucket = [d for d in decided if d["conf"] >= thr]
-        if not bucket:
-            buckets[f"{thr:.2f}"] = {"n": 0, "wr": None}
-            continue
-        wins = sum(1 for d in bucket if d["won"])
-        buckets[f"{thr:.2f}"] = {"n": len(bucket), "wr": round(wins / len(bucket), 3)}
+    # Bucket — 含 EV (May25 pivot)
+    def _bucket_stats(items: list[dict]) -> dict:
+        n = len(items)
+        if n == 0:
+            return {"n": 0, "wr": None, "avg_ask": None, "be_wr": None, "ev_per_share": None, "roi": None}
+        wins = sum(1 for d in items if d["won"])
+        wr = wins / n
+        items_with_ask = [d for d in items if d.get("ask") is not None]
+        if not items_with_ask:
+            return {"n": n, "wr": round(wr, 3), "avg_ask": None, "be_wr": None, "ev_per_share": None, "roi": None}
+        avg_ask = sum(d["ask"] for d in items_with_ask) / len(items_with_ask)
+        evs = [(1 - d["ask"] - FEE) if d["won"] else (-d["ask"] - FEE) for d in items_with_ask]
+        ev_per_share = sum(evs) / len(evs)
+        roi = ev_per_share / avg_ask if avg_ask > 0 else 0.0
+        return {
+            "n": n,
+            "n_with_ask": len(items_with_ask),
+            "wr": round(wr, 3),
+            "avg_ask": round(avg_ask, 3),
+            "be_wr": round(avg_ask + FEE, 3),
+            "ev_per_share": round(ev_per_share, 4),
+            "roi": round(roi, 3),
+        }
 
-    # By direction
+    buckets = {f"{thr:.2f}": _bucket_stats([d for d in decided if d["conf"] >= thr])
+               for thr in CONF_THRESHOLDS}
+
     by_dir = {}
     for direction in ("UP", "DOWN"):
         for thr in (0.70, 0.75, 0.80):
             sub = [d for d in decided if d["dir"] == direction and d["conf"] >= thr]
             if not sub:
                 continue
-            wins = sum(1 for d in sub if d["won"])
-            by_dir[f"{direction}_conf>={thr}"] = {"n": len(sub), "wr": round(wins / len(sub), 3)}
+            by_dir[f"{direction}_conf>={thr}"] = _bucket_stats(sub)
 
-    # Alert: conf>=0.75 7d 滚动均值（从 history.csv 算）
+    # Alert: 改为 EV-based (May25 pivot)
+    #   1. conf>=0.75 桶 EV<0 且 n>=5 → alpha 漂移 / 已被市场定价
+    #   2. conf>=0.80 桶 EV>0 且 n>=10 → 可能 Step 3 触发候选
     alert = None
-    hi_bucket = buckets.get("0.75", {"n": 0})
-    if hi_bucket["n"] >= 5 and (hi_bucket["wr"] or 1.0) < 0.65:
-        alert = f"conf>=0.75 WR {hi_bucket['wr']:.1%} < 65% — alpha 可能漂移"
+    hi075 = buckets.get("0.75") or {}
+    hi080 = buckets.get("0.80") or {}
+    if hi075.get("n", 0) >= 5 and hi075.get("ev_per_share") is not None:
+        if hi075["ev_per_share"] < 0:
+            alert = (f"conf>=0.75 EV/sh={hi075['ev_per_share']:+.3f}$ "
+                     f"(WR {hi075['wr']:.1%} vs BE {hi075['be_wr']:.1%}) — 实际 -EV，alpha 可能漂移")
+    if hi080.get("n", 0) >= 10 and hi080.get("ev_per_share") is not None and hi080["ev_per_share"] > 0.05:
+        step3_msg = (f"conf>=0.80 EV/sh=+{hi080['ev_per_share']:.3f}$ "
+                     f"WR {hi080['wr']:.1%} n={hi080['n']} — Step 3 候选")
+        alert = (alert + " | " if alert else "") + step3_msg
 
     payload = {
         "date": yest_str,
@@ -178,17 +247,24 @@ def main() -> int:
         json.dump(payload, f, indent=2, ensure_ascii=False)
     log(f"wrote {out}")
 
-    # Append history (CSV)
+    # Append history (CSV) — May25: 增加 EV/avg_ask 列 (向后兼容旧 reader: 旧列不变)
     hist_new = not HISTORY_CSV.exists()
     with open(HISTORY_CSV, "a", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         if hist_new:
-            w.writerow(["date", "n_decisions", "n_decided", "wr_0.50", "wr_0.65",
-                        "wr_0.70", "wr_0.75", "wr_0.80", "alert"])
+            w.writerow([
+                "date", "n_decisions", "n_decided",
+                "wr_0.50", "wr_0.65", "wr_0.70", "wr_0.75", "wr_0.80",
+                # May25 EV columns
+                "ev_0.75", "ev_0.80", "avg_ask_0.75", "avg_ask_0.80",
+                "alert",
+            ])
         w.writerow([
             yest_str, len(unique), len(decided),
-            buckets["0.50"]["wr"], buckets["0.65"]["wr"],
-            buckets["0.70"]["wr"], buckets["0.75"]["wr"], buckets["0.80"]["wr"],
+            buckets["0.50"].get("wr"), buckets["0.65"].get("wr"),
+            buckets["0.70"].get("wr"), buckets["0.75"].get("wr"), buckets["0.80"].get("wr"),
+            buckets["0.75"].get("ev_per_share"), buckets["0.80"].get("ev_per_share"),
+            buckets["0.75"].get("avg_ask"), buckets["0.80"].get("avg_ask"),
             alert or "",
         ])
     log(f"appended {HISTORY_CSV}")
