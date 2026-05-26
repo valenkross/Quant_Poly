@@ -40,6 +40,8 @@ class Position:
     # Hold-to-Settle 实验标记（May16 方案 A）
     # True → 跳过所有止损（HARD_SL/MEDIUM/SPIKE/entropy/check_stop_loss）赌结算
     hold_to_settlement: bool = False
+    # 信号源（May26 LSTM fallback entry）
+    signal_source: str = "microstructure"
 
     @property
     def cost(self) -> float:
@@ -74,6 +76,7 @@ class TradeRecord:
     pnl: float = 0.0
     outcome: str = ""   # "WIN" / "LOSS" / ""
     slug: str = ""      # 市场 slug，如 "btc-updown-5m-1776064800"
+    signal_source: str = "microstructure"  # May26 LSTM fallback entry tag
 
 
 @dataclass
@@ -116,7 +119,8 @@ class PositionManager:
         self._load_trade_history()
 
     LOG_FIELDS = ["timestamp", "market_id", "slug", "direction", "action",
-                   "shares", "price", "amount_usdc", "pnl", "outcome"]
+                   "shares", "price", "amount_usdc", "pnl", "outcome",
+                   "signal_source"]  # May26: 区分 microstructure vs lstm_fallback
 
     def _init_log(self) -> None:
         if not os.path.exists(self.trade_log_path):
@@ -387,10 +391,12 @@ class PositionManager:
         slug: str = "",
         entry_side: str = "BUY",
         hold_to_settlement: bool = False,
+        signal_source: str = "microstructure",
     ) -> None:
         """记录成交，更新持仓。
 
-        hold_to_settlement=True 时该仓位会被打上 HTS 实验标记，跳过所有早退止损。"""
+        hold_to_settlement=True 时该仓位会被打上 HTS 实验标记，跳过所有早退止损。
+        signal_source 区分入场来源 (microstructure / lstm_fallback) 供后续 EV 分析。"""
         if market_id in self._settled_ids:
             logger.warning(f"市场 {market_id[:20]} 已结算，拒绝记录新成交")
             return
@@ -425,6 +431,7 @@ class PositionManager:
                 slug=slug,
                 entry_side=entry_side,
                 hold_to_settlement=hold_to_settlement,
+                signal_source=signal_source,
             )
             if hold_to_settlement:
                 logger.warning(
@@ -441,6 +448,7 @@ class PositionManager:
             price=fill_price,
             amount_usdc=amount,
             slug=slug,
+            signal_source=signal_source,
         )
         self._trade_history.append(record)
         self._append_log(record)
@@ -492,6 +500,7 @@ class PositionManager:
             pnl=pnl,
             outcome=outcome,
             slug=pos.slug,
+            signal_source=pos.signal_source,
         )
         self._trade_history.append(record)
         self._append_log(record)
@@ -593,6 +602,7 @@ class PositionManager:
             pnl=pnl,
             outcome=outcome,
             slug=pos.slug,
+            signal_source=pos.signal_source,
         )
         self._trade_history.append(record)
         self._append_log(record)

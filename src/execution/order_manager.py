@@ -103,6 +103,8 @@ class GtcOrderState:
     slug: str = ""          # 市场 slug
     avg_fill_price: float = 0.0  # 轮询查到的实际平均成交价（0=未知，调用方用 price 兜底）
     entry_side: str = "BUY"     # "BUY"=正常买DN，"SELL"=卖空UP（等价做空）
+    hold_to_settlement: bool = False  # May16 HTS / May26 LFE 强制 hold 标记
+    signal_source: str = "microstructure"  # May26: 信号源传递到 record_fill
 
     @property
     def age_s(self) -> float:
@@ -511,6 +513,7 @@ class OrderManager:
                     fill_price=actual_fill_price,
                     slug=market_slug,
                     hold_to_settlement=_hts_active,
+                    signal_source=getattr(signal, "signal_source", "microstructure"),
                 )
                 if _hts_active and self.risk_mgr is not None:
                     self.risk_mgr.hts_increment()
@@ -581,6 +584,7 @@ class OrderManager:
                                         fill_price=actual_fill,
                                         slug=market_slug,
                                         hold_to_settlement=_hts_active,
+                                        signal_source=getattr(signal, "signal_source", "microstructure"),
                                     )
                                     if _hts_active and self.risk_mgr is not None:
                                         self.risk_mgr.hts_increment()
@@ -662,6 +666,7 @@ class OrderManager:
                             fill_price=actual_fill,
                             slug=market_slug,
                             hold_to_settlement=_hts_active,
+                            signal_source=getattr(signal, "signal_source", "microstructure"),
                         )
                         if _hts_active and self.risk_mgr is not None:
                             self.risk_mgr.hts_increment()
@@ -2550,6 +2555,8 @@ class OrderManager:
             fair_value_at_create=fv,
             signal_score=signal.combined_score,
             slug=market_slug,
+            hold_to_settlement=getattr(signal, "hold_to_settlement", False),
+            signal_source=getattr(signal, "signal_source", "microstructure"),
         )
 
         # GTC 立即全量成交（罕见）
@@ -2922,6 +2929,8 @@ class OrderManager:
             fill_price=record_price,
             slug=state.slug,
             entry_side=state.entry_side,
+            hold_to_settlement=state.hold_to_settlement,
+            signal_source=state.signal_source,
         )
         self._active_orders[state.market_id] = ActiveOrder(
             order_id=state.order_id,

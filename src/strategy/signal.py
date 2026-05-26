@@ -69,6 +69,8 @@ class Signal:
     ask_dn: float = 0.0              # DOWN token 实时 ask 价（用于 GTC 定价）
     # Hold-to-Settle 实验标记（May16 方案 A）
     hold_to_settlement: bool = False
+    # 信号源（May26 LSTM fallback entry）: "microstructure" / "lstm_fallback" / "ensemble"
+    signal_source: str = "microstructure"
 
 
 def kl_divergence_binary(p_mine: float, p_market: float) -> float:
@@ -321,6 +323,16 @@ class SignalAggregator:
         self.hts_require_dir: str = str(_hts_filters.get("require_direction", "DOWN")).upper()
         self.hts_min_conf: float = float(_hts_filters.get("min_lstm_conf", 0.75))
         self.hts_min_ask: float = float(_hts_filters.get("min_entry_ask", 0.55))
+
+        # LSTM Fallback Entry (May26 A+C 方案)
+        # 当微结构 action=NONE 时, 用 LSTM 高 conf 信号兜底入场, 标记 hold_to_settlement
+        _lfe = config.get("lstm_fallback_entry", {})
+        self.lfe_enabled: bool = bool(_lfe.get("enabled", False))
+        self.lfe_min_conf: float = float(_lfe.get("min_conf", 0.70))
+        self.lfe_max_ask: float = float(_lfe.get("max_ask", 0.75))
+        self.lfe_min_ask: float = float(_lfe.get("min_ask", 0.10))
+        # Edge filter: conf - ask - fee 必须 > min_edge (BE 平衡之上有正期望)
+        self.lfe_min_edge: float = float(_lfe.get("min_edge", 0.05))
 
     def set_chainlink_feed(self, feed: ChainlinkFeed) -> None:
         """注入 Chainlink 喂价源（由 TradingEngine 在启动时调用）。"""
@@ -1505,13 +1517,62 @@ class SignalAggregator:
                 f"[HTS_DD_BYPASS] {direction} 市场={market.market_id[:20]} 跳过 DD gate"
             )
 
+        # ====== LSTM Fallback Entry (May26 A+C 方案) ======
+        # 当微结构 action=NONE (所有 gates 也都没救), 用 LSTM 高 conf 兜底入场。
+        # 这些笔强制 hold_to_settlement=True, 避免与微结构早退混淆。
+        # 目的: 测试"如果 LSTM 直接触发 + hold 到结算"的真实 EV (vs counterfactual SHADOW)。
+        _signal_source = "microstructure"
+        if (action == "NONE" and self.lfe_enabled and self.lstm_enabled_flag
+                and self.lstm_filter is not None and self.feature_buffer is not None):
+            try:
+                _feat_lfe = self.feature_buffer.get_feature_window(market.market_id)
+                if _feat_lfe is not None:
+                    _p_up_lfe = self.lstm_filter.predict(_feat_lfe)
+                    if _p_up_lfe is not None:
+                        # 推 direction: p_up >= min_conf → UP, p_up <= 1-min_conf → DOWN
+                        _lfe_dir = None
+                        if _p_up_lfe >= self.lfe_min_conf:
+                            _lfe_dir = "UP"
+                            _lfe_conf = _p_up_lfe
+                        elif _p_up_lfe <= (1.0 - self.lfe_min_conf):
+                            _lfe_dir = "DOWN"
+                            _lfe_conf = 1.0 - _p_up_lfe
+                        if _lfe_dir is not None:
+                            _lfe_ask = ask_up if _lfe_dir == "UP" else ask_down
+                            # 双重 filter:
+                            #   1. ask 价格范围 [min_ask, max_ask]
+                            #   2. min_edge: conf - ask > min_edge (排除 ask 接近/高于 conf 的 -EV 入场)
+                            _lfe_edge_raw = _lfe_conf - _lfe_ask
+                            if (self.lfe_min_ask <= _lfe_ask <= self.lfe_max_ask
+                                    and _lfe_edge_raw >= self.lfe_min_edge):
+                                # 通过！覆盖 action / direction / target / strategy
+                                action = "BUY"
+                                direction = _lfe_dir
+                                target_price = _lfe_ask
+                                strategy = "lstm_fallback"
+                                confidence = _lfe_conf
+                                _hts_tagged = True  # 强制 hold-to-settle
+                                _signal_source = "lstm_fallback"
+                                # Kelly 仿照微结构：用 edge ≈ (conf - ask) 作为预期 alpha
+                                _lfe_edge = max(0.01, _lfe_conf - _lfe_ask)
+                                kelly_size = self._kelly_size(_lfe_edge, _lfe_ask, balance, _lfe_conf)
+                                if 0 < kelly_size < self.min_order_usdc:
+                                    kelly_size = self.min_order_usdc
+                                logger.info(
+                                    f"[LSTM_FALLBACK_ENTRY] {direction} 市场={market.market_id[:16]} "
+                                    f"p_up={_p_up_lfe:.3f} conf={_lfe_conf:.3f} ask={_lfe_ask:.3f} "
+                                    f"kelly=${kelly_size:.1f} → 强制 hold_to_settlement"
+                                )
+            except Exception as _lfe_err:
+                logger.debug(f"[LSTM_FALLBACK_ENTRY] 异常 {_lfe_err}")
+
         # 日志
         if action == "BUY":
             logger.info(
                 f"入场信号 {direction} edge={abs_edge:.4f} "
                 f"fv={fv_up:.3f} ask_up={ask_up:.3f} ask_dn={ask_down:.3f} mid={market_mid_up:.3f} "
                 f"conf={confidence:.2f} kelly=${kelly_size:.1f} "
-                f"strategy={strategy} phase={phase} T={time_remaining:.0f}s"
+                f"strategy={strategy} phase={phase} T={time_remaining:.0f}s src={_signal_source}"
             )
         elif abs_edge > self.base_min_edge and action == "NONE" and phase not in ("blocked", "early"):
             # 有 edge 但被过滤 — 诊断用
@@ -1541,6 +1602,7 @@ class SignalAggregator:
             ask_dn=ask_down,
             # 若任何下游门把 action 清成 NONE，HTS 标记自动作废
             hold_to_settlement=(_hts_tagged and action == "BUY"),
+            signal_source=_signal_source,
         )
 
     # ------------------------------------------------------------------

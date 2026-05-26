@@ -319,6 +319,19 @@ risk:
     hold_seconds: 600         # 10 min
     loss_pct: 0.08            # -8%（持仓 10min+ 还亏 8%+ → 不等反转，强退）
 
+# ====== LSTM Fallback Entry (2026-05-26 方案 A+C) ======
+# 当微结构 action=NONE 时, 用 LSTM 高 conf 信号兜底入场。
+# 这些笔强制 hold_to_settlement=True (不走早退)。
+# 目的: 在 dry_run 模式下收集"LSTM 直接触发 + hold 到结算"的真实 trades.csv 数据,
+# 验证 SHADOW 反事实分析得到的 conf>=0.70 +$0.022/sh +EV (n=224 over 2 days)。
+# 安全: 仍受 dry_run=true 保护 (不真下单), 仍过所有 gates (chop/OB/risk)。
+lstm_fallback_entry:
+  enabled: true
+  min_conf: 0.70      # max(p_up, 1-p_up) 阈值 (live-trigger 分析最稳定 +EV 段)
+  min_ask: 0.10       # ask 价下限 (避免极低价市场)
+  max_ask: 0.75       # ask 价上限 (conf 0.7 段 ask 上限 0.75 才有 5pp edge margin)
+  min_edge: 0.05      # 必须 conf - ask >= 0.05 (排除 BE_WR 高于 conf 的 -EV 入场)
+
 # ====== Hold-to-Settle 实验（2026-05-16 方案 A）======
 # 验证 V6 LSTM allow → hold-to-settlement 离线模拟（58.5% WR / EV +$0.167/笔）的实盘 EV
 # 命中 3 道严格门 → 标记 Position.hold_to_settlement=True，跳过所有早退止损（HARD_SL/MEDIUM/SPIKE/entropy）
