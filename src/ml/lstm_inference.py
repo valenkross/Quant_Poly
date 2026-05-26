@@ -42,9 +42,25 @@ class LSTMSignalFilter:
         self._model: Optional[_TradingLSTM] = None
         self._scaler = None
         self._meta: Optional[dict] = None
+        # May26 C: 记录 model_version 供 trades.csv 标签（trained_at 的日期 or symlink 解析）
+        self._version: str = "unknown"
         try:
+            import os
+            try:
+                # 优先从 symlink realpath 解析（如 lstm_latest_meta.json -> lstm_v_2026-05-26_meta.json）
+                _real = os.path.realpath(meta_path)
+                _name = os.path.basename(_real)  # "lstm_v_2026-05-26_meta.json"
+                if "lstm_v_" in _name:
+                    self._version = _name.split("lstm_v_")[1].split("_")[0]  # "2026-05-26"
+            except Exception:
+                pass
             with open(meta_path, "r", encoding="utf-8") as f:
                 self._meta = json.load(f)
+            # fallback: trained_at_utc 的日期部分
+            if self._version == "unknown":
+                _ts = self._meta.get("trained_at_utc", "")
+                if _ts:
+                    self._version = _ts[:10]
             with open(scaler_path, "rb") as f:
                 self._scaler = pickle.load(f)
             self._model = _TradingLSTM(
@@ -78,6 +94,16 @@ class LSTMSignalFilter:
         if not self.ready or self._meta is None:
             return None
         return (self._meta["lookback"], self._meta["input_size"])
+
+    @property
+    def version(self) -> str:
+        """May26 C: 模型版本标识 (如 '2026-05-26')，供 trades.csv 标签"""
+        return self._version
+
+    @property
+    def temperature(self) -> float:
+        """May26 C: 当前模型 T，供 trades.csv 标签"""
+        return self._temperature if self.ready else 1.0
 
     def predict(self, feature_window: Optional[np.ndarray]) -> Optional[float]:
         """输入 shape=(lookback, input_size) 未标准化特征矩阵。

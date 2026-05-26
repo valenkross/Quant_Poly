@@ -71,6 +71,9 @@ class Signal:
     hold_to_settlement: bool = False
     # 信号源（May26 LSTM fallback entry）: "microstructure" / "lstm_fallback" / "ensemble"
     signal_source: str = "microstructure"
+    # 模型版本 + T (May26 C: trades.csv 标签, 便于跨模型 EV 分析)
+    model_version: str = ""
+    model_temperature: float = 1.0
 
 
 def kl_divergence_binary(p_mine: float, p_market: float) -> float:
@@ -1603,6 +1606,9 @@ class SignalAggregator:
             # 若任何下游门把 action 清成 NONE，HTS 标记自动作废
             hold_to_settlement=(_hts_tagged and action == "BUY"),
             signal_source=_signal_source,
+            # May26 C: 模型版本/温度 tag (供 trades.csv 跨模型 EV 分析)
+            model_version=(getattr(self.lstm_filter, "version", "") if self.lstm_filter else ""),
+            model_temperature=(getattr(self.lstm_filter, "temperature", 1.0) if self.lstm_filter else 1.0),
         )
 
     # ------------------------------------------------------------------

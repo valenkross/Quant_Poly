@@ -440,6 +440,18 @@ def main() -> int:
         append_retrain_log(today.isoformat(), "REJECT_LOW_AUC", val_auc, len(X_train), msg)
         return 0
 
+    # May26 D: val_ev 部署 gate — 拦截 -EV 模型 (避免污染 LFE SHADOW 数据)
+    # 检查 conf>=0.75 桶 (n 一般 ~50-80，统计稳定段)
+    MIN_VAL_EV_075 = -0.02  # 容忍微弱 -EV (n=67 噪音)，但不让 -$0.05+ 上线
+    val_ev_075 = ev_buckets.get("conf>=0.75", {}).get("ev_per_share", 0.0)
+    n_075 = ev_buckets.get("conf>=0.75", {}).get("n", 0)
+    if n_075 >= 20 and val_ev_075 < MIN_VAL_EV_075:
+        msg = (f"val_ev (conf>=0.75) {val_ev_075:+.4f}$ < {MIN_VAL_EV_075}$ (n={n_075})"
+               f" 不部署 (保留昨日模型)")
+        log(msg)
+        append_retrain_log(today.isoformat(), "REJECT_LOW_VAL_EV", val_auc, len(X_train), msg)
+        return 0
+
     # 6. 保存 + atomic symlink
     today_str = today.isoformat()
     w_path = ML_DIR / f"lstm_v_{today_str}_weights.pt"

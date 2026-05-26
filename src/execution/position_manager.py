@@ -42,6 +42,9 @@ class Position:
     hold_to_settlement: bool = False
     # 信号源（May26 LSTM fallback entry）
     signal_source: str = "microstructure"
+    # 模型版本/温度 (May26 C: trades.csv 跨模型 EV 分析)
+    model_version: str = ""
+    model_temperature: float = 1.0
 
     @property
     def cost(self) -> float:
@@ -77,6 +80,8 @@ class TradeRecord:
     outcome: str = ""   # "WIN" / "LOSS" / ""
     slug: str = ""      # 市场 slug，如 "btc-updown-5m-1776064800"
     signal_source: str = "microstructure"  # May26 LSTM fallback entry tag
+    model_version: str = ""  # May26 C: 模型版本 (如 "2026-05-26")
+    model_temperature: float = 1.0  # May26 C: 当前 T 值
 
 
 @dataclass
@@ -120,7 +125,8 @@ class PositionManager:
 
     LOG_FIELDS = ["timestamp", "market_id", "slug", "direction", "action",
                    "shares", "price", "amount_usdc", "pnl", "outcome",
-                   "signal_source"]  # May26: 区分 microstructure vs lstm_fallback
+                   "signal_source",  # May26: 区分 microstructure vs lstm_fallback
+                   "model_version", "model_temperature"]  # May26 C: 跨模型 EV 分析
 
     def _init_log(self) -> None:
         if not os.path.exists(self.trade_log_path):
@@ -392,11 +398,14 @@ class PositionManager:
         entry_side: str = "BUY",
         hold_to_settlement: bool = False,
         signal_source: str = "microstructure",
+        model_version: str = "",
+        model_temperature: float = 1.0,
     ) -> None:
         """记录成交，更新持仓。
 
         hold_to_settlement=True 时该仓位会被打上 HTS 实验标记，跳过所有早退止损。
-        signal_source 区分入场来源 (microstructure / lstm_fallback) 供后续 EV 分析。"""
+        signal_source 区分入场来源 (microstructure / lstm_fallback) 供后续 EV 分析。
+        model_version/temperature 标记入场时 LSTM 模型版本/温度 (May26 C)。"""
         if market_id in self._settled_ids:
             logger.warning(f"市场 {market_id[:20]} 已结算，拒绝记录新成交")
             return
@@ -432,6 +441,8 @@ class PositionManager:
                 entry_side=entry_side,
                 hold_to_settlement=hold_to_settlement,
                 signal_source=signal_source,
+                model_version=model_version,
+                model_temperature=model_temperature,
             )
             if hold_to_settlement:
                 logger.warning(
@@ -449,6 +460,8 @@ class PositionManager:
             amount_usdc=amount,
             slug=slug,
             signal_source=signal_source,
+            model_version=model_version,
+            model_temperature=model_temperature,
         )
         self._trade_history.append(record)
         self._append_log(record)
@@ -501,6 +514,8 @@ class PositionManager:
             outcome=outcome,
             slug=pos.slug,
             signal_source=pos.signal_source,
+            model_version=pos.model_version,
+            model_temperature=pos.model_temperature,
         )
         self._trade_history.append(record)
         self._append_log(record)
@@ -603,6 +618,8 @@ class PositionManager:
             outcome=outcome,
             slug=pos.slug,
             signal_source=pos.signal_source,
+            model_version=pos.model_version,
+            model_temperature=pos.model_temperature,
         )
         self._trade_history.append(record)
         self._append_log(record)

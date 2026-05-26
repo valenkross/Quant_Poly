@@ -105,6 +105,8 @@ class GtcOrderState:
     entry_side: str = "BUY"     # "BUY"=正常买DN，"SELL"=卖空UP（等价做空）
     hold_to_settlement: bool = False  # May16 HTS / May26 LFE 强制 hold 标记
     signal_source: str = "microstructure"  # May26: 信号源传递到 record_fill
+    model_version: str = ""  # May26 C: 模型版本 tag
+    model_temperature: float = 1.0  # May26 C: 模型 T tag
 
     @property
     def age_s(self) -> float:
@@ -514,6 +516,8 @@ class OrderManager:
                     slug=market_slug,
                     hold_to_settlement=_hts_active,
                     signal_source=getattr(signal, "signal_source", "microstructure"),
+                    model_version=getattr(signal, "model_version", ""),
+                    model_temperature=getattr(signal, "model_temperature", 1.0),
                 )
                 if _hts_active and self.risk_mgr is not None:
                     self.risk_mgr.hts_increment()
@@ -585,6 +589,8 @@ class OrderManager:
                                         slug=market_slug,
                                         hold_to_settlement=_hts_active,
                                         signal_source=getattr(signal, "signal_source", "microstructure"),
+                                        model_version=getattr(signal, "model_version", ""),
+                                        model_temperature=getattr(signal, "model_temperature", 1.0),
                                     )
                                     if _hts_active and self.risk_mgr is not None:
                                         self.risk_mgr.hts_increment()
@@ -667,6 +673,8 @@ class OrderManager:
                             slug=market_slug,
                             hold_to_settlement=_hts_active,
                             signal_source=getattr(signal, "signal_source", "microstructure"),
+                            model_version=getattr(signal, "model_version", ""),
+                            model_temperature=getattr(signal, "model_temperature", 1.0),
                         )
                         if _hts_active and self.risk_mgr is not None:
                             self.risk_mgr.hts_increment()
@@ -2557,6 +2565,8 @@ class OrderManager:
             slug=market_slug,
             hold_to_settlement=getattr(signal, "hold_to_settlement", False),
             signal_source=getattr(signal, "signal_source", "microstructure"),
+            model_version=getattr(signal, "model_version", ""),
+            model_temperature=getattr(signal, "model_temperature", 1.0),
         )
 
         # GTC 立即全量成交（罕见）
@@ -2931,6 +2941,8 @@ class OrderManager:
             entry_side=state.entry_side,
             hold_to_settlement=state.hold_to_settlement,
             signal_source=state.signal_source,
+            model_version=state.model_version,
+            model_temperature=state.model_temperature,
         )
         self._active_orders[state.market_id] = ActiveOrder(
             order_id=state.order_id,
