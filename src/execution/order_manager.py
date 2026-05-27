@@ -385,9 +385,17 @@ class OrderManager:
             size_usdc = min(self.order_size_usdc, allowed_size_usdc)
 
         # Hold-to-Settle 实验（May16 方案 A）：覆盖仓位、检查额度、否则取消 HTS 标记
+        # May26 修：LFE (signal_source=lstm_fallback) 走独立路径, 不受 HTS 实验 quota 限制
         _hts_signal = bool(getattr(signal, 'hold_to_settlement', False))
+        _is_lfe = (getattr(signal, 'signal_source', '') == 'lstm_fallback')
         _hts_active = False
-        if _hts_signal:
+        if _hts_signal and _is_lfe:
+            # LFE 路径: 保持 hold_to_settlement 标记, 不消耗 HTS 实验额度
+            _hts_active = True
+            logger.info(
+                f"[LFE_HTS] LSTM fallback 强制 hold 入场 市场={market_id[:20]} size=${size_usdc:.2f}"
+            )
+        elif _hts_signal:
             _quota = self.risk_mgr.hts_quota_remaining() if hasattr(self, 'risk_mgr') and self.risk_mgr else 0
             if _quota <= 0:
                 logger.info(

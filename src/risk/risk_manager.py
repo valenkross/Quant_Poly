@@ -45,6 +45,8 @@ class RiskManager:
         balance_func: Optional[Callable[[], float]] = None,
     ):
         risk_cfg = config["risk"]
+        # May26 LFE 实验: dry_run 模式下 bypass Sharpe pause (避免 -EV 历史拦截 SHADOW 数据收集)
+        self._dry_run: bool = bool(config.get("dry_run", False))
         self.max_position_usdc = risk_cfg["max_position_usdc"]
         self.max_total_usdc = risk_cfg["max_total_usdc"]
         self.kelly_fraction = risk_cfg["kelly_fraction"]
@@ -293,7 +295,8 @@ class RiskManager:
             return False, 0.0, f"最大回撤熔断: 回撤={dd:.1%} >= {self.max_drawdown_pct:.1%}，暂停交易"
 
         # P1.2 Sharpe Ratio Pause: 信息论指标低于阈值时暂停新入场
-        if self.sr_pause_enabled:
+        # May26: dry_run 模式下 bypass (LFE 实验需要收 SHADOW 数据, 不能被历史 -EV 卡死)
+        if self.sr_pause_enabled and not self._dry_run:
             sr_stats = self._cached_sharpe_stats()
             if sr_stats and sr_stats["n_recent"] >= self.sr_min_trades:
                 if sr_stats["recent_sr"] < self.sr_pause_threshold:

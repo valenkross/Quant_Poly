@@ -335,6 +335,10 @@ class PositionManager:
                     amount_usdc=float(row.get("amount_usdc", 0)),
                     pnl=float(row.get("pnl", 0)),
                     outcome=row.get("outcome", ""),
+                    # May26: 新增字段（旧 CSV 行缺这些列时用默认值）
+                    signal_source=row.get("signal_source", "") or "microstructure",
+                    model_version=row.get("model_version", "") or "",
+                    model_temperature=float(row.get("model_temperature") or 1.0),
                 )
                 self._trade_history.append(rec)
                 # 同步统计数据
@@ -845,6 +849,10 @@ class PositionManager:
                         "amount_usdc": f"{rec.amount_usdc:.4f}",
                         "pnl": f"{rec.pnl:.4f}",
                         "outcome": rec.outcome,
+                        # May26: 新增字段
+                        "signal_source": rec.signal_source,
+                        "model_version": rec.model_version,
+                        "model_temperature": f"{rec.model_temperature:.4f}",
                     })
         except Exception as e:
             logger.warning(f"重写交易日志失败: {e}")
@@ -864,6 +872,10 @@ class PositionManager:
                     "amount_usdc": f"{record.amount_usdc:.4f}",
                     "pnl": f"{record.pnl:.4f}",
                     "outcome": record.outcome,
+                    # May26: 新增字段（之前漏了导致 CSV 写空）
+                    "signal_source": record.signal_source,
+                    "model_version": record.model_version,
+                    "model_temperature": f"{record.model_temperature:.4f}",
                 })
         except Exception as e:
             logger.warning(f"写入交易日志失败: {e}")
