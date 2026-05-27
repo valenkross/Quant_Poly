@@ -326,25 +326,33 @@ risk:
 # 验证 SHADOW 反事实分析得到的 conf>=0.70 +$0.022/sh +EV (n=224 over 2 days)。
 # 安全: 仍受 dry_run=true 保护 (不真下单), 仍过所有 gates (chop/OB/risk)。
 lstm_fallback_entry:
-  enabled: true
-  min_conf: 0.70      # max(p_up, 1-p_up) 阈值 (live-trigger 分析最稳定 +EV 段)
-  min_ask: 0.10       # ask 价下限 (避免极低价市场)
-  max_ask: 0.75       # ask 价上限 (conf 0.7 段 ask 上限 0.75 才有 5pp edge margin)
-  min_edge: 0.05      # 必须 conf - ask >= 0.05 (排除 BE_WR 高于 conf 的 -EV 入场)
+  # May27 关闭: 13 笔实战发现 LFE EV 严重负 (-$34/8 settle 全输)
+  # 根因: SHADOW EV +$0.022/sh 来自 dual-confirmed signals (LSTM + 微结构同意),
+  #       LFE 触发的是 LSTM-only signals (微结构 NONE), 是不同的信号子集,
+  #       后者实战 EV 大幅负。LSTM-only entry 假设错误。
+  enabled: false
+  min_conf: 0.70
+  min_ask: 0.10
+  max_ask: 0.75
+  min_edge: 0.05
 
 # ====== Hold-to-Settle 实验（2026-05-16 方案 A）======
 # 验证 V6 LSTM allow → hold-to-settlement 离线模拟（58.5% WR / EV +$0.167/笔）的实盘 EV
 # 命中 3 道严格门 → 标记 Position.hold_to_settlement=True，跳过所有早退止损（HARD_SL/MEDIUM/SPIKE/entropy）
 # 预算 $40 / 20 笔自动停。计数器持久化在 counter_file。
 hold_to_settlement_experiment:
-  enabled: false           # May17 暂停：先用 V7 SHADOW 验证 24-48h；若 conf≥0.75 子集 WR 持续 ≥80% 再 enable
-  per_trade_usdc: 2.0      # 单笔固定（Polymarket 限价单 5 股 × $0.40 = $2 最低）
-  max_trades: 20           # 触发 20 笔自动停（计数器持久化跨重启）
-  counter_file: "data/hold_experiment_counter.json"
+  # May28 方案A: 重启 HTS, dual_confirmed conf>=0.80 hold-to-settle
+  # 数据支撑: 5-24~27 SHADOW 4天 conf>=0.80 子集 n=21, WR 76.2%, EV +$0.049/sh
+  # vs 实战早退 -$0.74/笔. 假设 hold 能保住这块 alpha.
+  # 注: LFE (lstm_fallback signal_source) 已关; 此处仅捕获微结构同意的高 conf 信号
+  enabled: true
+  per_trade_usdc: 2.0
+  max_trades: 50            # 给 50 笔实验额度 (约 50 天数据, 1/天频率)
+  counter_file: "data/hold_experiment_counter_v2.json"  # 新计数器（与历史 HTS 区分）
   filters:
-    require_direction: "DOWN"   # 模拟显示 100% DOWN，V6 几乎不出 UP 信号
-    min_lstm_conf: 0.75         # 避开 [0.70, 0.75) 的 -EV 桶
-    min_entry_ask: 0.55         # "市场+模型双共识"，模拟 0.55+ 子集 WR > 65%
+    require_direction: "ANY"    # UP+DOWN 都做 (5-24~27 数据无强方向偏好)
+    min_lstm_conf: 0.80         # 0.80 (数据证明的 +EV 段, BE_WR 71.3% vs 实测 76.2%)
+    min_entry_ask: 0.30         # 放宽下限 (避免 0.55 太严过滤掉所有信号)
 
 # ====== 入场否决门系统（2026-05-04 Homerun-inspired，11 gates）======
 # 11 个独立 gate 在风控通过后、下单前过滤入场

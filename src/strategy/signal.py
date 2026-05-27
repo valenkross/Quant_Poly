@@ -1234,7 +1234,10 @@ class SignalAggregator:
                         # Hold-to-Settle 候选评估（即使 LSTM 主门拦截也无所谓 — direction 会被清空 → 最终不标）
                         if self.hts_enabled and action == "BUY":
                             _entry_ask_hts = ask_down if direction == "DOWN" else ask_up
-                            if (direction == self.hts_require_dir
+                            # May28: require_direction="ANY" 时不限方向 (原 == 比较永远 False)
+                            _dir_ok = (self.hts_require_dir == "ANY"
+                                       or direction == self.hts_require_dir)
+                            if (_dir_ok
                                     and _lstm_conf >= self.hts_min_conf
                                     and _entry_ask_hts >= self.hts_min_ask):
                                 _hts_tagged = True
