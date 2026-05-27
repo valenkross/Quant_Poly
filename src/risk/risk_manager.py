@@ -46,7 +46,8 @@ class RiskManager:
     ):
         risk_cfg = config["risk"]
         # May26 LFE 实验: dry_run 模式下 bypass Sharpe pause (避免 -EV 历史拦截 SHADOW 数据收集)
-        self._dry_run: bool = bool(config.get("dry_run", False))
+        # dry_run 位于 execution 块下, 不是 root level
+        self._dry_run: bool = bool(config.get("execution", {}).get("dry_run", False))
         self.max_position_usdc = risk_cfg["max_position_usdc"]
         self.max_total_usdc = risk_cfg["max_total_usdc"]
         self.kelly_fraction = risk_cfg["kelly_fraction"]
