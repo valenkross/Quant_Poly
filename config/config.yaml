@@ -359,6 +359,19 @@ hold_to_settlement_experiment:
 # 任一 gate 拒绝即不入场，所有拒绝写入 logs/gate_rejections.sqlite 供离线分析
 entry_gates:
   enabled: true
+
+  # === May29 gate 价值分析后选择性关闭 (7 天 3,328 拒绝分析) ===
+  # 数据: WR 远超 base rate 50% = gate 在拒绝赢家 (alpha 杀手)
+  # obi_imbalance      n=530  WR 98.3% ← 极差, 关
+  # spread_widening    n=75   WR 90.7% ← 关
+  # cancel_cluster     n=390  WR 90.3% ← 关
+  # orderflow_alignment n=412 WR 88.1% ← 关
+  # (market_data_age, edge_persistence 边际差, 暂保留观察)
+  # (reentry_cooldown WR 60.3% 最接近 base, 保留)
+  obi_imbalance_enabled: false
+  spread_widening_enabled: false
+  cancel_cluster_enabled: false
+  orderflow_alignment_enabled: false
   # P0：连亏熔断
   consecutive_loss_threshold: 3
   circuit_breaker_pause_min: 15.0

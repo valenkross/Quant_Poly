@@ -112,6 +112,17 @@ class GateConfig:
     vol_regime_pause_on_low: bool = True      # LOW 档是否暂停（建议 true）
     vol_regime_pause_on_high: bool = False    # May14 新增：HIGH/EXTREME 暂停（4 笔 spike 屠杀 -$5.45 触发）
 
+    # ── Per-gate enabled flags（May29 加: gate 价值分析后选择性关闭）──
+    # 7 天分析显示这 4 个 gate 拒绝信号 88-98% WR (远超 base rate 50%) → 是 alpha 杀手
+    # 默认 True (保留历史行为), config.yaml 显式设 False 关闭
+    obi_imbalance_enabled: bool = True
+    spread_widening_enabled: bool = True
+    cancel_cluster_enabled: bool = True
+    orderflow_alignment_enabled: bool = True
+    # 边际差但仍保留观察
+    market_data_age_enabled: bool = True
+    edge_persistence_enabled: bool = True
+
     @classmethod
     def from_dict(cls, cfg: dict) -> "GateConfig":
         if not cfg:
@@ -668,7 +679,19 @@ def check_all_gates(
         )
         return None
 
+    # May29: Per-gate enabled flag 短路 (gate 价值分析后选择性关闭)
+    _gate_disabled = {
+        "obi_imbalance": not ctx.config.obi_imbalance_enabled,
+        "spread_widening": not ctx.config.spread_widening_enabled,
+        "cancel_cluster": not ctx.config.cancel_cluster_enabled,
+        "orderflow_alignment": not ctx.config.orderflow_alignment_enabled,
+        "market_data_age": not ctx.config.market_data_age_enabled,
+        "edge_persistence": not ctx.config.edge_persistence_enabled,
+    }
+
     for gate_name, gate_fn in _GATES:
+        if _gate_disabled.get(gate_name, False):
+            continue  # 整个 gate 跳过, 不评估也不记录拒绝
         try:
             result = gate_fn(ctx, market, signal, ob_manager, btc_feed)
         except Exception as e:
