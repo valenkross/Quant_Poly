@@ -34,7 +34,12 @@ INFRA_LOG = PROJECT_ROOT / "logs" / "infra.log"
 
 LOOKBACK_HOURS = 24
 MIN_SAMPLES = 30  # 少于这个不更新
-T_MIN, T_MAX = 0.3, 3.0  # 拟合 T 的安全边界
+T_MIN, T_MAX = 0.3, 3.0  # 拟合 T_fit 的安全边界（防止 LBFGS 跑飞）
+# May29: T_effective 收紧 clamp 到历史好表现范围 [0.85, 1.15]
+# 数据依据: 5-24 T_eff=1.065 表现佳, T_eff>1.30 (5-25/26/27) 表现差,
+#   T_eff=1.06 (5-28) 让 conf 卡在 0.799 不能突破 0.80 → HTS 零触发
+# 收紧 clamp 防止 walk-forward 把 T 推到极端区间
+T_EFF_MIN, T_EFF_MAX = 0.85, 1.15
 
 SHADOW_RE = re.compile(
     r'^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+ \[\w+\] .*'
@@ -168,10 +173,16 @@ def main() -> int:
         meta = json.load(f)
     T_current = float(meta.get("temperature", 1.0))
     T_val_fit = float(meta.get("temperature_val_fit", T_current))  # 保存原 val-fit T
-    T_effective = T_current * T_fit
-    # 安全 clamp
-    T_effective = max(T_MIN, min(T_MAX, T_effective))
-    log(f"T_current={T_current:.4f} × T_fit={T_fit:.4f} = T_effective={T_effective:.4f}")
+    T_effective_raw = T_current * T_fit
+    # May29: 收紧 clamp 到 [T_EFF_MIN, T_EFF_MAX] = [0.85, 1.15]
+    # 防止 walk-forward 把 T 推到 1.3+ 区间（卡死高 conf 段, HTS 零触发）
+    T_effective = max(T_EFF_MIN, min(T_EFF_MAX, T_effective_raw))
+    _clamped = (abs(T_effective - T_effective_raw) > 1e-6)
+    log(f"T_current={T_current:.4f} × T_fit={T_fit:.4f} = T_raw={T_effective_raw:.4f}")
+    if _clamped:
+        log(f"⚠️ T_raw={T_effective_raw:.4f} clamp 到 [{T_EFF_MIN},{T_EFF_MAX}] → T_effective={T_effective:.4f}")
+    else:
+        log(f"T_effective={T_effective:.4f} (在 clamp 范围内)")
     log(f"对比: val-fit={T_val_fit:.4f}, 当前 inference T={T_current:.4f}, 新 T={T_effective:.4f}")
 
     # 6. 写回 meta（保留 val-fit 字段便于审计）
@@ -179,6 +190,7 @@ def main() -> int:
     meta["temperature_val_fit"] = T_val_fit
     meta["temperature_live_fit"] = T_effective
     meta["temperature_live_fit_raw"] = T_fit  # 未补偿的拟合值，便于诊断
+    meta["temperature_live_fit_raw_eff"] = T_effective_raw  # May29: 未 clamp 的 T_eff
     meta["temperature_live_fit_samples"] = len(resolved_pairs)
     meta["temperature_live_fit_at"] = datetime.now(timezone.utc).isoformat()
 
