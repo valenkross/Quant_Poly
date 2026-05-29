@@ -1169,10 +1169,15 @@ class SignalAggregator:
         #     - 5-24 复核: UTC 06-08 WR 不再显著差 (06:00 n=7 WR 86%), 仅 00-05 真崩
         #     - 故 Gate A 从 0-8 收窄到 0-6, 释放 06-08 两小时
         #   Gate B: chop 行情 (|5min BTC chg| < 0.05%) WR=64% (vs trending 78%)
+        # ★ May29 决策: Gate A 暂关 (全时段收数据 + 后续分时段统计)
+        #   - 之前 Gate A 阻断 UTC 0-6 让 SHADOW 数据缺失这段
+        #   - 现在 dry_run 模式无金钱风险, 全时段跑能拿到完整 hour-of-day EV 分布
+        #   - Gate B (chop) 仍保留 (与时段无关, 与市场状态有关)
+        GATE_A_ENABLED = False
         if action == "BUY" and self.lstm_enabled_flag and self.lstm_filter is not None:
             _utc_hour = datetime.now(timezone.utc).hour
             _gate_reason = None
-            if 0 <= _utc_hour < 6:
+            if GATE_A_ENABLED and 0 <= _utc_hour < 6:
                 _gate_reason = f"hour={_utc_hour}<6 (low-liquidity)"
             else:
                 _btc_5m_pct = btc_feed.price_change_pct(300)
