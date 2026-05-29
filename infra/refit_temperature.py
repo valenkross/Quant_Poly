@@ -35,11 +35,11 @@ INFRA_LOG = PROJECT_ROOT / "logs" / "infra.log"
 LOOKBACK_HOURS = 24
 MIN_SAMPLES = 30  # 少于这个不更新
 T_MIN, T_MAX = 0.3, 3.0  # 拟合 T_fit 的安全边界（防止 LBFGS 跑飞）
-# May29: T_effective 收紧 clamp 到历史好表现范围 [0.85, 1.15]
-# 数据依据: 5-24 T_eff=1.065 表现佳, T_eff>1.30 (5-25/26/27) 表现差,
-#   T_eff=1.06 (5-28) 让 conf 卡在 0.799 不能突破 0.80 → HTS 零触发
-# 收紧 clamp 防止 walk-forward 把 T 推到极端区间
-T_EFF_MIN, T_EFF_MAX = 0.85, 1.15
+# May29: T_effective 收紧 clamp 到历史最佳表现范围
+# 第一版 [0.85, 1.15] 实测: T=1.15 仍让 max conf 卡在 0.751 (打不到 0.80)
+# 收紧到 [0.85, 1.05] - 5-24 T=1.065 那天表现最佳 (conf>=0.80 WR 90.9%)
+# T<=1.05 才能让 raw logit 1.5+ 信号突破 conf 0.80
+T_EFF_MIN, T_EFF_MAX = 0.85, 1.05
 
 SHADOW_RE = re.compile(
     r'^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+ \[\w+\] .*'
