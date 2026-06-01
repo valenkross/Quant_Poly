@@ -341,18 +341,21 @@ lstm_fallback_entry:
 # 命中 3 道严格门 → 标记 Position.hold_to_settlement=True，跳过所有早退止损（HARD_SL/MEDIUM/SPIKE/entropy）
 # 预算 $40 / 20 笔自动停。计数器持久化在 counter_file。
 hold_to_settlement_experiment:
-  # May28 方案A: 重启 HTS, dual_confirmed conf>=0.80 hold-to-settle
-  # 数据支撑: 5-24~27 SHADOW 4天 conf>=0.80 子集 n=21, WR 76.2%, EV +$0.049/sh
-  # vs 实战早退 -$0.74/笔. 假设 hold 能保住这块 alpha.
-  # 注: LFE (lstm_fallback signal_source) 已关; 此处仅捕获微结构同意的高 conf 信号
-  enabled: true
+  # Jun01 关闭: 30/30 LOSS (p<10^-10 if true WR>=50%), 累计 -$71.80
+  # SHADOW EV +$0.022/sh 假设被实战完全否定. LSTM hold-to-settle 系统性失败.
+  # 详细 timeline:
+  #   May28 方案A 启动 conf>=0.80: 缓慢累积
+  #   May29 0.80→0.75: 加速
+  #   May30 0.75→0.70: 进一步加速
+  #   Jun01 关闭: 数据决定性证伪
+  enabled: false
   per_trade_usdc: 2.0
-  max_trades: 50            # 给 50 笔实验额度 (约 50 天数据, 1/天频率)
-  counter_file: "data/hold_experiment_counter_v2.json"  # 新计数器（与历史 HTS 区分）
+  max_trades: 50
+  counter_file: "data/hold_experiment_counter_v2.json"
   filters:
-    require_direction: "ANY"    # UP+DOWN 都做 (5-24~27 数据无强方向偏好)
-    min_lstm_conf: 0.80         # 0.80 (数据证明的 +EV 段, BE_WR 71.3% vs 实测 76.2%)
-    min_entry_ask: 0.30         # 放宽下限 (避免 0.55 太严过滤掉所有信号)
+    require_direction: "ANY"
+    min_lstm_conf: 0.70
+    min_entry_ask: 0.30
 
 # ====== 入场否决门系统（2026-05-04 Homerun-inspired，11 gates）======
 # 11 个独立 gate 在风控通过后、下单前过滤入场
@@ -372,6 +375,9 @@ entry_gates:
   spread_widening_enabled: false
   cancel_cluster_enabled: false
   orderflow_alignment_enabled: false
+  # May30 加: 关 4 gates 后 market_data_age 拒绝量爆增 5x 历史均值 (1355/11.5h)
+  # 历史 80% WR 拒绝赢家 + 现在量大 = 嫌疑最大, 关掉观察
+  market_data_age_enabled: false
   # P0：连亏熔断
   consecutive_loss_threshold: 3
   circuit_breaker_pause_min: 15.0
