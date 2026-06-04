@@ -276,7 +276,8 @@ risk:
   stop_loss_pct: 0.20      # 止损阈值（持仓亏损 20% 时平仓）
   max_markets: 1           # 同时参与最大市场数（仅交易当前时间窗口的 1 个 slug）
   vpin_kill_threshold: 0.95  # S8: VPIN 杀生开关阈值（放宽：低值太敏感，5min 市场 VPIN 天然偏高）
-  max_daily_losses: 8        # S11: 日内最大连续亏损次数，达到后停机（原4→8）
+  max_daily_losses: 999      # Jun03 dry_run 期临时关 (原 8 太严, 6-02 06:28 / 6-03 02:56 早早 kill, 截断每天 17-21h 数据)
+  # ⚠️ 切实盘前务必恢复到 8 !!!  ⚠️
   min_balance_usdc: 10.0     # Layer 3: USDC 余额低于此值时拒绝所有新单（最后防线）
   max_drawdown_pct: 0.20     # DrawdownController: 余额从峰值回撤超过此比例时熔断（20%）
   drawdown_controller_enabled: false  # DrawdownController 开关（暂时关闭，积累数据后再启用）
