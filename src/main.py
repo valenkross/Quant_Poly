@@ -13,7 +13,9 @@ Polymarket BTC 5min 量化交易系统 — 主入口
 
 import argparse
 import asyncio
+import fcntl
 import logging
+import os
 import signal
 import sys
 import time
@@ -47,6 +49,35 @@ load_dotenv()
 
 
 _log_buffer = LogBuffer(maxlen=30)
+
+
+# 进程级文件锁句柄：必须保持全局引用，否则被 GC 关闭 fd → 锁释放 → 失去单例保护
+_singleton_lock_fh = None
+
+
+def acquire_singleton_lock(lock_path: str = "logs/quant_poly.lock") -> None:
+    """单例守卫：用 flock 独占锁防止同一台机器双开 src.main。
+
+    6-08 事故根因：手动 tmux session 与 cron 拉起的实例并行跑了 2 天，
+    共享 trades.csv / system.log / state 文件。flock 在进程退出时由内核
+    自动释放，不留 stale pidfile；cron 重启前 start.sh 会先强制清场，
+    所以此锁只拦截"已有实例运行时的误双开"，不会阻塞权威重启。
+    """
+    global _singleton_lock_fh
+    os.makedirs(os.path.dirname(lock_path) or ".", exist_ok=True)
+    fh = open(lock_path, "w")
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fh.close()
+        sys.stderr.write(
+            f"[单例守卫] 已有 src.main 实例持有 {lock_path}，拒绝启动以防双开。\n"
+            f"如需强制启动，先 kill 旧 python 进程（comm=python）再重试。\n"
+        )
+        sys.exit(1)
+    fh.write(str(os.getpid()))
+    fh.flush()
+    _singleton_lock_fh = fh  # 保持引用至进程结束
 
 
 def setup_logging(level: str) -> None:
@@ -1767,6 +1798,9 @@ def main() -> None:
         help="跳过观察模式，启动后直接进入实盘交易（用于服务器无人值守部署）",
     )
     args = parser.parse_args()
+
+    # 单例守卫：必须在任何交易逻辑前获取文件锁，防止双实例并行下单（6-08 事故）
+    acquire_singleton_lock()
 
     try:
         asyncio.run(async_main(args.config, auto_start=args.auto_start))

@@ -6,6 +6,16 @@
 # 清理残留 session（重启场景）
 tmux kill-session -t trading 2>/dev/null || true
 
+# 兜底强制清场：杀掉任何残留的 src.main python 进程，确保本次为权威重启
+# （6-08 事故：手动 quant session 孤儿实例与 cron trading 并行 2 天）
+# 仅杀 comm=python 的进程，绝不误伤 tmux server（其 cmdline 也含 src.main 字符串）
+for _pid in $(pgrep -f 'src.main' 2>/dev/null); do
+    if [ "$(cat /proc/$_pid/comm 2>/dev/null)" = "python" ]; then
+        kill "$_pid" 2>/dev/null || true
+    fi
+done
+sleep 2  # 等旧进程退出释放 flock 单例锁
+
 # 创建 tmux session，设定终端尺寸供 Rich TUI 渲染
 tmux new-session -d -s trading -x 220 -y 50
 

@@ -22,7 +22,8 @@ echo "================================================================"
 # 1. 进程健康
 echo
 echo "[1] 进程状态"
-PID=$(pgrep -f 'python -m src.main' | head -1)
+# 仅取 comm=python 的真·交易进程，排除 cmdline 含 src.main 的 tmux server
+PID=$(for p in $(pgrep -f 'src.main'); do [ "$(cat /proc/$p/comm 2>/dev/null)" = "python" ] && echo "$p"; done | head -1)
 if [ -n "$PID" ]; then
     echo "  PID: $PID"
     echo "  运行时长: $(ps -o etime= -p $PID 2>/dev/null | tr -d ' ')"
