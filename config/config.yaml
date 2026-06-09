@@ -440,7 +440,7 @@ arbitrage:
 # = SR 70%, EV +$0.131/笔（保守 +$0.10 含滑点）
 # 与旧 arbitrage 段独立：detector + executor 都是新模块，可同时启停
 async_arb_v2:
-  enabled: true               # May06 fail_exit 修复后重启 dry_run 验证（commit 963414d）
+  enabled: false              # 6-09 关闭：废弃模块。策略已全面转 microstructure，ARB_V2 从不真入场（6-08 全天 0 笔成交 / 857 次纯 MATCH 评估），只白烧 CPU + 刷 ARB_V2-CIRCUIT ERROR 污染日报错误区。原 May06 dry_run 验证早已结束
   dry_run: true               # 24h dry_run 看 detector 触发频率 + 模拟 SELL 价 vs hold 假设差距
   market_intervals: [5]       # 仅 5min 市场（15min 回测 EV 较低）
   vol_min: 0.012              # mid std > 0.012（中波动以上）
