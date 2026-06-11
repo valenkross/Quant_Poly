@@ -97,6 +97,10 @@ class OrderbookManager:
         # REST 预筛开关（May04 短期方案）：订阅 WS 前先 REST probe 过滤 confirmed bad token
         # 关闭：单条订阅成功率仅 36%（38% 是 confirmed bad）；开启预期 INVALID 比例砍到 < 10%
         self.rest_prefilter_enabled: bool = True
+        # [WS失速看门狗] 连续 N 秒收不到任何订单簿数据但仍有订阅 → 判定静默失速，强制换新连接。
+        # 根因(6-11)：Polymarket 保持 TCP/ping 活着但停推已订阅 token 更新，旧 recv 循环无数据看门狗，
+        # 一直卡到进程重启 → OB_HEALTH 滚雪球。详见 memory project_ws_silent_stall_jun11。
+        self._ws_stale_reconnect_s: float = 75.0
 
     async def start(self) -> None:
         self._running = True
@@ -426,6 +430,7 @@ class OrderbookManager:
         msg_count = 0
         import time as _time
         last_report = _time.time()
+        last_msg_ts = _time.time()      # [WS失速看门狗] 最近一次收到任何 WS 数据的时刻
 
         _hot_queue: list[str] = []      # 待热订阅的 token 队列
         _cur_hot: str | None = None     # 当前正在 INVALID 检测期的 token
@@ -457,7 +462,16 @@ class OrderbookManager:
 
             try:
                 raw = await asyncio.wait_for(ws.recv(), timeout=0.5)
+                last_msg_ts = _time.time()   # [WS失速看门狗] 收到数据 → 刷新存活时刻
             except asyncio.TimeoutError:
+                # [WS失速看门狗] 仍有订阅却连续 N 秒收不到任何数据 → 静默失速，直接 return
+                # 触发 _run 的 async with 干净关闭旧连接 + while 立即换新连接（已证明新连接健康）
+                if self._subscribed and (_time.time() - last_msg_ts) > self._ws_stale_reconnect_s:
+                    logger.warning(
+                        f"[WS失速] {self._ws_stale_reconnect_s:.0f}s 无任何订单簿数据 "
+                        f"(订阅={len(self._subscribed)}) → 强制重连刷新 WS"
+                    )
+                    return
                 # 超过检测期仍无 INVALID → 热订阅成功
                 if _cur_hot and asyncio.get_event_loop().time() >= _hot_expire:
                     logger.info(f"[热订阅] 超时确认成功: {_cur_hot[:30]}...")
