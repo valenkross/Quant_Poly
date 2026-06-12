@@ -461,7 +461,7 @@ async_arb_v2:
 
 markets:
   btc_5min: true
-  btc_15min: true          # 启用 15min 市场（M5 跨市场模型需要）
+  btc_15min: false         # 6-12 关闭：15m 连续多日扣费 -EV（6-09~6-11 净 -$17/-$13/-$16/-$16，WR 45-57%，坏日还放大亏损）。原"M5跨市场需要"已过时（cross_market.enabled=false）。详见 memory project_micro_5m_15m_split_jun09
   btc_1h: true             # May06: 1h 市场仅录制 OB 数据（不交易），未来策略积累
   scan_interval_s: 10      # 市场扫描间隔（秒）
 
