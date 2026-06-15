@@ -16,6 +16,12 @@ for p in $(pgrep -f 'src.main' 2>/dev/null); do
     fi
 done
 
+# kill-switch 检查 (6-15): rolling-WR 安全停机期间不复活, 留人工排查后删 data/kill_switch.json
+if [ -f /home/ubuntu/Quant_Poly/data/kill_switch.json ]; then
+    echo "$(date -u +'%F %T') [WATCHDOG] kill_switch 激活, 安全停机中, 拒绝重启(人工清除 data/kill_switch.json 后才恢复)" >> "$LOG"
+    exit 0
+fi
+
 # 无存活实例 → 重启。start.sh 阻塞为 supervisor，本进程持锁直到实例死亡
 echo "$(date -u +'%F %T') [WATCHDOG] 无存活交易实例，拉起 start.sh" >> "$LOG"
 cd /home/ubuntu/Quant_Poly && bash start.sh >> /tmp/supervisor.log 2>&1

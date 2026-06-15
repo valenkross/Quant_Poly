@@ -3,6 +3,12 @@
 # 由 systemd 调用，start.sh 存活期间 systemd 保持服务状态
 # Python 进程退出 → session 消失 → 本脚本退出 → systemd 触发重启
 
+# kill-switch 守卫 (6-15): rolling-WR 安全停机激活时拒绝启动 (告警即停不复活)
+if [ -f /home/ubuntu/Quant_Poly/data/kill_switch.json ]; then
+    echo "kill_switch 激活, 拒绝启动交易 — 人工排查后删 data/kill_switch.json 才恢复"
+    exit 0
+fi
+
 # 清理残留 session（重启场景）
 tmux kill-session -t trading 2>/dev/null || true
 

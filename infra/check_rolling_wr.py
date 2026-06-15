@@ -84,8 +84,21 @@ def read_trades() -> list[dict]:
 
 
 def compute_rolling_wr(trades: list[dict], n: int = ROLLING_N) -> tuple[int, int, float]:
-    """返回 (n_decided, n_wins, wr) — 仅看最近 n 笔 SELL/SETTLE 行。"""
-    decided = [t for t in trades if t.get("outcome") in ("WIN", "LOSS")]
+    """返回 (n_decided, n_wins, wr) — 仅看最近 n 个真实平仓(price>0)。
+
+    6-15 修(6-14 误杀事故): 每个仓位产生 1 主 SELL(WIN/LOSS) + 1 dust SELL
+    (price=0.0000、恒 LOSS)。旧逻辑把 dust 行也计入 → 真实 ~70% WR 被压成 ~30%,
+    误触发 WR<65% kill(6-14 15:00 杀掉交易+级联 tmux server 死)。排除 price=0 的
+    dust 行, WR 反映真实方向胜率。EV(compute_rolling_ev)仍含 dust(其阈值看 total 符号, 不受影响)。
+    """
+    def _is_real_exit(t) -> bool:
+        if t.get("outcome") not in ("WIN", "LOSS"):
+            return False
+        try:
+            return float(t.get("price") or 0) > 0
+        except (ValueError, TypeError):
+            return False
+    decided = [t for t in trades if _is_real_exit(t)]
     recent = decided[-n:]
     wins = sum(1 for t in recent if t.get("outcome") == "WIN")
     wr = wins / len(recent) if recent else 0.0
