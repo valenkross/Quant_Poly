@@ -36,6 +36,23 @@ EV_THRESHOLD = 0.0                # 单笔平均 pnl 低于此值触发（cumula
 TMUX_SESSION = "trading"          # 要停的 tmux session
 KILL_SWITCH_MAX_AGE_DAYS = 3      # kill_switch.json 超过此天数自动清理 + reset baseline
                                   # 教训：5-21 stale kill_switch 让监测罢工 5 天直到 5-25 才被发现
+CONFIG_YAML = PROJECT_ROOT / "config" / "config.yaml"
+
+
+def trading_is_live() -> bool:
+    """仅当 config execution.dry_run 明确为 False(实盘)时返回 True。
+    6-16 决定: dry-run 阶段禁用 kill(kill 中断数据收集, 而 dry-run 重在收数据),
+    上线实盘(dry_run=false)自动恢复 kill。读不到 config 时保守返回 False
+    (=非实盘=不 kill, 避免读失败误杀打断数据)。上线前需重新设计 kill 策略
+    (WR门在+EV时仍杀的缺陷, 见 project_rolling_wr_falsekill_jun14)。"""
+    try:
+        import yaml
+        with open(CONFIG_YAML, encoding="utf-8") as f:
+            cfg = yaml.safe_load(f)
+        return cfg.get("execution", {}).get("dry_run", True) is False
+    except Exception as e:
+        log(f"[live检测] 读 config 失败 ({e}) — 视为非实盘, 跳过 kill")
+        return False
 
 
 def log(msg: str) -> None:
@@ -220,6 +237,10 @@ def main() -> int:
     n_decided, wins, wr = compute_rolling_wr(trades, ROLLING_N)
     n_ev, total_pnl, avg_pnl = compute_rolling_ev(trades, ROLLING_N)
     log(f"rolling check: {wins}W/{n_decided} WR={wr:.1%} | total_pnl=${total_pnl:+.2f} avg_pnl=${avg_pnl:+.4f}/trade")
+
+    if not trading_is_live():
+        log("dry_run 模式 — kill 已禁用(数据收集优先), 上线实盘(dry_run=false)自动恢复")
+        return 0
 
     if n_decided < MIN_DECIDED:
         log(f"样本不足 ({n_decided} < {MIN_DECIDED}) — skip")
