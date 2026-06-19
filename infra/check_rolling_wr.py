@@ -37,6 +37,27 @@ TMUX_SESSION = "trading"          # 要停的 tmux session
 KILL_SWITCH_MAX_AGE_DAYS = 3      # kill_switch.json 超过此天数自动清理 + reset baseline
                                   # 教训：5-21 stale kill_switch 让监测罢工 5 天直到 5-25 才被发现
 CONFIG_YAML = PROJECT_ROOT / "config" / "config.yaml"
+try:
+    from dotenv import load_dotenv
+    load_dotenv(dotenv_path=PROJECT_ROOT / ".env")
+except Exception:
+    pass
+
+
+def send_discord_alert(msg: str) -> None:
+    """kill/事件推送 Discord(Incoming Webhook)。URL 从 .env DISCORD_WEBHOOK_URL 读,未配则跳过。"""
+    import urllib.request as _u
+    url = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+    if not url:
+        log("[ALERT] 未配 DISCORD_WEBHOOK_URL — 跳过推送")
+        return
+    try:
+        data = json.dumps({"content": msg[:1900]}).encode("utf-8")
+        req = _u.Request(url, data=data, headers={"Content-Type": "application/json"})
+        _u.urlopen(req, timeout=10)
+        log("[ALERT] Discord 推送成功")
+    except Exception as e:
+        log(f"[ALERT] Discord 推送失败: {e}")
 
 
 def trading_is_live() -> bool:
@@ -208,6 +229,14 @@ def trigger_kill(n_decided: int, wins: int, wr: float, reason: str,
     except Exception as e:
         log(f"tmux kill-session 异常: {e}")
 
+    # 推送 Discord 告警(告警即停不复活, 必须通知人工)
+    send_discord_alert(
+        f"🚨 **Quant_Poly KILL** — 交易已停摆\n"
+        f"原因: {reason}\n"
+        f"WR={wr:.1%} ({wins}/{n_decided}) | avg_pnl=${avg_pnl:+.4f}/笔 | total=${total_pnl:+.2f}\n"
+        f"⚠️ 系统不会自动复活, 需人工排查后删 `data/kill_switch.json` 才恢复"
+    )
+
 
 def main() -> int:
     ap = argparse.ArgumentParser()
@@ -215,7 +244,13 @@ def main() -> int:
                     help="只打印判断，不写 kill_switch 也不停 tmux")
     ap.add_argument("--reset-baseline", action="store_true",
                     help="重置监控基线为 now（部署或恢复时调用）")
+    ap.add_argument("--test-alert", action="store_true",
+                    help="发一条 Discord 测试告警, 验证 webhook 连通")
     args = ap.parse_args()
+
+    if args.test_alert:
+        send_discord_alert("✅ Quant_Poly 告警测试 — Discord webhook 连通正常")
+        return 0
 
     if args.reset_baseline:
         write_baseline_ts()
