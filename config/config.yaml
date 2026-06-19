@@ -198,6 +198,7 @@ strategy:
 execution:
   order_size_usdc: 10.0   # 单笔默认金额（USDC），Kelly 仓位优先
   taker_fee_rate: 0.07    # 6-19: Polymarket taker 费率(crypto/BTC=7%)。公式 shares×rate×p×(1-p); maker免费。pnl已扣此费(净值)
+  discord_trade_alerts: true  # 6-19: 每笔完成交易推 Discord(非阻塞)。太吵可设 false
 
   price_tick: 0.01        # 最小价格步长
   refresh_threshold: 0.02 # 当公允价值偏移超过此值时刷新挂单

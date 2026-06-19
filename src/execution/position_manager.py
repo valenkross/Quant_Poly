@@ -11,6 +11,7 @@ import csv
 import json
 import logging
 import os
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Optional
@@ -118,6 +119,9 @@ class PositionManager:
         # maker 免费(官方: Makers are never charged fees)。pnl 写入即已扣 taker 费(净值)。
         self.taker_fee_rate: float = config["execution"].get("taker_fee_rate", 0.07)
         self._total_fees: float = 0.0
+        # 6-19: 每笔完成交易推 Discord(非阻塞)。webhook 从 .env DISCORD_WEBHOOK_URL(main已load_dotenv)。
+        self.discord_trade_alerts: bool = config["execution"].get("discord_trade_alerts", False)
+        self._discord_webhook: str = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
         self._trade_count: int = 0
         self._win_count: int = 0
         self._trade_history: list[TradeRecord] = []
@@ -404,6 +408,32 @@ class PositionManager:
             return 0.0
         return shares * self.taker_fee_rate * price * (1.0 - price)
 
+    def _push_trade_discord(self, direction: str, entry: float, exitp: float,
+                            shares: float, pnl: float, outcome: str, kind: str = "SELL") -> None:
+        """每笔完成交易推 Discord(非阻塞 fire-and-forget; 失败静默, 绝不拖慢/阻断交易)。"""
+        if not self.discord_trade_alerts or not self._discord_webhook:
+            return
+        wr = (self._win_count / self._trade_count * 100) if self._trade_count else 0.0
+        emoji = "🟢" if pnl > 0 else "🔴"
+        msg = (f"{emoji} {kind} {direction} {shares:.1f}@{entry:.2f}→{exitp:.2f}  "
+               f"{pnl:+.2f} {outcome} | 本场累计 {self._total_pnl:+.2f} "
+               f"({self._win_count}/{self._trade_count} {wr:.0f}%)")
+        webhook = self._discord_webhook
+
+        def _send():
+            try:
+                import urllib.request as _u
+                data = json.dumps({"content": msg[:1900]}).encode("utf-8")
+                req = _u.Request(webhook, data=data, headers={
+                    "Content-Type": "application/json",
+                    "User-Agent": "Mozilla/5.0 (Quant_Poly)",
+                })
+                _u.urlopen(req, timeout=5)
+            except Exception:
+                pass
+
+        threading.Thread(target=_send, daemon=True).start()
+
     def record_fill(
         self,
         market_id: str,
@@ -553,6 +583,11 @@ class PositionManager:
         self._trade_history.append(record)
         self._append_log(record)
 
+        # 6-19: 真实出场推 Discord(跳过 dust price=0; 非阻塞)
+        if sell_price > 0:
+            self._push_trade_discord(pos.direction, pos.avg_price, sell_price,
+                                     actual_shares, pnl, outcome, kind="SELL")
+
         if is_partial:
             # 部分退出：减少持仓份额，保留仓位等待结算
             pos.shares -= actual_shares
@@ -661,6 +696,9 @@ class PositionManager:
         )
         self._trade_history.append(record)
         self._append_log(record)
+        # 6-19: 结算也推 Discord(非阻塞)
+        self._push_trade_discord(pos.direction, pos.avg_price, settlement_price,
+                                 pos.shares, pnl, outcome, kind="SETTLE")
         logger.info(
             f"结算: {outcome} 市场={market_id[:20]} "
             f"P&L={pnl:+.2f} USDC 累计={self._total_pnl:+.2f}"
