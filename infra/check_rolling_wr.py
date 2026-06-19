@@ -246,10 +246,10 @@ def main() -> int:
         log(f"样本不足 ({n_decided} < {MIN_DECIDED}) — skip")
         return 0
 
-    # May25 EV pivot: 双门槛触发，任一不满足即 kill
-    #   1. avg_pnl <= EV_THRESHOLD (0.0): 正在亏钱（即使 WR 看起来还行）
-    #   2. wr < WR_THRESHOLD (0.65): WR 崩盘（fallback 兜底）
-    # EV 优先 — WR 高但 -EV 也要 kill，因为高 WR + 高买价 = 仍亏钱
+    # 6-18 改造: EV 驱动 kill (根治 6-16 误杀: WR门在+EV时仍杀的缺陷)。
+    #   - 唯一 kill 条件: avg_pnl <= EV_THRESHOLD (0.0) = 近 N 笔真在亏钱。
+    #   - WR < WR_THRESHOLD 但仍 +EV: 仅告警不杀(WR本就63-79%波动, 赚钱就不该停)。
+    # 理由: EV pivot — 赚不赚钱看 EV/笔, 不看 WR; 高 WR 也可能-EV(高买价), 低 WR 也可能+EV。
     if avg_pnl <= EV_THRESHOLD:
         reason = (f"rolling EV亏 avg_pnl=${avg_pnl:+.4f}/trade total=${total_pnl:+.2f} "
                   f"({wins}W/{n_decided} WR={wr:.1%}, last {ROLLING_N})")
@@ -258,12 +258,9 @@ def main() -> int:
         else:
             trigger_kill(n_decided, wins, wr, reason, total_pnl, avg_pnl)
     elif wr < WR_THRESHOLD:
-        reason = (f"rolling WR {wr:.1%} < {WR_THRESHOLD:.0%} ({wins}W/{n_decided}, last {ROLLING_N}) "
-                  f"[但 avg_pnl=${avg_pnl:+.4f} 仍 +EV — 矛盾，检查 fee/价格异常]")
-        if args.dry_run:
-            log(f"[DRY_RUN] would KILL: {reason}")
-        else:
-            trigger_kill(n_decided, wins, wr, reason, total_pnl, avg_pnl)
+        # +EV 但 WR 偏低 — 只告警, 不杀(6-16 教训: 此处误杀停摆23h)
+        log(f"⚠️ [仅告警] WR {wr:.1%} < {WR_THRESHOLD:.0%} 但 avg_pnl ${avg_pnl:+.4f} 仍 +EV "
+            f"— 不 kill(EV驱动); 持续偏低可人工复查 fee/价格")
     else:
         log(f"WR {wr:.1%} ≥ {WR_THRESHOLD:.0%} 且 avg_pnl ${avg_pnl:+.4f} > {EV_THRESHOLD} — 健康")
     return 0
