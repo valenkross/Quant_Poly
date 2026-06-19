@@ -408,16 +408,33 @@ class PositionManager:
             return 0.0
         return shares * self.taker_fee_rate * price * (1.0 - price)
 
+    def _today_stats(self) -> tuple[float, int, int]:
+        """当日(UTC)统计: (净P&L, 真实出场WIN数, 真实出场总数)。
+        净=当日所有 record.pnl 之和(含dust负值=真实净); 胜负只数真实出场(price>0, 排dust)。
+        history 按时间序 → 倒序遇非今日即停, 只遍历今日。"""
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        net = 0.0; w = 0; n = 0
+        for r in reversed(self._trade_history):
+            if not r.timestamp.startswith(today):
+                break
+            net += r.pnl
+            if r.action in ("SELL", "SETTLE") and r.price > 0 and r.outcome in ("WIN", "LOSS"):
+                n += 1
+                if r.outcome == "WIN":
+                    w += 1
+        return net, w, n
+
     def _push_trade_discord(self, direction: str, entry: float, exitp: float,
                             shares: float, pnl: float, outcome: str, kind: str = "SELL") -> None:
         """每笔完成交易推 Discord(非阻塞 fire-and-forget; 失败静默, 绝不拖慢/阻断交易)。"""
         if not self.discord_trade_alerts or not self._discord_webhook:
             return
-        wr = (self._win_count / self._trade_count * 100) if self._trade_count else 0.0
+        d_net, d_w, d_n = self._today_stats()
+        wr = (d_w / d_n * 100) if d_n else 0.0
         emoji = "🟢" if pnl > 0 else "🔴"
         msg = (f"{emoji} {kind} {direction} {shares:.1f}@{entry:.2f}→{exitp:.2f}  "
-               f"{pnl:+.2f} {outcome} | 本场累计 {self._total_pnl:+.2f} "
-               f"({self._win_count}/{self._trade_count} {wr:.0f}%)")
+               f"{pnl:+.2f} {outcome} | 当日 {d_net:+.2f} "
+               f"({d_w}/{d_n} {wr:.0f}%)")
         webhook = self._discord_webhook
 
         def _send():
