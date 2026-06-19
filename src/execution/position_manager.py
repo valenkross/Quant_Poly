@@ -45,6 +45,8 @@ class Position:
     # 模型版本/温度 (May26 C: trades.csv 跨模型 EV 分析)
     model_version: str = ""
     model_temperature: float = 1.0
+    # 6-19: 买入端累计 taker 手续费(maker=0), 卖出/结算时摊销扣除
+    entry_fee: float = 0.0
 
     @property
     def cost(self) -> float:
@@ -112,6 +114,10 @@ class PositionManager:
         self._sell_cooldown: dict[str, float] = {}  # market_id → 卖出时间戳（冷却期后允许重入）
         self._sell_cooldown_s: float = config["execution"].get("sell_cooldown_s", 15.0)
         self._total_pnl: float = 0.0
+        # 6-19: Polymarket 真实手续费 — 只收 taker, crypto(BTC) 7%, 公式 shares×rate×p×(1-p)。
+        # maker 免费(官方: Makers are never charged fees)。pnl 写入即已扣 taker 费(净值)。
+        self.taker_fee_rate: float = config["execution"].get("taker_fee_rate", 0.07)
+        self._total_fees: float = 0.0
         self._trade_count: int = 0
         self._win_count: int = 0
         self._trade_history: list[TradeRecord] = []
@@ -391,6 +397,13 @@ class PositionManager:
                 expired.append(mid)
         return expired
 
+    def _taker_fee(self, shares: float, price: float) -> float:
+        """Polymarket taker 费: shares × rate × p × (1-p)。p=0.5 最高, 向两端递减。
+        maker 免费 → 调用方 is_taker=False 时不调用本函数。price≤0 或≥1 无费。"""
+        if price <= 0 or price >= 1 or shares <= 0:
+            return 0.0
+        return shares * self.taker_fee_rate * price * (1.0 - price)
+
     def record_fill(
         self,
         market_id: str,
@@ -404,6 +417,7 @@ class PositionManager:
         signal_source: str = "microstructure",
         model_version: str = "",
         model_temperature: float = 1.0,
+        is_taker: bool = True,
     ) -> None:
         """记录成交，更新持仓。
 
@@ -454,6 +468,10 @@ class PositionManager:
                     f"市场={market_id[:20]} → 关闭所有早退止损，仅自然结算"
                 )
 
+        # 6-19: 累计买入端 taker 费到仓位(maker 则 0), 卖出/结算时摊销扣除
+        if is_taker:
+            self._positions[market_id].entry_fee += self._taker_fee(shares, fill_price)
+
         record = TradeRecord(
             timestamp=datetime.now(timezone.utc).isoformat(),
             market_id=market_id,
@@ -478,6 +496,7 @@ class PositionManager:
         sell_price: float,
         exit_reason: str = "",
         sold_shares: Optional[float] = None,
+        is_taker: bool = True,
     ) -> Optional[float]:
         """
         记录主动卖出（提前退出），计算已实现 P&L。
@@ -497,8 +516,18 @@ class PositionManager:
         )
         actual_shares = sold_shares if is_partial else pos.shares
 
-        pnl = (sell_price - pos.avg_price) * actual_shares
+        # 6-19: pnl 扣真实手续费 = 毛P&L − 卖出端taker费 − 摊销的买入端taker费
+        gross_pnl = (sell_price - pos.avg_price) * actual_shares
+        sell_fee = self._taker_fee(actual_shares, sell_price) if is_taker else 0.0
+        entry_fee_charged = 0.0
+        if pos.shares > 0 and pos.entry_fee > 0:
+            portion = min(1.0, actual_shares / pos.shares)
+            entry_fee_charged = pos.entry_fee * portion
+            pos.entry_fee -= entry_fee_charged
+        fee = sell_fee + entry_fee_charged
+        pnl = gross_pnl - fee
         self._total_pnl += pnl
+        self._total_fees += fee
         # 部分退出不计入胜负统计，等结算时随剩余份额一并计
         if not is_partial:
             self._trade_count += 1
@@ -600,6 +629,11 @@ class PositionManager:
         else:
             pnl = pos.market_value - pos.cost
             recovered = pos.market_value
+            # 6-19: 结算无交易费, 但入场 taker 费已付 → 扣未摊销的买入端费
+            if pos.entry_fee > 0:
+                pnl -= pos.entry_fee
+                self._total_fees += pos.entry_fee
+                pos.entry_fee = 0.0
 
         self._total_pnl += pnl
         self._trade_count += 1
