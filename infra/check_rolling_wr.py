@@ -53,7 +53,10 @@ def send_discord_alert(msg: str) -> None:
         return
     try:
         data = json.dumps({"content": msg[:1900]}).encode("utf-8")
-        req = _u.Request(url, data=data, headers={"Content-Type": "application/json"})
+        req = _u.Request(url, data=data, headers={
+            "Content-Type": "application/json",
+            "User-Agent": "Mozilla/5.0 (Quant_Poly alert)",  # Discord/Cloudflare 拦默认 urllib UA → 403
+        })
         _u.urlopen(req, timeout=10)
         log("[ALERT] Discord 推送成功")
     except Exception as e:
