@@ -150,14 +150,16 @@ class PolymarketClient:
         price_dec = max(0, len(tick_size.rstrip("0").split(".")[-1])) if "." in tick_size else 0
         p = round(price, price_dec)
 
+        # 6-20 修: int(float*1e6) 浮点截断会把 2.05 算成 2049999(6位小数)违反"taker≤4位/maker≤2位"
+        # → 用 int(round(.)) 浮点安全取整(实测 788/29000组合从 int() 出错降到 round() 0 错, 根治偶发400)
         if side_str.upper() == "BUY":
             raw_taker = round(size, 2)
             raw_maker = round(raw_taker * p, 4)
-            side_int, maker_amt, taker_amt = 0, int(raw_maker * 1_000_000), int(raw_taker * 1_000_000)
+            side_int, maker_amt, taker_amt = 0, int(round(raw_maker * 1_000_000)), int(round(raw_taker * 1_000_000))
         else:
             raw_maker = round(size, 2)
             raw_taker = round(raw_maker * p, 4)
-            side_int, maker_amt, taker_amt = 1, int(raw_maker * 1_000_000), int(raw_taker * 1_000_000)
+            side_int, maker_amt, taker_amt = 1, int(round(raw_maker * 1_000_000)), int(round(raw_taker * 1_000_000))
 
         salt = random.randint(1, 2**32)  # JSON安全整数范围，防服务端float64精度丢失
         ts = int(_t.time())  # 秒级 Unix 时间戳（合约 block.timestamp 单位）
