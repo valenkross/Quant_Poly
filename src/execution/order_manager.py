@@ -107,6 +107,7 @@ class GtcOrderState:
     signal_source: str = "microstructure"  # May26: 信号源传递到 record_fill
     model_version: str = ""  # May26 C: 模型版本 tag
     model_temperature: float = 1.0  # May26 C: 模型 T tag
+    fill_favorable_since: float = 0.0  # 6-21: dry-run 成交持续性起算时间戳(0=当前盘口不利)
 
     @property
     def age_s(self) -> float:
@@ -154,6 +155,8 @@ class OrderManager:
         self.gtc_reprice_threshold = config["execution"].get("gtc_reprice_threshold", 0.03)
         self.gtc_min_fill_pct = config["execution"].get("gtc_min_fill_pct", 0.3)
         self.gtc_cancel_grace_s = config["execution"].get("gtc_cancel_grace_s", 15)
+        # 6-21: dry-run 成交持续性(秒)。有利盘口须持续此时长才模拟成交, 修正止盈乐观(瞬时闪现的bid实盘抓不住)
+        self.dry_run_fill_persist_s = config["execution"].get("dry_run_fill_persist_s", 1.0)
         # P0 mid_drift 撤单（May06 #2161394 教训）：
         # GTC 挂单期 mid 远离挂单价 → 市场已远走 → 再被成交 = 接 informed flow 抛盘
         # 默认 0.15（15c）：信号入场价 vs mid 现在偏离超过此值即撤单
@@ -2856,6 +2859,10 @@ class OrderManager:
         Dry-run GTC 成交模拟。
         BUY DN: best_ask <= 挂单价 → 有人以更低价卖 → 成交
         SELL UP: best_bid >= 卖出价 → 有人以更高价买UP → 成交
+
+        6-21 (B): 加持续性+延迟。有利盘口须连续保持 >= dry_run_fill_persist_s 秒才成交,
+        模拟实盘撮合耗时——瞬时闪现的 bid/ask(实盘挂单成交前就消失/被informed flow撤走)
+        不予成交。修正 dry-run 止盈乐观(原逻辑任一tick盘口有利即瞬时全量落袋, 实盘抓不住)。
         """
         if self.ob_manager is None:
             return 0.0
@@ -2863,34 +2870,46 @@ class OrderManager:
         if book is None:
             return 0.0
 
+        # 判定当前盘口是否有利
         if state.entry_side == "SELL":
-            # SELL UP：bid >= sell_price 时成交
-            if not book.bids or book.best_bid is None:
-                return 0.0
-            if book.best_bid >= state.price:
-                available = sum(lvl.size for lvl in book.bids if lvl.price >= state.price)
-                can_fill = min(available, state.size_shares - state.size_filled)
-                if can_fill > 0:
-                    state.size_filled += can_fill
-                    logger.info(
-                        f"[DRY] GTC 卖UP模拟成交: {can_fill:.0f}份 @{state.price:.2f} "
-                        f"(bid={book.best_bid:.2f} >= 卖出价)"
-                    )
-                    return can_fill
+            favorable = bool(book.bids) and book.best_bid is not None and book.best_bid >= state.price
         else:
-            # BUY DN：ask <= 挂单价 → 成交
-            if not book.asks or book.best_ask is None:
-                return 0.0
-            if book.best_ask <= state.price:
-                available = sum(lvl.size for lvl in book.asks if lvl.price <= state.price)
-                can_fill = min(available, state.size_shares - state.size_filled)
-                if can_fill > 0:
-                    state.size_filled += can_fill
-                    logger.info(
-                        f"[DRY] GTC 模拟成交: {can_fill:.0f}份 @{state.price:.2f} "
-                        f"(ask={book.best_ask:.2f} <= 挂单价)"
-                    )
-                    return can_fill
+            favorable = bool(book.asks) and book.best_ask is not None and book.best_ask <= state.price
+
+        now = _time.time()
+        if not favorable:
+            state.fill_favorable_since = 0.0   # 有利条件消失 → 重置(瞬时闪现不成交)
+            return 0.0
+
+        # 有利:要求持续 >= persist_s 秒才成交(持续性 + 延迟)
+        if state.fill_favorable_since == 0.0:
+            state.fill_favorable_since = now   # 刚出现, 起算, 本 tick 不成交(延迟)
+            return 0.0
+        held = now - state.fill_favorable_since
+        if held < self.dry_run_fill_persist_s:
+            return 0.0                          # 持续不足, 继续等
+
+        # 持续达标 → 成交
+        if state.entry_side == "SELL":
+            available = sum(lvl.size for lvl in book.bids if lvl.price >= state.price)
+            can_fill = min(available, state.size_shares - state.size_filled)
+            if can_fill > 0:
+                state.size_filled += can_fill
+                logger.info(
+                    f"[DRY] GTC 卖UP模拟成交: {can_fill:.0f}份 @{state.price:.2f} "
+                    f"(bid={book.best_bid:.2f}>=卖出价, 持续{held:.1f}s)"
+                )
+                return can_fill
+        else:
+            available = sum(lvl.size for lvl in book.asks if lvl.price <= state.price)
+            can_fill = min(available, state.size_shares - state.size_filled)
+            if can_fill > 0:
+                state.size_filled += can_fill
+                logger.info(
+                    f"[DRY] GTC 模拟成交: {can_fill:.0f}份 @{state.price:.2f} "
+                    f"(ask={book.best_ask:.2f}<=挂单价, 持续{held:.1f}s)"
+                )
+                return can_fill
         return 0.0
 
     async def _cancel_gtc(self, state: GtcOrderState, reason: str) -> None:

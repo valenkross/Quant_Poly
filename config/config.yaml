@@ -199,6 +199,7 @@ execution:
   order_size_usdc: 10.0   # 单笔默认金额（USDC），Kelly 仓位优先
   taker_fee_rate: 0.07    # 6-19: Polymarket taker 费率(crypto/BTC=7%)。公式 shares×rate×p×(1-p); maker免费。pnl已扣此费(净值)
   discord_trade_alerts: true  # 6-19: 每笔完成交易推 Discord(非阻塞)。太吵可设 false
+  dry_run_fill_persist_s: 1.0  # 6-21: dry-run GTC成交持续性(秒)。有利盘口须持续此时长才模拟成交, 修正止盈乐观(瞬时bid实盘抓不住)。仅影响dry-run, 不碰实盘
 
   price_tick: 0.01        # 最小价格步长
   refresh_threshold: 0.02 # 当公允价值偏移超过此值时刷新挂单
