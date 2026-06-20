@@ -153,6 +153,7 @@ class TradingEngine:
         self.poly_client = PolymarketClient(config)
         self.poly_client.set_ob_manager(self.ob_manager)  # dry-run 订单簿深度检查
         self.pos_mgr = PositionManager(config)
+        self.pos_mgr.set_balance_provider(lambda: self._balance)  # 6-20: Discord 推送显示交易后余额(缓存, 30s刷新)
         self.order_mgr = OrderManager(config, self.poly_client, self.pos_mgr, self.ob_manager)
         self.risk_mgr = RiskManager(
             config,

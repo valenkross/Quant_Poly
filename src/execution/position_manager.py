@@ -122,6 +122,7 @@ class PositionManager:
         # 6-19: 每笔完成交易推 Discord(非阻塞)。webhook 从 .env DISCORD_WEBHOOK_URL(main已load_dotenv)。
         self.discord_trade_alerts: bool = config["execution"].get("discord_trade_alerts", False)
         self._discord_webhook: str = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+        self._balance_provider = None  # 6-20: engine 注入 lambda: self._balance(缓存,30s刷新), 推送显示交易后余额
         self._trade_count: int = 0
         self._win_count: int = 0
         self._trade_history: list[TradeRecord] = []
@@ -408,6 +409,10 @@ class PositionManager:
             return 0.0
         return shares * self.taker_fee_rate * price * (1.0 - price)
 
+    def set_balance_provider(self, fn) -> None:
+        """engine 注入余额读取回调(返回 float 或 None), 供 Discord 推送显示交易后余额。"""
+        self._balance_provider = fn
+
     def _today_stats(self) -> tuple[float, int, int]:
         """当日(UTC)统计: (净P&L, 真实出场WIN数, 真实出场总数)。
         净=当日所有 record.pnl 之和(含dust负值=真实净); 胜负只数真实出场(price>0, 排dust)。
@@ -432,9 +437,17 @@ class PositionManager:
         d_net, d_w, d_n = self._today_stats()
         wr = (d_w / d_n * 100) if d_n else 0.0
         emoji = "🟢" if pnl > 0 else "🔴"
+        bal_str = ""
+        if self._balance_provider is not None:
+            try:
+                b = self._balance_provider()
+                if b is not None:
+                    bal_str = f" | 余额 ${b:.2f}"
+            except Exception:
+                pass
         msg = (f"{emoji} {kind} {direction} {shares:.1f}@{entry:.2f}→{exitp:.2f}  "
                f"{pnl:+.2f} {outcome} | 当日 {d_net:+.2f} "
-               f"({d_w}/{d_n} {wr:.0f}%)")
+               f"({d_w}/{d_n} {wr:.0f}%){bal_str}")
         webhook = self._discord_webhook
 
         def _send():
