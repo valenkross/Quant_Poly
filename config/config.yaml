@@ -218,7 +218,7 @@ execution:
     bvr_flip_threshold: 0.20    # buy_vol_ratio 5s vs 30s 偏差门槛 → 方向翻转触发
     cooldown_s: 0.5             # 触发后冷却（秒），防止单次大行情多次触发
     fallback_interval_s: 3.0    # 无触发时最长等待（秒），防WS静默
-  dry_run: false          # 6-20 实盘上线 Step 1($5/笔, $63.17本金)。kill-switch(EV驱动+Discord告警)自动启用。回退: 改回 true 即停实盘
+  dry_run: true           # 6-20 暂停实盘: 18笔实盘 WR39%/黄金窗33% 远跑输dry-run(85%), 疑执行差距(250ms延迟/滑点), 暂停诊断。余额$58.67。诊断后再恢复
   min_order_usdc: 5.0     # Kelly 计算后的最低下单金额
   sell_cooldown_s: 15     # 卖出后冷却期（秒），防止振荡交易，冷却后允许同市场重入
 
