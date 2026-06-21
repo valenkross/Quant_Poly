@@ -191,6 +191,9 @@ class SignalAggregator:
 
         # P0 风控加固（2026-05-03，借鉴 Homerun 但用 bid 不是 mid）
         # Hard SL: bid 跌穿 entry × (1 - threshold) 立即 IOC SELL
+        # 6-21: hold-to-resolution 主开关。普通UP/DOWN仓全程hold到结算(跳过所有早退)。
+        # 依据: 信号方向~60%真实准确率(Gamma), scalp早退把方向力毁成40-50%实现胜率(见project_live_launch_jun20)
+        self.hold_to_resolution = exec_cfg.get("hold_to_resolution", False)
         hard_sl_cfg = risk_cfg.get("hard_bid_stop", {})
         self.hard_sl_enabled = hard_sl_cfg.get("enabled", True)
         self.hard_sl_threshold = hard_sl_cfg.get("threshold_pct", 0.04)
@@ -1653,6 +1656,13 @@ class SignalAggregator:
         # 不走 entropy / SPIKE / MEDIUM / HARD_SL / borderline_exit / dynamic_stop
         # 唯一退出路径：market.is_settled = True（自然到期，由 main.py 结算逻辑接管）
         if getattr(position, 'hold_to_settlement', False):
+            return self._hold_signal(market, position, vol, time_remaining)
+
+        # ====== 6-21: hold-to-resolution 主开关 ======
+        # 普通方向仓(UP/DOWN)全程 hold 到结算, 跳过所有早退(HARD_SL/SPIKE/MEDIUM/TP/ev_reversed)。
+        # 数据依据: 信号方向~60%真实准确率(Gamma 363笔), scalp早退在杀赢家(把62%毁成40-50%实现)。
+        # ARB 仓不受影响(走下面专门逻辑)。dry-run 验证中。
+        if self.hold_to_resolution and str(position.direction or "") in ("UP", "DOWN"):
             return self._hold_signal(market, position, vol, time_remaining)
 
         # ====== ARB 持仓特殊处理（May05 修复）======
