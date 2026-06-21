@@ -719,6 +719,26 @@ class TradingEngine:
             won = (outcome == "DOWN")
         else:
             won = (pos.direction == outcome)
+        # 6-21 fix: dry-run 无真实 token, 不能走链上余额仲裁(查到0余额→全判LOSS=30/30真因,
+        # hold-to-resolution 暴露)。用 Gamma outcome 推断的 won + 模拟兑现(赢=$1/股, 输=$0)计 pnl。
+        # 仅 dry-run; 实盘(下方)仍走链上权威仲裁, 零影响。
+        if self.dry_run:
+            _shares = float(getattr(pos, "shares", 0.0) or 0.0)
+            _fee = float(getattr(pos, "entry_fee", 0.0) or 0.0)
+            sim_recovered = _shares if won else 0.0
+            sim_pnl = sim_recovered - pos.cost - _fee
+            self.pos_mgr.record_settlement(
+                market_id, won,
+                actual_pnl_override=sim_pnl,
+                actual_recovered_override=sim_recovered,
+            )
+            self.order_mgr.cancel_market_orders(market_id)
+            logger.info(
+                f"[DRY结算] {pos.direction} vs outcome={outcome} won={won} "
+                f"pnl={sim_pnl:+.2f} 市场={market_id[:20]}"
+            )
+            return
+
         # ★ Bug 3 fix（May05 #2154087）：先尝试链上 token balance 仲裁
         chain_result = self._settle_via_chain_balance(market_id, outcome)
         if chain_result is not None:
