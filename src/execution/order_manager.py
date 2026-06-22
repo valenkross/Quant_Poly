@@ -348,6 +348,19 @@ class OrderManager:
             )
             return None
 
+        # 6-22 补漏: target_price 是限价, 但若实时 best_ask < 下限, BUY 会以 ask 成交(price improvement)
+        # → 漏入便宜桶(<0.45 方向准确率仅36%, Gamma实测反指)。检查实时 ask, 低于下限则跳过。
+        if self.min_entry_price > 0 and self.ob_manager is not None:
+            _bk = self.ob_manager.get_book(token_id)
+            if _bk is not None and _bk.best_ask is not None and 0 < _bk.best_ask < self.min_entry_price:
+                if existing:
+                    await self._cancel_order(market_id)
+                logger.info(
+                    f"实时ask {_bk.best_ask:.2f} < 下限 {self.min_entry_price:.2f}，"
+                    f"便宜桶规避(防price-improvement漏入)，跳过 市场={market_id[:20]}"
+                )
+                return None
+
         existing_pos = self.pos_mgr.get_position(market_id)
         if existing_pos and existing_pos.direction != signal.direction:
             logger.info(
