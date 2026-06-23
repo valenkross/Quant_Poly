@@ -2472,6 +2472,12 @@ class OrderManager:
         price = round((ask_price + self.price_tick) / self.price_tick) * self.price_tick
         price = max(0.01, min(price, self.max_entry_price))
 
+        # 6-23 根治便宜桶: 此路径(hold主入场)原只卡max不卡min, 致<0.45漏入(实测21单29%WR拖累)。
+        # gtc_price=ask+tick≈成交价, 故卡此处=卡成交价。<0.45 方向准确率仅29%(Gamma)→跳过。
+        if self.min_entry_price > 0 and price < self.min_entry_price:
+            logger.info(f"GTC 价格 {price:.2f} < 下限 {self.min_entry_price:.2f}(便宜桶规避)，跳过")
+            return None
+
         # 挂单价必须 < fair_value（否则无 edge）
         if price >= fair_value:
             logger.debug(f"GTC 价格 {price:.2f} >= FV {fair_value:.3f}，跳过")
@@ -2517,6 +2523,9 @@ class OrderManager:
         if price_override is not None:
             gtc_price = round(price_override / self.price_tick) * self.price_tick
             gtc_price = max(0.01, min(gtc_price, self.max_entry_price))
+            # 6-23 便宜桶规避(override路径同样卡min)
+            if self.min_entry_price > 0 and gtc_price < self.min_entry_price:
+                gtc_price = None
         else:
             gtc_price = self._calc_gtc_price(signal, token_id)
         if gtc_price is None:
