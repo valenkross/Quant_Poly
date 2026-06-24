@@ -719,10 +719,14 @@ class TradingEngine:
             won = (outcome == "DOWN")
         else:
             won = (pos.direction == outcome)
-        # 6-21 fix: dry-run 无真实 token, 不能走链上余额仲裁(查到0余额→全判LOSS=30/30真因,
-        # hold-to-resolution 暴露)。用 Gamma outcome 推断的 won + 模拟兑现(赢=$1/股, 输=$0)计 pnl。
-        # 仅 dry-run; 实盘(下方)仍走链上权威仲裁, 零影响。
-        if self.dry_run:
+        # 6-21/6-24 fix: 方向仓(UP/DOWN)与 dry-run 一律按 outcome 结算, 不走链上 token 余额仲裁。
+        #   - dry-run: 无真实 token, 链上查 0 → 误判全 LOSS(30/30 真因)。
+        #   - 实盘方向仓(6-24 发现): Polymarket 结算时自动把赢单 token 兑现成 USDC →
+        #     结算检查时 token 余额=0 → 链上仲裁把"赢了已兑现"误判成"亏"(SETTLE_CHAIN_DIVERGE,
+        #     把 2 赢单记成亏)。token 余额无法区分"亏"vs"赢了已兑现", 对方向仓不可靠。
+        #   outcome(Gamma/Chainlink)才是赢亏权威。赢=兑现 shares×$1(已自动到 USDC), 输=$0。
+        #   链上仲裁仅保留给 ARB 合成持仓(其 market_value 公式不准, 需 token 仲裁)。
+        if self.dry_run or pos.direction in ("UP", "DOWN"):
             _shares = float(getattr(pos, "shares", 0.0) or 0.0)
             _fee = float(getattr(pos, "entry_fee", 0.0) or 0.0)
             sim_recovered = _shares if won else 0.0
@@ -733,13 +737,16 @@ class TradingEngine:
                 actual_recovered_override=sim_recovered,
             )
             self.order_mgr.cancel_market_orders(market_id)
+            if not won:
+                self.risk_mgr.record_loss()        # 6-24补: 连亏缩量/日亏计数(原directional分支漏)
+            self.model_registry.record_outcome(market_id, outcome)  # 6-24补: 模型outcome反馈(原漏)
             logger.info(
-                f"[DRY结算] {pos.direction} vs outcome={outcome} won={won} "
-                f"pnl={sim_pnl:+.2f} 市场={market_id[:20]}"
+                f"[结算-outcome] {pos.direction} vs outcome={outcome} won={won} "
+                f"pnl={sim_pnl:+.2f} ({'dry' if self.dry_run else 'live'}) 市场={market_id[:20]}"
             )
             return
 
-        # ★ Bug 3 fix（May05 #2154087）：先尝试链上 token balance 仲裁
+        # ★ Bug 3 fix（May05 #2154087）：ARB 合成持仓走链上 token balance 仲裁
         chain_result = self._settle_via_chain_balance(market_id, outcome)
         if chain_result is not None:
             chain_won, chain_pnl, chain_recovered = chain_result
@@ -870,19 +877,33 @@ class TradingEngine:
         else:
             won = (pos.direction == winning_direction)
 
-        # ★ Bug 3 fix（May05 #2154087）：先尝试链上 token balance 仲裁
-        chain_result = self._settle_via_chain_balance(market_id, winning_direction)
-        if chain_result is not None:
-            chain_won, chain_pnl, chain_recovered = chain_result
+        # 6-24 fix: 方向仓(UP/DOWN)与dry-run按 outcome 结算, 不走链上 token 仲裁。
+        # (赢单结算时已被Polymarket自动兑现成USDC→token余额0→链上仲裁误判"亏", SETTLE_CHAIN_DIVERGE把赢记成亏)
+        # outcome(winning_direction)才是权威。链上仲裁仅留给ARB合成持仓。
+        if self.dry_run or pos.direction in ("UP", "DOWN"):
+            _shares = float(getattr(pos, "shares", 0.0) or 0.0)
+            _fee = float(getattr(pos, "entry_fee", 0.0) or 0.0)
+            recovered = _shares if won else 0.0
+            pnl = recovered - pos.cost - _fee
             self.pos_mgr.record_settlement(
-                market_id,
-                chain_won,
-                actual_pnl_override=chain_pnl,
-                actual_recovered_override=chain_recovered,
+                market_id, won,
+                actual_pnl_override=pnl,
+                actual_recovered_override=recovered,
             )
-            won = chain_won  # 用链上结果覆盖 won，下方 record_loss / log 一致
         else:
-            self.pos_mgr.record_settlement(market_id, won)
+            # ARB 合成持仓: 链上 token balance 仲裁（Bug 3 fix, May05 #2154087）
+            chain_result = self._settle_via_chain_balance(market_id, winning_direction)
+            if chain_result is not None:
+                chain_won, chain_pnl, chain_recovered = chain_result
+                self.pos_mgr.record_settlement(
+                    market_id,
+                    chain_won,
+                    actual_pnl_override=chain_pnl,
+                    actual_recovered_override=chain_recovered,
+                )
+                won = chain_won
+            else:
+                self.pos_mgr.record_settlement(market_id, won)
         # 结算后清理该市场的挂单，防止风控仍计数
         await self.order_mgr.cancel_market_orders(market_id)
         # 结算亏损也计入日内亏损限制
