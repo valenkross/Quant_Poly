@@ -294,7 +294,7 @@ risk:
   sharpe_pause:
     enabled: true
     recent_hours: 24.0          # SR 计算窗口（小时）
-    pause_threshold: 0.3        # 阈值：低于此值暂停新入场（保守 0.3 起步，0.5 后续紧）
+    pause_threshold: -1.5       # 6-24 验证期临时降(原0.3): 当前SR-0.71被0.3卡死中断验证。降到-1.5放行(留-1.5灾难刹车)凑够40-50笔样本。验证完恢复0.3
     min_trades: 30              # May10: 10→30，13 笔 SR=0.05 触发死锁，提高样本要求防小样本误暂停
     cache_ttl_s: 30.0           # SR 缓存有效期（秒）
 
