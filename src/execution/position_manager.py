@@ -415,15 +415,19 @@ class PositionManager:
 
     def _today_stats(self) -> tuple[float, int, int]:
         """当日(UTC)统计: (净P&L, 真实出场WIN数, 真实出场总数)。
-        净=当日所有 record.pnl 之和(含dust负值=真实净); 胜负只数真实出场(price>0, 排dust)。
-        history 按时间序 → 倒序遇非今日即停, 只遍历今日。"""
+        净=当日所有 record.pnl 之和。胜负计数:
+          - SETTLE(hold到结算): 赢结算价1.0/输0.0, 不能套price>0(否则漏掉输单→WR虚100%)。
+          - SELL(主动出场): price>0 排dust行(dust SELL price=0恒LOSS)。
+        history 倒序遇非今日即停。(6-24修: 原SETTLE也套price>0→输单结算价0被排除→WR永远100%)"""
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         net = 0.0; w = 0; n = 0
         for r in reversed(self._trade_history):
             if not r.timestamp.startswith(today):
                 break
             net += r.pnl
-            if r.action in ("SELL", "SETTLE") and r.price > 0 and r.outcome in ("WIN", "LOSS"):
+            if r.outcome in ("WIN", "LOSS") and (
+                r.action == "SETTLE" or (r.action == "SELL" and r.price > 0)
+            ):
                 n += 1
                 if r.outcome == "WIN":
                     w += 1
