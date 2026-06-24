@@ -131,11 +131,17 @@ def compute_rolling_wr(trades: list[dict], n: int = ROLLING_N) -> tuple[int, int
     (price=0.0000、恒 LOSS)。旧逻辑把 dust 行也计入 → 真实 ~70% WR 被压成 ~30%,
     误触发 WR<65% kill(6-14 15:00 杀掉交易+级联 tmux server 死)。排除 price=0 的
     dust 行, WR 反映真实方向胜率。EV(compute_rolling_ev)仍含 dust(其阈值看 total 符号, 不受影响)。
+
+    6-24 修: hold-to-resolution 走 SETTLE 行, 输单结算价=0.0(赢=1.0)。旧 price>0 过滤会把
+    SETTLE 输单当 dust 排除 → WR 虚高(只数赢单)。SETTLE 按 outcome 计(不套price), SELL 仍排 dust。
+    注: kill 是 EV 驱动(compute_rolling_ev), 此处仅影响 WR 显示 + MIN_DECIDED 门。
     """
     def _is_real_exit(t) -> bool:
         if t.get("outcome") not in ("WIN", "LOSS"):
             return False
-        try:
+        if t.get("action") == "SETTLE":   # hold结算: 输单price=0不能当dust排除
+            return True
+        try:                              # SELL主动出场: 排dust(price=0)
             return float(t.get("price") or 0) > 0
         except (ValueError, TypeError):
             return False
