@@ -198,7 +198,7 @@ strategy:
 execution:
   order_size_usdc: 20.0   # 6-22: $10→$20 配合 hold size 验证(深度充足$700+/档)。Kelly 仓位优先
   taker_fee_rate: 0.07    # 6-19: Polymarket taker 费率(crypto/BTC=7%)。公式 shares×rate×p×(1-p); maker免费。pnl已扣此费(净值)
-  discord_trade_alerts: true   # 6-24 实盘验证重开(数据已干净, 推送已验证): 逐笔推真实交易+当日+余额
+  discord_trade_alerts: true   # 6-24 恢复实盘验证重开
   dry_run_fill_persist_s: 2.0  # 6-21校准: dry-run GTC成交持续性(秒)。1.0→WR50%, 调2.0框定真实WR区间(目标对齐实盘39%)。仅影响dry-run, 不碰实盘
 
   price_tick: 0.01        # 最小价格步长
@@ -220,7 +220,7 @@ execution:
     bvr_flip_threshold: 0.20    # buy_vol_ratio 5s vs 30s 偏差门槛 → 方向翻转触发
     cooldown_s: 0.5             # 触发后冷却（秒），防止单次大行情多次触发
     fallback_interval_s: 3.0    # 无触发时最长等待（秒），防WS静默
-  dry_run: false          # 6-24 小额实盘验证 hold-to-resolution: 大样本~63%(剔便宜桶, 回测+OOS一致), 便宜桶0漏入, 深度对~$3.75/单够, Discord验证。验证实盘≈dry-run。Kelly自限~$3.75/单, kill EV驱动, min_balance$10兜底。回退: 改回true即停
+  dry_run: false          # 6-24 结算bug修复后恢复实盘验证(commit b86dedd: 方向仓按outcome结算不走链上token仲裁)。max_pos$5, 紧盯前几笔对照Polymarket网页确认记账正确
   min_order_usdc: 5.0     # Kelly 计算后的最低下单金额
   sell_cooldown_s: 15     # 卖出后冷却期（秒），防止振荡交易，冷却后允许同市场重入
 
