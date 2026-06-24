@@ -275,7 +275,7 @@ execution:
   closing_loss_pct: 0.25            # 临近结算止损：T<90s + BTC确认方向 + 亏损>25% → 强制FAK（忽略spread）
 
 risk:
-  max_position_usdc: 20.0  # 6-22: $5→$20 hold size验证(深度充足, dry-run观察方差)。连亏缩量×0.7=$14/×0.5=$10仍>5股最小。注: $20/$58本金=34%偏激进, 实盘前需Kelly/加本金权衡
+  max_position_usdc: 5.0   # 6-24 实盘验证: $20→$5 限Kelly上限。目的=测真实WR非赚钱, 小size撑~30-50笔到地板才有样本(大size 5-6笔烧光测不出)。确认WR~60%+再放大
   max_total_usdc: 200.0    # 跨所有市场最大总敞口（USDC）
   kelly_fraction: 0.15     # Kelly 系数（1/6.7 Kelly — 更保守，配合高频小额策略）
   stop_loss_pct: 0.20      # 止损阈值（持仓亏损 20% 时平仓）
