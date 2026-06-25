@@ -91,6 +91,12 @@ class RiskManager:
         self.sr_cache_ttl_s = float(sr_cfg.get("cache_ttl_s", 30.0))
         self._sr_cache: tuple = (0.0, None)  # (cached_at, stats_dict)
 
+        # 6-25 时段闸门: 16-20h UTC = -EV死区(dry-run 53% + live 55% 双印证)。
+        # 仅实盘跳过新入场护真钱; dry-run 全天跑继续 OOS 验证时段模式。
+        tod_cfg = risk_cfg.get("time_of_day_gate", {})
+        self.tod_gate_enabled = bool(tod_cfg.get("enabled", False))
+        self.tod_skip_hours = set(int(h) for h in tod_cfg.get("skip_hours_utc", []))
+
         # Hold-to-Settle 实验计数器（May16 方案 A）
         import os as _os
         import json as _json
@@ -307,6 +313,16 @@ class RiskManager:
                         f"(n={sr_stats['n_recent']}, μ={sr_stats['mean_r_recent']:.4f}, "
                         f"σ={sr_stats['std_r_recent']:.4f})"
                     )
+
+        # 6-25 时段闸门: 16-20h UTC -EV死区, 仅实盘跳过新入场(dry-run 全天跑收数据)。
+        # 只拦新入场, 不影响 check_stop_loss/结算。
+        if self.tod_gate_enabled and not self._dry_run and self.tod_skip_hours:
+            cur_hour = datetime.now(timezone.utc).hour
+            if cur_hour in self.tod_skip_hours:
+                return False, 0.0, (
+                    f"时段闸门: {cur_hour:02d}h UTC 属-EV死区 {sorted(self.tod_skip_hours)} "
+                    f"(仅实盘跳过新入场, dry-run全天)"
+                )
 
         # Layer 3: USDC 余额硬限制 — 最后防线
         if self._get_balance is not None:
