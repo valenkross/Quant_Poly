@@ -95,7 +95,14 @@ class RiskManager:
         # 仅实盘跳过新入场护真钱; dry-run 全天跑继续 OOS 验证时段模式。
         tod_cfg = risk_cfg.get("time_of_day_gate", {})
         self.tod_gate_enabled = bool(tod_cfg.get("enabled", False))
-        self.tod_skip_hours = set(int(h) for h in tod_cfg.get("skip_hours_utc", []))
+        self.tod_skip_hours: set = set()
+        for _h in tod_cfg.get("skip_hours_utc", []):
+            try:
+                self.tod_skip_hours.add(int(_h))
+            except (ValueError, TypeError):
+                logger.warning(f"time_of_day_gate.skip_hours_utc 含非法值 {_h!r}, 已忽略")
+        if self.tod_gate_enabled and not self.tod_skip_hours:
+            logger.warning("time_of_day_gate.enabled=true 但 skip_hours_utc 为空, 闸门不生效")
 
         # Hold-to-Settle 实验计数器（May16 方案 A）
         import os as _os
