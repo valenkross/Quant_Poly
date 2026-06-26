@@ -280,7 +280,8 @@ risk:
   max_total_usdc: 200.0    # 跨所有市场最大总敞口（USDC）
   kelly_fraction: 0.15     # Kelly 系数（1/6.7 Kelly — 更保守，配合高频小额策略）
   stop_loss_pct: 0.20      # 止损阈值（持仓亏损 20% 时平仓）
-  max_markets: 1           # 同时参与最大市场数（仅交易当前时间窗口的 1 个 slug）
+  max_markets: 2           # 6-26 1→2: live真实结算清算比dry模拟慢(槽位占用久)→覆盖率仅45% vs dry84%。
+                           # 改2=允许旧仓清算时就进下一窗口, 提覆盖。代价: 结算重叠期2x敞口(2×$5=$10, balance~$66内)
   vpin_kill_threshold: 0.95  # S8: VPIN 杀生开关阈值（放宽：低值太敏感，5min 市场 VPIN 天然偏高）
   max_daily_losses: 999      # Jun03 dry_run 期临时关 (原 8 太严, 6-02 06:28 / 6-03 02:56 早早 kill, 截断每天 17-21h 数据)
   # ⚠️ 切实盘前务必恢复到 8 !!!  ⚠️
