@@ -436,10 +436,19 @@ class PositionManager:
         return net, w, n
 
     def _push_trade_discord(self, direction: str, entry: float, exitp: float,
-                            shares: float, pnl: float, outcome: str, kind: str = "SELL") -> None:
+                            shares: float, pnl: float, outcome: str, kind: str = "SELL",
+                            slug: str = "") -> None:
         """每笔完成交易推 Discord(非阻塞 fire-and-forget; 失败静默, 绝不拖慢/阻断交易)。"""
         if not self.discord_trade_alerts or not self._discord_webhook:
             return
+        # 交易窗口ID: slug=btc-updown-5m-<unix窗口起点> → 解析为UTC窗口时间(便于后续对照Gamma/网页)
+        win = ""
+        if slug:
+            try:
+                _ts = int(slug.rsplit("-", 1)[-1])
+                win = f" 🕐{datetime.fromtimestamp(_ts, timezone.utc).strftime('%m-%d %H:%M')}"
+            except Exception:
+                win = f" 🕐{slug[-12:]}"
         d_net, d_w, d_n = self._today_stats()
         wr = (d_w / d_n * 100) if d_n else 0.0
         emoji = "🟢" if pnl > 0 else "🔴"
@@ -453,7 +462,7 @@ class PositionManager:
                 pass
         _pfx = f"{self._discord_label} " if self._discord_label else ""
         msg = (f"{_pfx}{emoji} {kind} {direction} {shares:.1f}@{entry:.2f}→{exitp:.2f}  "
-               f"{pnl:+.2f} {outcome} | 当日 {d_net:+.2f} "
+               f"{pnl:+.2f} {outcome}{win} | 当日 {d_net:+.2f} "
                f"({d_w}/{d_n} {wr:.0f}%){bal_str}")
         webhook = self._discord_webhook
 
@@ -623,7 +632,7 @@ class PositionManager:
         # 6-19: 真实出场推 Discord(跳过 dust price=0; 非阻塞)
         if sell_price > 0:
             self._push_trade_discord(pos.direction, pos.avg_price, sell_price,
-                                     actual_shares, pnl, outcome, kind="SELL")
+                                     actual_shares, pnl, outcome, kind="SELL", slug=pos.slug)
 
         if is_partial:
             # 部分退出：减少持仓份额，保留仓位等待结算
@@ -735,7 +744,7 @@ class PositionManager:
         self._append_log(record)
         # 6-19: 结算也推 Discord(非阻塞)
         self._push_trade_discord(pos.direction, pos.avg_price, settlement_price,
-                                 pos.shares, pnl, outcome, kind="SETTLE")
+                                 pos.shares, pnl, outcome, kind="SETTLE", slug=pos.slug)
         logger.info(
             f"结算: {outcome} 市场={market_id[:20]} "
             f"P&L={pnl:+.2f} USDC 累计={self._total_pnl:+.2f}"
