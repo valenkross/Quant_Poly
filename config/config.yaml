@@ -199,6 +199,7 @@ execution:
   order_size_usdc: 20.0   # 6-22: $10→$20 配合 hold size 验证(深度充足$700+/档)。Kelly 仓位优先
   taker_fee_rate: 0.07    # 6-19: Polymarket taker 费率(crypto/BTC=7%)。公式 shares×rate×p×(1-p); maker免费。pnl已扣此费(净值)
   discord_trade_alerts: true   # 6-24 恢复实盘验证重开
+  discord_label: "💰实盘"       # Discord推送前缀, 区分实盘/dry-run; dry-run实例config里改成 "🧪DRY-RUN"
   dry_run_fill_persist_s: 2.0  # 6-21校准: dry-run GTC成交持续性(秒)。1.0→WR50%, 调2.0框定真实WR区间(目标对齐实盘39%)。仅影响dry-run, 不碰实盘
 
   price_tick: 0.01        # 最小价格步长

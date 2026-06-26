@@ -122,6 +122,8 @@ class PositionManager:
         # 6-19: 每笔完成交易推 Discord(非阻塞)。webhook 从 .env DISCORD_WEBHOOK_URL(main已load_dotenv)。
         self.discord_trade_alerts: bool = config["execution"].get("discord_trade_alerts", False)
         self._discord_webhook: str = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+        # 实例标识(区分实盘/dry-run的Discord推送), config驱动; 空=不加前缀
+        self._discord_label: str = str(config["execution"].get("discord_label", "")).strip()
         self._balance_provider = None  # 6-20: engine 注入 lambda: self._balance(缓存,30s刷新), 推送显示交易后余额
         self._trade_count: int = 0
         self._win_count: int = 0
@@ -449,7 +451,8 @@ class PositionManager:
                     bal_str = f" | 余额 ${b:.2f}"
             except Exception:
                 pass
-        msg = (f"{emoji} {kind} {direction} {shares:.1f}@{entry:.2f}→{exitp:.2f}  "
+        _pfx = f"{self._discord_label} " if self._discord_label else ""
+        msg = (f"{_pfx}{emoji} {kind} {direction} {shares:.1f}@{entry:.2f}→{exitp:.2f}  "
                f"{pnl:+.2f} {outcome} | 当日 {d_net:+.2f} "
                f"({d_w}/{d_n} {wr:.0f}%){bal_str}")
         webhook = self._discord_webhook
