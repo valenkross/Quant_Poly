@@ -138,6 +138,8 @@ class OrderManager:
         # Hold-to-Settle 实验额度/计数器（May16 方案 A，通过 set_risk_manager 注入也可）
         self.risk_mgr = risk_manager
         self.order_size_usdc = config["execution"]["order_size_usdc"]
+        # 固定股数实验(6-28): >0 时每单固定此股数, 绕过Kelly/高价缩仓/HTS sizing。0=用Kelly(默认)。凯利代码完整保留未删。
+        self.fixed_order_shares = int(config["execution"].get("fixed_order_shares", 0))
         self.price_tick = config["execution"]["price_tick"]
         self.refresh_threshold = config["execution"]["refresh_threshold"]
         # 入场价格上限 — 只在 token ≤ 此价格时入场（确保赔率平衡）
@@ -394,24 +396,31 @@ class OrderManager:
             else:
                 return existing
 
-        kelly_usdc = getattr(signal, 'kelly_size_usdc', 0.0)
-        if kelly_usdc > 0:
-            size_usdc = min(kelly_usdc, allowed_size_usdc)
+        _fixed = self.fixed_order_shares > 0
+        _fixed_eff = 0
+        if _fixed:
+            # 固定股数实验(6-28): 绕过Kelly, 每单固定股数(仍受风控 allowed_size_usdc 上限约束)。凯利逻辑保留在else, fixed_order_shares=0 时恢复。
+            _fixed_eff = min(self.fixed_order_shares, int(allowed_size_usdc / target_price)) if target_price > 0 else 0
+            size_usdc = _fixed_eff * target_price
         else:
-            size_usdc = min(self.order_size_usdc, allowed_size_usdc)
+            kelly_usdc = getattr(signal, 'kelly_size_usdc', 0.0)
+            if kelly_usdc > 0:
+                size_usdc = min(kelly_usdc, allowed_size_usdc)
+            else:
+                size_usdc = min(self.order_size_usdc, allowed_size_usdc)
 
         # Hold-to-Settle 实验（May16 方案 A）：覆盖仓位、检查额度、否则取消 HTS 标记
         # May26 修：LFE (signal_source=lstm_fallback) 走独立路径, 不受 HTS 实验 quota 限制
         _hts_signal = bool(getattr(signal, 'hold_to_settlement', False))
         _is_lfe = (getattr(signal, 'signal_source', '') == 'lstm_fallback')
         _hts_active = False
-        if _hts_signal and _is_lfe:
+        if not _fixed and _hts_signal and _is_lfe:
             # LFE 路径: 保持 hold_to_settlement 标记, 不消耗 HTS 实验额度
             _hts_active = True
             logger.info(
                 f"[LFE_HTS] LSTM fallback 强制 hold 入场 市场={market_id[:20]} size=${size_usdc:.2f}"
             )
-        elif _hts_signal:
+        elif not _fixed and _hts_signal:
             _quota = self.risk_mgr.hts_quota_remaining() if hasattr(self, 'risk_mgr') and self.risk_mgr else 0
             if _quota <= 0:
                 logger.info(
@@ -429,7 +438,7 @@ class OrderManager:
 
         # 高价缩仓：入场价 > threshold 时赔率不对称，按乘数缩减仓位
         # （HTS 实验信号刻意要 ask≥0.55 — 不缩，保留全额测试 EV）
-        if not _hts_active:
+        if not _hts_active and not _fixed:
             hp_mult = self._high_price_size_mult(target_price)
             if hp_mult < 1.0:
                 size_usdc *= hp_mult
@@ -449,7 +458,7 @@ class OrderManager:
                 logger.debug(f"风控限制，允许金额 {allowed_size_usdc:.2f} < {MIN_ORDER_USDC} USDC，跳过下单")
             return None
 
-        shares = int(size_usdc / target_price)
+        shares = _fixed_eff if _fixed else int(size_usdc / target_price)
         if shares < MIN_SHARES:
             if _hts_active:
                 logger.warning(
@@ -485,7 +494,7 @@ class OrderManager:
                         f"实时ask {current_ask:.2f} + 1c > 上限 {self.max_entry_price:.2f}，跳过"
                     )
                     return None
-                shares = int(size_usdc / actual_buy_price)
+                shares = _fixed_eff if _fixed else int(size_usdc / actual_buy_price)
                 if shares < MIN_SHARES:
                     logger.debug(f"实时价重算份额 {shares} < {MIN_SHARES}，跳过")
                     return None
@@ -573,7 +582,7 @@ class OrderManager:
                     if 0 < real_ask <= self.max_entry_price:
                         retry_price = min(real_ask + 0.01, self.max_entry_price)
                         retry_price = round(retry_price / self.price_tick) * self.price_tick
-                        retry_shares = int(size_usdc / retry_price)
+                        retry_shares = _fixed_eff if _fixed else int(size_usdc / retry_price)
                         if retry_shares >= MIN_SHARES:
                             logger.info(
                                 f"FAK空书REST重试: 真实ask={real_ask:.3f} → 重试@{retry_price:.2f} "
@@ -659,7 +668,7 @@ class OrderManager:
             retry_price = round(retry_price / self.price_tick) * self.price_tick
             if retry_price > signal_ask and retry_price >= 0.01:
                 token_id = market.token_id_up if signal.direction == "UP" else market.token_id_down
-                retry_shares = int(size_usdc / retry_price)
+                retry_shares = _fixed_eff if _fixed else int(size_usdc / retry_price)
                 if retry_shares >= MIN_SHARES:
                     logger.info(
                         f"FAK空书→放宽重试: {signal.direction} 信号ask={signal_ask:.2f} "
@@ -2531,6 +2540,8 @@ class OrderManager:
         if gtc_price is None:
             # SELL UP 备选：DOWN 信号 + DN ask 超过公平价 → 尝试卖 UP token（等价做空）
             if signal.direction == "DOWN" and price_override is None:
+                if self.fixed_order_shares > 0:
+                    return None  # 固定股数实验: 不走SELL UP备选(其sizing=Kelly, 与固定股数不一致)
                 kelly_usdc = getattr(signal, 'kelly_size_usdc', 0.0)
                 _size_usdc = min(kelly_usdc if kelly_usdc > 0 else self.order_size_usdc, allowed_size_usdc)
                 return await self._try_sell_up_entry(signal, market, _size_usdc)
@@ -2555,19 +2566,26 @@ class OrderManager:
                     return None
 
         # USDC → shares
-        kelly_usdc = getattr(signal, 'kelly_size_usdc', 0.0)
-        size_usdc = min(kelly_usdc if kelly_usdc > 0 else self.order_size_usdc, allowed_size_usdc)
-        # 高价缩仓：GTC 挂单价 > threshold 时赔率不对称，按乘数缩减仓位
-        hp_mult = self._high_price_size_mult(gtc_price)
-        if hp_mult < 1.0:
-            size_usdc *= hp_mult
-            logger.info(
-                f"高价缩仓(GTC): 挂单价{gtc_price:.2f} > {self.high_price_size_threshold:.2f} "
-                f"→ 仓位×{hp_mult:.0%} ({size_usdc:.2f} USDC) 市场={market_id[:20]}"
-            )
-        if size_usdc < MIN_ORDER_USDC:
-            return None
-        shares = int(size_usdc / gtc_price)
+        if self.fixed_order_shares > 0:
+            # 固定股数实验(6-28): 绕过Kelly+高价缩仓, 每单固定股数(仍受风控 allowed_size_usdc 上限)。凯利逻辑保留在else, fixed_order_shares=0 时恢复。
+            shares = min(self.fixed_order_shares, int(allowed_size_usdc / gtc_price)) if gtc_price > 0 else 0
+            size_usdc = shares * gtc_price
+            if size_usdc < MIN_ORDER_USDC:
+                return None
+        else:
+            kelly_usdc = getattr(signal, 'kelly_size_usdc', 0.0)
+            size_usdc = min(kelly_usdc if kelly_usdc > 0 else self.order_size_usdc, allowed_size_usdc)
+            # 高价缩仓：GTC 挂单价 > threshold 时赔率不对称，按乘数缩减仓位
+            hp_mult = self._high_price_size_mult(gtc_price)
+            if hp_mult < 1.0:
+                size_usdc *= hp_mult
+                logger.info(
+                    f"高价缩仓(GTC): 挂单价{gtc_price:.2f} > {self.high_price_size_threshold:.2f} "
+                    f"→ 仓位×{hp_mult:.0%} ({size_usdc:.2f} USDC) 市场={market_id[:20]}"
+                )
+            if size_usdc < MIN_ORDER_USDC:
+                return None
+            shares = int(size_usdc / gtc_price)
         if shares < MIN_SHARES:
             return None
 
