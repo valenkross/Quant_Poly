@@ -140,6 +140,8 @@ class OrderManager:
         self.order_size_usdc = config["execution"]["order_size_usdc"]
         # 固定股数实验(6-28): >0 时每单固定此股数, 绕过Kelly/高价缩仓/HTS sizing。0=用Kelly(默认)。凯利代码完整保留未删。
         self.fixed_order_shares = int(config["execution"].get("fixed_order_shares", 0))
+        # 固定金额实验(6-29): >0 时每单≈此USD(绕过Kelly), 股数=int(usd/价)但不低于Polymarket 5股最低。优先级低于fixed_order_shares。
+        self.fixed_order_usdc = float(config["execution"].get("fixed_order_usdc", 0.0))
         self.price_tick = config["execution"]["price_tick"]
         self.refresh_threshold = config["execution"]["refresh_threshold"]
         # 入场价格上限 — 只在 token ≤ 此价格时入场（确保赔率平衡）
@@ -396,11 +398,13 @@ class OrderManager:
             else:
                 return existing
 
-        _fixed = self.fixed_order_shares > 0
+        # 固定sizing目标股数: fixed_order_shares优先, 否则 fixed_order_usdc/价(≥Polymarket 5股最低); 0=用Kelly
+        _fixed_tgt = self.fixed_order_shares if self.fixed_order_shares > 0 else (max(5, int(self.fixed_order_usdc / target_price)) if self.fixed_order_usdc > 0 and target_price > 0 else 0)
+        _fixed = _fixed_tgt > 0
         _fixed_eff = 0
         if _fixed:
-            # 固定股数实验(6-28): 绕过Kelly, 每单固定股数(仍受风控 allowed_size_usdc 上限约束)。凯利逻辑保留在else, fixed_order_shares=0 时恢复。
-            _fixed_eff = min(self.fixed_order_shares, int(allowed_size_usdc / target_price)) if target_price > 0 else 0
+            # 固定sizing(6-28股数/6-29金额): 绕过Kelly, 固定股数(仍受风控 allowed_size_usdc 上限)。凯利逻辑保留在else, 两开关都0时恢复。
+            _fixed_eff = min(_fixed_tgt, int(allowed_size_usdc / target_price)) if target_price > 0 else 0
             size_usdc = _fixed_eff * target_price
         else:
             kelly_usdc = getattr(signal, 'kelly_size_usdc', 0.0)
@@ -2540,8 +2544,8 @@ class OrderManager:
         if gtc_price is None:
             # SELL UP 备选：DOWN 信号 + DN ask 超过公平价 → 尝试卖 UP token（等价做空）
             if signal.direction == "DOWN" and price_override is None:
-                if self.fixed_order_shares > 0:
-                    return None  # 固定股数实验: 不走SELL UP备选(其sizing=Kelly, 与固定股数不一致)
+                if self.fixed_order_shares > 0 or self.fixed_order_usdc > 0:
+                    return None  # 固定sizing实验: 不走SELL UP备选(其sizing=Kelly, 与固定不一致)
                 kelly_usdc = getattr(signal, 'kelly_size_usdc', 0.0)
                 _size_usdc = min(kelly_usdc if kelly_usdc > 0 else self.order_size_usdc, allowed_size_usdc)
                 return await self._try_sell_up_entry(signal, market, _size_usdc)
@@ -2566,9 +2570,10 @@ class OrderManager:
                     return None
 
         # USDC → shares
-        if self.fixed_order_shares > 0:
-            # 固定股数实验(6-28): 绕过Kelly+高价缩仓, 每单固定股数(仍受风控 allowed_size_usdc 上限)。凯利逻辑保留在else, fixed_order_shares=0 时恢复。
-            shares = min(self.fixed_order_shares, int(allowed_size_usdc / gtc_price)) if gtc_price > 0 else 0
+        _fixed_tgt = self.fixed_order_shares if self.fixed_order_shares > 0 else (max(5, int(self.fixed_order_usdc / gtc_price)) if self.fixed_order_usdc > 0 and gtc_price > 0 else 0)
+        if _fixed_tgt > 0:
+            # 固定sizing(6-28股数/6-29金额): 绕过Kelly+高价缩仓, 固定股数(仍受风控 allowed_size_usdc 上限)。凯利逻辑保留在else, 两开关都0时恢复。
+            shares = min(_fixed_tgt, int(allowed_size_usdc / gtc_price)) if gtc_price > 0 else 0
             size_usdc = shares * gtc_price
             if size_usdc < MIN_ORDER_USDC:
                 return None
