@@ -304,8 +304,8 @@ risk:
   # 6-25 时段闸门: 16-20h UTC = -EV死区(385笔dry-run 53% + live 22笔 55% 双印证, 美东午盘震荡regime微结构动量失效)。
   # 仅实盘(dry_run=false)跳过新入场护真钱; dry-run全天跑继续OOS验证时段模式是否持续。其它时段00-16h强/20-24h勉强平 都保留。
   time_of_day_gate:
-    enabled: true
-    skip_hours_utc: [16, 17, 18, 19]   # 16:00-19:59 UTC 跳过新入场(20h整恢复)
+    enabled: false   # 6-29 取消: OOS检验证明时段模式过拟合不泛化(早入场/时段过滤 IS赚OOS翻负), 16-20h弱是变量非结构。闸门无价值, 关闭=全天交易
+    skip_hours_utc: [16, 17, 18, 19]   # 16:00-19:59 UTC (enabled=false 时不生效)
 
   # ====== P0 风控加固（2026-05-03，借鉴 Homerun 但用 bid 不是 mid）======
   # 复盘：130 笔实盘平均 LOSS=-41.8%，最大 LOSS=-97.1%，数学期望负
