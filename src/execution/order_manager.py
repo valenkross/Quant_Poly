@@ -583,7 +583,8 @@ class OrderManager:
                         (float(getattr(a, "price", 0) or 0) for a in rest_asks if getattr(a, "price", 0)),
                         default=0.0,
                     )
-                    if 0 < real_ask <= self.max_entry_price:
+                    if 0 < real_ask <= self.max_entry_price and real_ask >= self.min_entry_price:
+                        # 6-30 修便宜桶漏入: FAK空书REST重试原只卡max不卡min, real_ask<0.45仍成交(实测0.40漏入)。
                         retry_price = min(real_ask + 0.01, self.max_entry_price)
                         retry_price = round(retry_price / self.price_tick) * self.price_tick
                         retry_shares = _fixed_eff if _fixed else int(size_usdc / retry_price)
@@ -642,8 +643,10 @@ class OrderManager:
                                 f"shares={retry_shares}，放弃 市场={market_id[:20]}"
                             )
                     else:
+                        _why = ("低于下限(便宜桶)" if 0 < real_ask < self.min_entry_price
+                                else "超上限或无效")
                         logger.info(
-                            f"FAK空书REST确认: ask={real_ask:.3f} 超上限或无效，放弃 市场={market_id[:20]}"
+                            f"FAK空书REST确认: ask={real_ask:.3f} {_why}，放弃 市场={market_id[:20]}"
                         )
                 else:
                     logger.info(
@@ -670,7 +673,7 @@ class OrderManager:
             retry_price = signal_ask + self.fak_retry_slippage
             retry_price = min(retry_price, fv - 0.10, self.max_entry_price)
             retry_price = round(retry_price / self.price_tick) * self.price_tick
-            if retry_price > signal_ask and retry_price >= 0.01:
+            if retry_price > signal_ask and retry_price >= 0.01 and signal_ask >= self.min_entry_price:  # 6-30: FAK放宽重试也卡min_entry下限(防便宜桶漏入)
                 token_id = market.token_id_up if signal.direction == "UP" else market.token_id_down
                 retry_shares = _fixed_eff if _fixed else int(size_usdc / retry_price)
                 if retry_shares >= MIN_SHARES:
