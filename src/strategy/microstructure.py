@@ -66,6 +66,8 @@ class MicrostructureModel:
         self.vol_long_s = micro_cfg.get("vol_ratio_long_s", 300)
         self.trending_threshold = micro_cfg.get("trending_vol_ratio", 1.5)
         self.ranging_threshold = micro_cfg.get("ranging_vol_ratio", 0.7)
+        # 6-30 修regime CRITICAL bug: 真趋势阈值(trend_z=|真趋势斜率|/期望波动 > 此=真方向趋势)
+        self.trend_z_enter = micro_cfg.get("trend_z_enter", 1.0)
         self.extreme_vol_ratio = micro_cfg.get("max_vol_ratio", 3.0)
 
         # 组合参数
@@ -154,34 +156,47 @@ class MicrostructureModel:
 
     def _vol_regime(self, btc_feed: BtcFeed) -> tuple[float, str]:
         """
-        F3: 波动率比 + 体制判断。
+        F3: 波动活跃度(vol_ratio) + 真趋势体制判断。
         返回 (vol_ratio, regime_str)。
+
+        6-30 修 CRITICAL bug: 原实现用 vol_ratio(短vol/长vol=波动加速)当"趋势"代理, 但
+        波动放大 ≠ 方向趋势 —— 闪崩/剧烈双向震荡也会 vol_ratio 高 → 误判 trending(在最不该
+        加动量权重时加); 缓慢单边趋势 vol_ratio≈1 → 判 normal 漏掉。现改用 trend_slope_pct
+        (量能加权WLS斜率=真方向趋势), trend_z = |方向斜率| / 期望随机波动:
+          trend_z > z_enter  → 方向性移动超过随机波动预期 = 真趋势(trending)
+          vol活跃 但 trend_z 低 → 有波动无方向 = 震荡(ranging)
+        vol_ratio 保留但仅表"活跃度", 不再当趋势。
         """
         vol_short = btc_feed.get_volatility_short(self.vol_short_s)
         vol_long = btc_feed.get_volatility_short(self.vol_long_s)
 
-        if vol_short is None or vol_long is None or vol_long <= 0:
+        # 冷启动/重连: vol 未就绪 → 保持上一体制(6-30: 加日志, 原来静默)
+        if vol_short is None or vol_short <= 0 or vol_long is None or vol_long <= 0:
+            logger.debug(
+                f"vol 数据不足(short={vol_short}, long={vol_long}), regime 保持 {self._last_regime}"
+            )
             return 1.0, self._last_regime
 
-        ratio = vol_short / vol_long
+        ratio = vol_short / vol_long  # 波动活跃度(短vs长), 不是趋势
 
-        # 迟滞逻辑：防止频繁切换
+        # 真趋势度量: 量能加权斜率(方向性%) 相对 该窗口期望随机波动 归一化
+        slope = btc_feed.trend_slope_pct(self.vol_long_s)
+        exp_move = vol_long * math.sqrt(self.vol_long_s / SECONDS_PER_YEAR) * 100  # 期望|移动|%
+        trend_z = (abs(slope) / exp_move) if (slope is not None and exp_move > 0) else 0.0
+
+        # 迟滞: trending 进门需 z>z_enter, 留门放宽到 ×0.7(防抖)
         if self._last_regime == "trending":
-            # 需要降到 1.2 以下才退出趋势模式
-            if ratio < self.trending_threshold * 0.8:
-                regime = "normal" if ratio >= self.ranging_threshold else "ranging"
-            else:
+            if trend_z > self.trend_z_enter * 0.7:
                 regime = "trending"
-        elif self._last_regime == "ranging":
-            # 需要升到 0.85 以上才退出震荡模式
-            if ratio > self.ranging_threshold * 1.2:
-                regime = "normal" if ratio <= self.trending_threshold else "trending"
-            else:
+            elif ratio > self.trending_threshold and trend_z < 0.5:
                 regime = "ranging"
+            else:
+                regime = "normal"
         else:
-            if ratio > self.trending_threshold:
+            if trend_z > self.trend_z_enter:
                 regime = "trending"
-            elif ratio < self.ranging_threshold:
+            elif ratio > self.trending_threshold and trend_z < 0.5:
+                # 波动活跃(短vol远高于长vol)但方向性弱 = 剧烈震荡
                 regime = "ranging"
             else:
                 regime = "normal"

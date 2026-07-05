@@ -98,8 +98,9 @@ strategy:
     max_displacement_z: 3.0         # |z|超过此值不交易（结果已定）
     max_vol_ratio: 3.0              # vol 比超过此值不交易（极端波动）
     max_spread: 0.06                # Polymarket spread 超过此值不入场
-    trending_vol_ratio: 1.5         # vol 比超过此值 → 趋势模式
+    trending_vol_ratio: 1.5         # vol 比超过此值 → 波动活跃(配合trend_z判震荡)
     ranging_vol_ratio: 0.7          # vol 比低于此值 → 震荡模式
+    trend_z_enter: 1.0              # 6-30修regime: 真趋势阈值 trend_z=|真趋势斜率|/期望波动 > 此=trending(方向性>随机波动)
     min_btc_move_pct: 0.02          # BTC 最近 30s 最小变动%（v5: 从0.03降到0.02，约$15，更早响应）
     momentum_confirm_weight: 0.3    # 动量确认权重（信心调整系数）
 
