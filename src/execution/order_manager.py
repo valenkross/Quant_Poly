@@ -2496,7 +2496,12 @@ class OrderManager:
 
         # 挂单价必须 < fair_value（否则无 edge）
         if price >= fair_value:
-            logger.debug(f"GTC 价格 {price:.2f} >= FV {fair_value:.3f}，跳过")
+            # 7-7 诊断: 原为 DEBUG(不写盘)致此"无edge静默跳过"隐形, 无法定位量崩根因。
+            # 提级 INFO 并附 ask/fv/gap, 以量化"下单时刻 ask 顶破 fv"的发生频率与幅度。
+            logger.info(
+                f"GTC 无edge跳过(≥FV): {signal.direction} price={price:.3f} >= FV={fair_value:.3f} "
+                f"ask={ask_price:.3f} gap={price - fair_value:+.3f} 市场={signal.market_id[:20]}"
+            )
             return None
 
         return price
