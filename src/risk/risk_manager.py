@@ -190,10 +190,10 @@ class RiskManager:
                     f"日内亏损限制触发! 已亏损 {self._daily_loss_count} 笔 >= {self.max_daily_losses} — 今日停机"
                 )
                 self._daily_killed = True
-        if self._consecutive_loss_count >= 2:
+        if self._consecutive_loss_count >= 5:
             logger.warning(
                 f"连续亏损 {self._consecutive_loss_count} 笔 — "
-                f"下单缩量×{'0.25' if self._consecutive_loss_count >= 3 else '0.5'}"
+                f"下单缩量×{'0.5' if self._consecutive_loss_count >= 8 else '0.7'}"
             )
 
     def record_win(self) -> None:
@@ -366,12 +366,13 @@ class RiskManager:
         if allowed < 2.5:
             return False, 0.0, "允许金额不足 2.5 USDC（Polymarket 最小下单量）"
 
-        # P1: 连续亏损缩量（streak≥2 → ×0.7；streak≥3 → ×0.5）
+        # P1: 连续亏损缩量（7-07 阈值 2/3→5/8: 连亏<5 保持满仓, 减少过早缩仓/清洁EV采样）
+        #     streak≥5 → ×0.7；streak≥8 → ×0.5
         # 缩量后的最低限额用 2.5 USDC，配合 MIN_ORDER_USDC=2.5 确保订单能过最小额检查
-        # 实际行为：连亏2笔 → $5×0.7=$3.50（继续交易，七成仓）
-        #           连亏3笔 → $5×0.5=$2.50（继续交易，半仓）
-        if self._consecutive_loss_count >= 2:
-            streak_mult = 0.5 if self._consecutive_loss_count >= 3 else 0.7
+        # 实际行为：连亏5笔 → $5×0.7=$3.50（继续交易，七成仓）
+        #           连亏8笔 → $5×0.5=$2.50（继续交易，半仓）
+        if self._consecutive_loss_count >= 5:
+            streak_mult = 0.5 if self._consecutive_loss_count >= 8 else 0.7
             scaled = allowed * streak_mult
             streak_min = 2.5  # 缩量时允许低至 $2.5（配合 MIN_ORDER_USDC=2.5）
             if scaled < streak_min:

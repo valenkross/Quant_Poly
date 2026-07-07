@@ -17,7 +17,7 @@ strategy:
   # 适配二元市场：持 UP 用 mid_up/fv_up，持 DOWN 用 (1-mid_up)/(1-fv_up)
   double_discount:
     enabled: true
-    entry_pct: 0.75       # 6-29 0.7→0.75: 提活跃度(0.7近2h拒898放行1, 太严)。需25%折扣(原30%)。注意: 放宽=在更接近有效市价入场, 大概率EV更差(无edge已证), 观察成交量+EV
+    entry_pct: 0.70       # 7-07 0.75→0.70 回调: 收紧折扣改善 payoff 对称性(0.75 在更接近市价入场→loss>win 加剧)。需30%折扣(原25%)。代价: 成交更稀, 观察成交量+EV
     exit_target_pct: 0.9  # mid ≥ fv × 0.9 即退出（抓 90% 抵达目标价）
 
   # === KL-Divergence Edge 度量（May08 — Dipper_pol Information Theory 移植）===
