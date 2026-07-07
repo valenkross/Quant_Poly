@@ -32,9 +32,10 @@ ROLLING_N = 100                   # 最近 N 笔（在 baseline 之后）
 MIN_DECIDED = 50                  # 至少这么多 decided 才出判断
 WR_THRESHOLD = 0.65               # WR 低于此值触发（保留作 fallback）
 # May25 EV pivot: 真正应该看的是单笔平均 P&L，WR 高但 P&L 负 = 在赔钱
-EV_THRESHOLD = -0.05              # 6-26: 0.0→-0.05。live贴盈亏线(59.5%≈58%盈亏线), avg_pnl在0附近随机波动
-                                  # (σ(avg/100笔)≈$0.20), 卡0.0会被噪音反复误杀(6-26第2次kill avg仅-0.0157)。
-                                  # 给噪音容忍带, 让样本攒够拿定论。-$0.05×滚动100≈最多-$5回撤, +手动-$15止损兜底。
+EV_THRESHOLD = -0.15              # 7-07: -0.05→-0.15(用户决策C, 放宽)。旧-0.05在07:00杀了系统(avg=-0.064)。
+                                  # 目的: 给 entry_pct 0.70 新配置一个足够长的数据采集窗, 不被旧配置累积亏损立即再杀。
+                                  # 代价: -$0.15×滚动100≈最多-$15回撤才熔断(旧-$5)。观察够样本后应调回 -0.05。
+                                  # 前身: 6-26 0.0→-0.05(噪音容忍, σ(avg/100)≈$0.20)。
 TMUX_SESSION = "trading"          # 要停的 tmux session
 KILL_SWITCH_MAX_AGE_DAYS = 3      # kill_switch.json 超过此天数自动清理 + reset baseline
                                   # 教训：5-21 stale kill_switch 让监测罢工 5 天直到 5-25 才被发现
