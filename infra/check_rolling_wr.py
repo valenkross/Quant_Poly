@@ -37,8 +37,10 @@ EV_THRESHOLD = -0.15              # 7-07: -0.05→-0.15(用户决策C, 放宽)�
                                   # 代价: -$0.15×滚动100≈最多-$15回撤才熔断(旧-$5)。观察够样本后应调回 -0.05。
                                   # 前身: 6-26 0.0→-0.05(噪音容忍, σ(avg/100)≈$0.20)。
 TMUX_SESSION = "trading"          # 要停的 tmux session
-KILL_SWITCH_MAX_AGE_DAYS = 3      # kill_switch.json 超过此天数自动清理 + reset baseline
-                                  # 教训：5-21 stale kill_switch 让监测罢工 5 天直到 5-25 才被发现
+KILL_SWITCH_MAX_AGE_SECONDS = 3600  # 7-07(用户决策B): kill_switch 超1h → 自动清理+reset baseline+watchdog复活。
+                                    # 熔断从"停机需人工复活"改为"停1h自动重试"(数据采集期最大化uptime)。
+                                    # 注意: 负EV策略下=按1h节流的持续失血, 无每日次数上限; 靠 EV_THRESHOLD=-0.15 兜底。
+                                    # cron每30min → 实际恢复约 1~1.5h。前身=KILL_SWITCH_MAX_AGE_DAYS=3(防5-21 stale静默5天)。
 CONFIG_YAML = PROJECT_ROOT / "config" / "config.yaml"
 try:
     from dotenv import load_dotenv
@@ -180,9 +182,10 @@ def is_killed() -> bool:
 
 
 def auto_clear_stale_kill_switch() -> bool:
-    """如果 kill_switch.json 存在且超过 KILL_SWITCH_MAX_AGE_DAYS 天，自动清理 + reset baseline。
+    """如果 kill_switch.json 存在且超过 KILL_SWITCH_MAX_AGE_SECONDS 秒(1h)，自动清理 + reset baseline。
 
-    返回 True 如果做了清理。教训：5-21 触发的 kill_switch 静默 5 天阻止监测。
+    返回 True 如果做了清理。7-07 决策B: 熔断改为 1h 自动复活(cron每30min → 实际约1~1.5h)。
+    reset baseline 到 now 确保复活后滚动窗干净, 不被旧亏损单立即再杀。
     """
     if not KILL_SWITCH.exists():
         return False
@@ -191,10 +194,11 @@ def auto_clear_stale_kill_switch() -> bool:
         ts_str = ks.get("ts", "")
         ts_dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
         age = datetime.now(timezone.utc) - ts_dt
-        if age.days < KILL_SWITCH_MAX_AGE_DAYS:
+        if age.total_seconds() < KILL_SWITCH_MAX_AGE_SECONDS:
             return False
-        log(f"[AUTO_CLEAR] kill_switch.json 已 stale {age.days} 天 (> {KILL_SWITCH_MAX_AGE_DAYS}d) "
-            f"原因 '{ks.get('reason','?')}' — 自动清理 + reset baseline")
+        log(f"[AUTO_CLEAR] kill_switch.json 已存在 {age.total_seconds()/60:.0f} 分钟 "
+            f"(> {KILL_SWITCH_MAX_AGE_SECONDS/60:.0f}min) 原因 '{ks.get('reason','?')}' "
+            f"— 自动清理 + reset baseline (watchdog 将自动复活)")
         KILL_SWITCH.unlink()
         write_baseline_ts()  # baseline 重置到 now，避免旧数据污染新监测
         return True
@@ -246,7 +250,7 @@ def trigger_kill(n_decided: int, wins: int, wr: float, reason: str,
         f"🚨 **Quant_Poly KILL** — 交易已停摆\n"
         f"原因: {reason}\n"
         f"WR={wr:.1%} ({wins}/{n_decided}) | avg_pnl=${avg_pnl:+.4f}/笔 | total=${total_pnl:+.2f}\n"
-        f"⚠️ 系统不会自动复活, 需人工排查后删 `data/kill_switch.json` 才恢复"
+        f"⏱ 1h 后自动复活 (7-07 决策B; baseline 重置)。如需立即人工介入删 `data/kill_switch.json`"
     )
 
 
