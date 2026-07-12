@@ -144,6 +144,13 @@ class OrderManager:
         self.fixed_order_usdc = float(config["execution"].get("fixed_order_usdc", 0.0))
         self.price_tick = config["execution"]["price_tick"]
         self.refresh_threshold = config["execution"]["refresh_threshold"]
+        # 滞后狙击(7-12): stale-quote 捕获。依据 8天OB扫描 339次 WR70% 毛EV+0.169/股。
+        _lag = config.get("lag_sniper", {}) or {}
+        self.lag_snipe_min_ask = float(_lag.get("min_ask", 0.40))
+        self.lag_snipe_max_ask = float(_lag.get("max_ask", 0.60))
+        self.lag_snipe_order_usdc = float(_lag.get("order_usdc", 5.0))
+        self.lag_snipe_cooldown_s = float(_lag.get("cooldown_s", 20.0))
+        self._lag_snipe_last: dict[str, float] = {}  # market_id → 上次尝试时刻(成败均冷却)
         # 入场价格上限 — 只在 token ≤ 此价格时入场（确保赔率平衡）
         self.max_entry_price = config["execution"].get("max_entry_price", 0.88)
         # 入场价格下限 — 低于此价市场共识不足（50/50区间），止损也难触发
@@ -2467,6 +2474,102 @@ class OrderManager:
     # ==================================================================
     # GTC Maker 入场（方向 C）
     # ==================================================================
+
+    async def try_lag_snipe(self, market, move_pct: float, allowed_size_usdc: float) -> bool:
+        """滞后狙击入场(7-12): 窗口后段 BTC 已动而顺向 token 报价未跟上 → FAK 立即吃单。
+
+        依据: 8天OB全量扫描(2180窗口) 可买区339次 WR70% 均价0.53 毛EV+0.169/股;
+        最严稳健性(新鲜度≤2s+剔贴线) 249次 WR75% EV+0.220。历史实盘同型24单22胜。
+        自带闸门(价带/深度/冷却/持仓查重), 不走信号/DD/fv路径; 风控 allowed_size 由调用方传入。
+        时窗(elapsed 150-270s)与 move 阈值由 main.py 调用方把关。
+        """
+        market_id = market.market_id
+        if self.pos_mgr.is_settled(market_id) or self.pos_mgr.get_position(market_id):
+            return False
+        if market_id in self._active_orders or market_id in self._gtc_orders:
+            return False
+        now = _time.time()
+        if now - self._lag_snipe_last.get(market_id, 0.0) < self.lag_snipe_cooldown_s:
+            return False
+        if move_pct == 0.0:
+            return False  # review二审: 零位移无方向(config把min_move_pct设0时的护栏)
+        direction = "UP" if move_pct > 0 else "DOWN"
+        token_id = market.token_id_up if direction == "UP" else market.token_id_down
+        book = self.ob_manager.get_book(token_id) if self.ob_manager else None
+        if not book or not book.best_ask:
+            return False
+        ask = float(book.best_ask)
+        if not (self.lag_snipe_min_ask <= ask <= self.lag_snipe_max_ask):
+            # <min=市场强烈反对(扫描WR仅36%); >max=已price-in(EV仅+0.03)。DEBUG防刷屏。
+            logger.debug(
+                f"[LAG_SNIPE] ask={ask:.2f} 出价带[{self.lag_snipe_min_ask:.2f},"
+                f"{self.lag_snipe_max_ask:.2f}] 市场={market_id[:16]}"
+            )
+            return False
+        # 深度: ask+1c 内可吃量必须覆盖目标股数
+        price = round(min(ask + 0.01, self.lag_snipe_max_ask) / self.price_tick) * self.price_tick
+        size_usdc = min(float(allowed_size_usdc), self.lag_snipe_order_usdc)
+        shares = int(size_usdc / price) if price > 0 else 0
+        if shares < MIN_SHARES or shares * price < MIN_ORDER_USDC:
+            return False
+        depth = sum(
+            float(lvl.size) for lvl in (book.asks or [])
+            if float(lvl.price) <= price  # review#4: 用封顶后的下单价, 不多算1c外的不可吃深度
+        )
+        if depth < shares:
+            logger.info(
+                f"[LAG_SNIPE] 深度不足 depth={depth:.0f} < {shares} 市场={market_id[:16]}"
+            )
+            self._lag_snipe_last[market_id] = now
+            return False
+        self._lag_snipe_last[market_id] = now  # 成败均冷却, 防每tick重试
+        logger.info(
+            f"[LAG_SNIPE] 触发: {direction} move={move_pct:+.3f}% ask={ask:.2f} "
+            f"→ FAK {shares}份 @{price:.2f} 市场={market_id[:16]}"
+        )
+        result = await self.client.place_limit_order(
+            token_id=token_id,
+            side="BUY",
+            price=price,
+            size=shares,
+        )  # 默认 OrderType.FAK: 立即成交, 剩余取消
+        if not result:
+            logger.info(f"[LAG_SNIPE] FAK 未成交/失败 市场={market_id[:16]}")
+            return False
+        if result.size_matched <= 0:
+            # review#7: 上游place_limit_order按约定zero-fill返回None; 若约定破坏, 拒绝虚假记仓
+            logger.error(f"[LAG_SNIPE] result非None但size_matched=0, 拒绝记仓 市场={market_id[:16]}")
+            return False
+        filled_shares = result.size_matched
+        actual_price = result.avg_fill_price if result.avg_fill_price > 0 else price
+        market_slug = getattr(market, "slug", "") or ""
+        order = ActiveOrder(
+            order_id=result.order_id,
+            market_id=market_id,
+            token_id=token_id,
+            side="BUY",
+            price=actual_price,
+            size=filled_shares,
+            direction=direction,
+            signal_score=move_pct,
+            slug=market_slug,
+        )
+        self._active_orders[market_id] = order
+        self.pos_mgr.record_fill(
+            market_id=market_id,
+            token_id=token_id,
+            direction=direction,
+            shares=filled_shares,
+            fill_price=actual_price,
+            slug=market_slug,
+            hold_to_settlement=True,   # 狙击单持有到结算(窗口只剩<150s, 无退出空间)
+            signal_source="lag_sniper",
+        )
+        logger.info(
+            f"[LAG_SNIPE] ✅成交: {direction} {filled_shares}份 @{actual_price:.3f} "
+            f"市场={market_id[:16]}"
+        )
+        return True
 
     def _calc_gtc_price(self, signal: Signal, token_id: str) -> Optional[float]:
         """

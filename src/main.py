@@ -181,6 +181,9 @@ class TradingEngine:
         self.chainlink_feed = ChainlinkFeed(config, poll_interval_s=cl_poll)
         self.signal_agg.set_chainlink_feed(self.chainlink_feed)
 
+        # 滞后狙击配置(7-12): 启动时缓存一次(review#5)。运行中改 exclusive 需重启(review#2)。
+        self._lag_cfg = config.get("lag_sniper", {}) or {}
+
         # LSTM v4 Fusion (May 12 Phase 0 — docs/lstm_fusion_design.md)
         _lstm_cfg = config["strategy"].get("lstm_filter", {})
         self.feature_buffer = None
@@ -739,6 +742,12 @@ class TradingEngine:
             self.order_mgr.cancel_market_orders(market_id)
             if not won:
                 self.risk_mgr.record_loss()        # 6-24补: 连亏缩量/日亏计数(原directional分支漏)
+            else:
+                self.risk_mgr.record_win()         # 7-12(review二审): Gamma主路径结算赢重置连亏(原只增不减)
+            try:
+                self.gate_ctx.record_outcome(won=won)  # 7-12: 熔断计数覆盖HTS/狙击(Gamma主路径)
+            except Exception as _g_e:
+                logger.warning(f"[结算] gate_ctx.record_outcome 异常: {_g_e}")
             self.model_registry.record_outcome(market_id, outcome)  # 6-24补: 模型outcome反馈(原漏)
             logger.info(
                 f"[结算-outcome] {pos.direction} vs outcome={outcome} won={won} "
@@ -762,6 +771,12 @@ class TradingEngine:
         self.order_mgr.cancel_market_orders(market_id)
         if not won:
             self.risk_mgr.record_loss()
+        else:
+            self.risk_mgr.record_win()   # 7-12(review二审): Gamma主路径结算赢重置连亏
+        try:
+            self.gate_ctx.record_outcome(won=won)  # 7-12: 熔断计数覆盖HTS/狙击(Gamma主路径)
+        except Exception as _g_e:
+            logger.warning(f"[结算] gate_ctx.record_outcome 异常: {_g_e}")
         self.model_registry.record_outcome(market_id, outcome)
         logger.info(
             f"自动结算(Gamma): 市场={market_id[:20]} 结果={outcome} | "
@@ -909,6 +924,15 @@ class TradingEngine:
         # 结算亏损也计入日内亏损限制
         if not won:
             self.risk_mgr.record_loss()
+        else:
+            # 7-12 修(review#3连带): 结算赢也重置连亏计数。原仅SELL路径record_win,
+            # HTS书(含lag_sniper)连亏计数只增不减 → "连续亏损"实为"累计亏损", 缩量被虚假触发。
+            self.risk_mgr.record_win()
+        try:
+            # 7-12 (review#3): 熔断计数覆盖HTS/狙击结算(原仅SELL路径调用, HTS单对熔断隐形)
+            self.gate_ctx.record_outcome(won=won)
+        except Exception as _g_e:
+            logger.warning(f"[结算] gate_ctx.record_outcome 异常: {_g_e}")
         logger.info(
             f"自动结算: 市场={market_id[:20]} "
             f"开盘价=${start_price:,.2f} 结算价=${settle_price:,.2f}({settle_source}) "
@@ -1282,6 +1306,28 @@ class TradingEngine:
             # May06：1h 市场仅录制 OB 数据，不入场（信号 / gates / 风控未针对 1h 校准）
             if market.interval_minutes not in (5, 15):
                 continue
+
+            # ====== LAG_SNIPER 滞后狙击(7-12): BTC已动而报价未跟 → FAK吃单 ======
+            # 独立于信号路径。exclusive 的 continue 在下方 sig 计算之后(保持TUI显示+聚合器状态热, review#2)。
+            if self._lag_cfg.get("enabled") and can_trade and market.interval_minutes == 5 \
+                    and not self.pos_mgr.is_settled(market.market_id):
+                _lag_elapsed = market.interval_minutes * 60 - market.seconds_remaining
+                if (self._lag_cfg.get("min_elapsed_s", 150) <= _lag_elapsed
+                        <= self._lag_cfg.get("max_elapsed_s", 270) and market.start_price > 0):
+                    # BTC 现价: Chainlink 优先(与开盘价/结算同源, 消除 oracle 分歧), btc_feed 兜底
+                    _lag_px = self.chainlink_feed.get_price() or self.btc_feed.get_price()
+                    if _lag_px:
+                        _lag_move = 100.0 * (_lag_px - market.start_price) / market.start_price
+                        if abs(_lag_move) >= self._lag_cfg.get("min_move_pct", 0.02):
+                            _l_ok, _l_size, _l_reason = self.risk_mgr.check_order(
+                                market.market_id, self._lag_cfg.get("order_usdc", 5.0)
+                            )
+                            if _l_ok:
+                                await self.order_mgr.try_lag_snipe(
+                                    market, _lag_move, _l_size
+                                )
+                            else:
+                                logger.debug(f"[LAG_SNIPE] 风控拦截: {_l_reason}")
             # 计算入场信号（所有市场都计算，供 TUI 显示）
             sig = self.signal_agg.compute(
                 market, self.btc_feed, self.ob_manager, balance=self._balance
@@ -1289,6 +1335,11 @@ class TradingEngine:
             if sig is None:
                 continue
             self._signals[market.market_id] = sig
+
+            # LAG_SNIPER 独占模式(7-12): 传统信号入场停用(5min与15min均停, 有意为之——
+            # 452单分析显示除滞后单外净-$22.6)。sig 仍每轮计算: TUI显示+聚合器状态保持热(review#1/#2)。
+            if self._lag_cfg.get("enabled") and self._lag_cfg.get("exclusive"):
+                continue
 
             # ====== 模型信号层（Chainlink 晚窗口 + OBI 早中窗口）======
             time_remaining = market.seconds_remaining
