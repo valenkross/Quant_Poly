@@ -27,6 +27,7 @@ class Market:
     interval_minutes: int       # 5 or 15
     active: bool = True
     slug: str = ""              # Gamma API slug，如 "btc-updown-5m-1775826300"
+    asset: str = "btc"          # 7-12: 标的资产("btc"/"eth")。非btc市场仅录OB不交易(main.py三处守卫)
     _price_from_chainlink: bool = False  # 开盘价是否来自 Chainlink（仅允许升级一次）
 
     @property
@@ -73,6 +74,7 @@ class MarketScanner:
     SLUG_PREFIX_5M = "btc-updown-5m-"
     SLUG_PREFIX_15M = "btc-updown-15m-"
     SLUG_PREFIX_1H = "btc-updown-1h-"
+    SLUG_PREFIX_ETH_5M = "eth-updown-5m-"  # 7-12: ETH 5min 仅OB录制(滞后扫描数据采集)
 
     def __init__(self, config: dict):
         self.config = config
@@ -80,6 +82,7 @@ class MarketScanner:
         self.enable_5min = config["markets"].get("btc_5min", True)
         self.enable_15min = config["markets"].get("btc_15min", False)
         self.enable_1h = config["markets"].get("btc_1h", False)  # May06: OB 录制用
+        self.enable_eth_5m = config["markets"].get("eth_5min_record_only", False)  # 7-12: 仅OB录制
         self._session: Optional[aiohttp.ClientSession] = None
         self._markets: dict[str, Market] = {}  # market_id → Market
 
@@ -174,6 +177,13 @@ class MarketScanner:
                 ts = base_1h + offset * 3600
                 candidate_slugs.append(f"{self.SLUG_PREFIX_1H}{ts}")
 
+        if self.enable_eth_5m:
+            # 7-12: ETH 5min 仅录制 — 与BTC 5min同节奏的窗口时间戳
+            base_5m = (now_ts // 300) * 300
+            for offset in range(-1, 4):
+                ts = base_5m + offset * 300
+                candidate_slugs.append(f"{self.SLUG_PREFIX_ETH_5M}{ts}")
+
         if not candidate_slugs:
             return []
 
@@ -224,6 +234,7 @@ class MarketScanner:
             sl.startswith(self.SLUG_PREFIX_5M)
             or sl.startswith(self.SLUG_PREFIX_15M)
             or sl.startswith(self.SLUG_PREFIX_1H)
+            or (self.enable_eth_5m and sl.startswith(self.SLUG_PREFIX_ETH_5M))
         )
 
     def _detect_interval(self, slug: str) -> Optional[int]:
@@ -234,6 +245,8 @@ class MarketScanner:
             return 15
         if sl.startswith(self.SLUG_PREFIX_1H):
             return 60
+        if sl.startswith(self.SLUG_PREFIX_ETH_5M):
+            return 5
         # 兼容其他可能的 slug 格式
         if "5m" in sl and "btc" in sl:
             return 5
@@ -274,6 +287,7 @@ class MarketScanner:
             interval_minutes=interval,
             active=True,
             slug=slug,
+            asset="eth" if slug.lower().startswith(self.SLUG_PREFIX_ETH_5M) else "btc",
         )
 
     def _extract_tokens(self, item: dict, tokens: list) -> tuple[str, str]:

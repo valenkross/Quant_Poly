@@ -476,6 +476,8 @@ class TradingEngine:
                     # 而不是扫描时的当前价格（可能已晚 10-30s，价格漂移导致方向判断错误）
                     now = datetime.now(timezone.utc)
                     for m in markets:
+                        if getattr(m, "asset", "btc") != "btc":
+                            continue  # 7-12: ETH等仅录制市场不注入BTC开盘价(会污染start_price)
                         window_start = m.resolution_time - timedelta(
                             seconds=m.interval_minutes * 60
                         )
@@ -959,6 +961,8 @@ class TradingEngine:
                 _now_fp = _t_fp.time()
                 # 只喂当前活跃的 5min/15min markets（与 trading_loop 选择一致）
                 for m in self._active_markets:
+                    if getattr(m, "asset", "btc") != "btc":
+                        continue  # 7-12: ETH OB不喂LSTM(防污染训练数据)
                     if m.interval_minutes not in (5, 15):
                         continue
                     if m.seconds_remaining <= 0:
@@ -1056,6 +1060,8 @@ class TradingEngine:
         now = datetime.now(timezone.utc)
         best: dict = {}
         for m in self._active_markets:
+            if getattr(m, "asset", "btc") != "btc":
+                continue  # 7-12: 非BTC(如ETH仅录制)不占"当前窗口"槽位, 防抢占BTC入场
             if self.pos_mgr.is_settled(m.market_id):
                 continue
             window_seconds = m.interval_minutes * 60
@@ -1171,7 +1177,8 @@ class TradingEngine:
         _arb_log_only = self.config.get("arbitrage", {}).get("log_only", True)
         _arb_cooldown_s = float(self.config.get("arbitrage", {}).get("cooldown_s", 30))
         if can_trade and self._active_markets:
-            arb_opps = self.arb_detector.scan(self._active_markets, self.ob_manager)
+            _btc_mkts = [m for m in self._active_markets if getattr(m, "asset", "btc") == "btc"]  # 7-12: ETH仅录制不入套利
+            arb_opps = self.arb_detector.scan(_btc_mkts, self.ob_manager)
             import time as _arb_t
             _arb_now = _arb_t.time()
             for opp in arb_opps:
@@ -1238,6 +1245,8 @@ class TradingEngine:
         if self.async_arb_detector.enabled and can_trade and self.btc_feed.get_price() is not None:
             try:
                 for _m in self._active_markets:
+                    if getattr(_m, "asset", "btc") != "btc":
+                        continue  # 7-12: ETH仅录制不入async套利
                     _opp = self.async_arb_detector.should_enter(
                         _m, self.ob_manager, self.btc_feed
                     )
@@ -1259,6 +1268,8 @@ class TradingEngine:
         # VPIN 检查
         all_token_ids = []
         for m in self._active_markets:
+            if getattr(m, "asset", "btc") != "btc":
+                continue  # 7-12: VPIN只依据BTC市场OB(防ETH模式误触发killswitch)
             all_token_ids.extend([m.token_id_up, m.token_id_down])
         vpin_ok = self.risk_mgr.check_vpin(self.ob_manager, all_token_ids)
 
@@ -1305,6 +1316,10 @@ class TradingEngine:
             # ====== 阶段 2：入场检查（仅 5/15 min 市场）======
             # May06：1h 市场仅录制 OB 数据，不入场（信号 / gates / 风控未针对 1h 校准）
             if market.interval_minutes not in (5, 15):
+                continue
+            # 7-12: 非BTC市场(ETH等)仅录OB, 绝不入场/算信号/狙击
+            # (start_price是ETH价而喂价是BTC, 任何比较都是荒谬值 → 必须最早拦)
+            if getattr(market, "asset", "btc") != "btc":
                 continue
 
             # ====== LAG_SNIPER 滞后狙击(7-12): BTC已动而报价未跟 → FAK吃单 ======
@@ -1367,6 +1382,8 @@ class TradingEngine:
                 if m2.market_id == market.market_id:
                     continue
                 # 兄弟市场：同类 BTC 市场但 interval 不同
+                if getattr(m2, "asset", "btc") != "btc":
+                    continue  # 7-12: ETH不可当sibling(mid是ETH概率, 会污染CrossMarket信号)
                 if m2.interval_minutes != market.interval_minutes:
                     book_s = self.ob_manager.get_book(m2.token_id_up)
                     if book_s and book_s.mid_price:
