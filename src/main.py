@@ -1375,12 +1375,19 @@ class TradingEngine:
                     if _lag_px:
                         _lag_move = 100.0 * (_lag_px - market.start_price) / market.start_price
                         if abs(_lag_move) >= self._lag_cfg.get("min_move_pct", 0.02):
+                            # 按资产定size(7-18): BTC $10(100单验证后翻倍, 深度中位$128);
+                            # ETH 锁$5(深度中位仅$34, 加仓无成交空间)
+                            _l_usdc = (self._lag_cfg.get("eth_order_usdc", 5.0)
+                                       if _asset == "eth"
+                                       else self._lag_cfg.get("order_usdc", 10.0))
                             _l_ok, _l_size, _l_reason = self.risk_mgr.check_order(
-                                market.market_id, self._lag_cfg.get("order_usdc", 5.0)
+                                market.market_id, _l_usdc
                             )
                             if _l_ok:
+                                # 二道封顶(review P1): try_lag_snipe 内部 cap 读的是 BTC 的
+                                # order_usdc($10), 对 ETH 失效; 在此按资产 min 死, 防未来调用方误传放大
                                 await self.order_mgr.try_lag_snipe(
-                                    market, _lag_move, _l_size
+                                    market, _lag_move, min(_l_size, _l_usdc)
                                 )
                             else:
                                 logger.debug(f"[LAG_SNIPE] 风控拦截: {_l_reason}")

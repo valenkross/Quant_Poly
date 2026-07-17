@@ -16,9 +16,10 @@ lag_sniper:
   min_move_pct: 0.02    # BTC距开盘触发线, 单位=百分点(0.02即0.02%≈$12@62k)。与扫描定义一致(mv=100*Δ/开盘价)。真正的筛选靠价带
   min_ask: 0.40         # 报价下限(低于此=市场强烈反对, 扫描WR仅36%)
   max_ask: 0.50         # 7-13 0.55→0.50: 23单实盘 — ≤0.50: 8单7胜+$32.9(真滞后=市场报价<掷硬币); >0.50: 15单33%WR-$31(付公平价赌噪音, 死水盘三连亏全在此桶)。ask≤0.50才是滞后错位的定义。原0.60→0.55→0.50
-  order_usdc: 5.0       # 每次狙击金额上限(仍受风控allowed约束)
+  order_usdc: 10.0      # BTC每次狙击金额上限(仍受风控allowed约束)。7-18 5→10: 100单里程碑(61%WR/+$151.92/全桶+EV/后半程68%)用户批准翻倍; BTC档位深度中位$128无成交压力。200单再评$15-20
+  eth_order_usdc: 5.0   # ETH单独size: 深度中位仅$34(p25=$13), $5是成交天花板, 不随BTC加仓
   cooldown_s: 20        # 同市场重试冷却
-  eth_enabled: true     # 7-17: ETH 5min 狙击(4天OB扫描: 可买区52次 WR75% 毛EV+0.297, 4/4天正, ~13次/天)。价带/move/金额与BTC共用本节参数; ETH现价用eth/usd RTDS(Chainlink-only, 断线即静默); 深度薄(中位$34)故$5单是天花板。改此值需重启
+  eth_enabled: true     # 7-17: ETH 5min 狙击(4天OB扫描: 可买区52次 WR75% 毛EV+0.297, 4/4天正, ~13次/天; dryrun 12单83%)。价带/move与BTC共用; ETH现价用eth/usd RTDS(Chainlink-only, 断线即静默)。改此值需重启
 
 strategy:
   min_edge: 0.08          # 最小入场 edge（v10: 0.10→0.08 放宽，低波动期主信号更易触发）
@@ -295,7 +296,7 @@ execution:
   closing_loss_pct: 0.25            # 临近结算止损：T<90s + BTC确认方向 + 亏损>25% → 强制FAK（忽略spread）
 
 risk:
-  max_position_usdc: 5.0   # 6-24 实盘验证: $20→$5 限Kelly上限。目的=测真实WR非赚钱, 小size撑~30-50笔到地板才有样本(大size 5-6笔烧光测不出)。确认WR~60%+再放大
+  max_position_usdc: 10.0  # 7-18 5→10: 100单里程碑确认WR61%后放大(配合lag_sniper.order_usdc 10)。单市场仓位硬上限, 若<order_usdc会把单夹小。ETH仍$5(其eth_order_usdc更小, 不受此上限影响)。原$5是6-24小额验证期上限
   max_total_usdc: 200.0    # 跨所有市场最大总敞口（USDC）
   kelly_fraction: 0.15     # Kelly 系数（1/6.7 Kelly — 更保守，配合高频小额策略）
   stop_loss_pct: 0.20      # 止损阈值（持仓亏损 20% 时平仓）
