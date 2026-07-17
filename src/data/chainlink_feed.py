@@ -1,5 +1,6 @@
 """
-Chainlink BTC/USD 价格 via Polymarket RTDS WebSocket (Data Streams)
+Chainlink 现货价格 via Polymarket RTDS WebSocket (Data Streams)
+symbol 由构造参数指定 (默认 btc/usd; 7-17 起 eth/usd 复用同一实现)
 
 替换原链上聚合器轮询实现。直接订阅 Polymarket 的 crypto_prices_chainlink 推送，
 获取与结算完全一致的 Chainlink Data Streams 价格（无延迟，无链上偏差）。
@@ -27,16 +28,20 @@ logger = logging.getLogger(__name__)
 RTDS_WS_URL = "wss://ws-live-data.polymarket.com"
 PING_INTERVAL_S = 5.0
 
-_SUBSCRIBE_MSG = json.dumps({
-    "action": "subscribe",
-    "subscriptions": [
-        {
-            "topic": "crypto_prices_chainlink",
-            "type": "*",
-            "filters": '{"symbol":"btc/usd"}'
-        }
-    ]
-})
+
+def _subscribe_msg(symbol: str) -> str:
+    # filters 必须无空格紧凑格式: RTDS 服务端按字符串精确匹配,
+    # json.dumps 默认的": "会让订阅静默失效(7-17 实测: 带空格0推送, 无空格正常)
+    return json.dumps({
+        "action": "subscribe",
+        "subscriptions": [
+            {
+                "topic": "crypto_prices_chainlink",
+                "type": "*",
+                "filters": json.dumps({"symbol": symbol}, separators=(",", ":"))
+            }
+        ]
+    })
 
 
 class ChainlinkFeed:
@@ -49,8 +54,11 @@ class ChainlinkFeed:
     公共接口与原链上版本完全兼容，无需修改调用方代码。
     """
 
-    def __init__(self, config: dict, poll_interval_s: float = 10.0):
+    def __init__(self, config: dict, poll_interval_s: float = 10.0,
+                 symbol: str = "btc/usd"):
         # poll_interval_s 保留参数签名兼容，实际不再使用
+        # symbol: RTDS 订阅符号 (7-17 ETH扩展: "eth/usd" 复用同一实现)
+        self.symbol = symbol
         self._current_price: Optional[float] = None
         self._last_updated: float = 0.0   # Data Streams 推送时间戳（秒）
         self._last_fetched: float = 0.0   # 本地收到消息的时间
@@ -65,8 +73,10 @@ class ChainlinkFeed:
 
     async def start(self) -> None:
         self._running = True
-        self._task = asyncio.create_task(self._ws_loop(), name="chainlink_feed")
-        logger.info("Chainlink RTDS WebSocket 启动 (Polymarket Data Streams / btc/usd)")
+        self._task = asyncio.create_task(
+            self._ws_loop(), name=f"chainlink_feed_{self.symbol.replace('/', '_')}"
+        )
+        logger.info(f"Chainlink RTDS WebSocket 启动 (Polymarket Data Streams / {self.symbol})")
 
     async def stop(self) -> None:
         self._running = False
@@ -91,8 +101,8 @@ class ChainlinkFeed:
                     ping_interval=None,   # 手动控制 PING（协议要求文本 PING）
                     open_timeout=10,
                 ) as ws:
-                    await ws.send(_SUBSCRIBE_MSG)
-                    logger.info("Chainlink RTDS 已订阅 btc/usd（与结算 oracle 同源）")
+                    await ws.send(_subscribe_msg(self.symbol))
+                    logger.info(f"Chainlink RTDS 已订阅 {self.symbol}（与结算 oracle 同源）")
                     retry_delay = 2.0
 
                     ping_task = asyncio.create_task(self._ping_loop(ws))
@@ -129,6 +139,12 @@ class ChainlinkFeed:
             if (msg.get("topic") == "crypto_prices_chainlink"
                     and msg.get("type") == "update"):
                 payload = msg.get("payload", {})
+                # 防串价(双实例 btc/eth 隔离最后防线): symbol 缺失或不符一律丢弃。
+                # review P1: 服务端路由抖动+无symbol字段的组合会让宽松守卫形同虚设;
+                # 若 RTDS 升级后不再携带 symbol, 表现为双实例 stale(可监控), 好过静默串价。
+                p_sym = payload.get("symbol")
+                if p_sym is None or str(p_sym).lower() != self.symbol:
+                    return
                 value = payload.get("value")
                 ts_ms = payload.get("timestamp")
                 if value and float(value) > 0:
@@ -139,7 +155,7 @@ class ChainlinkFeed:
                     self._last_fetched = time.time()
                     self._price_history.append((self._last_fetched, self._current_price))
                     logger.debug(
-                        f"Chainlink RTDS BTC/USD: ${self._current_price:,.2f} "
+                        f"Chainlink RTDS {self.symbol.upper()}: ${self._current_price:,.2f} "
                         f"(延迟={(time.time() - self._last_updated) * 1000:.0f}ms)"
                     )
         except Exception:
@@ -150,7 +166,7 @@ class ChainlinkFeed:
     # ------------------------------------------------------------------
 
     def get_price(self) -> Optional[float]:
-        """返回最新 Chainlink Data Streams BTC/USD 价格。None = 尚未收到。"""
+        """返回最新 Chainlink Data Streams 价格(本实例 symbol)。None = 尚未收到。"""
         return self._current_price
 
     def get_last_updated(self) -> float:

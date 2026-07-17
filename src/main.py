@@ -184,6 +184,14 @@ class TradingEngine:
         # 滞后狙击配置(7-12): 启动时缓存一次(review#5)。运行中改 exclusive 需重启(review#2)。
         self._lag_cfg = config.get("lag_sniper", {}) or {}
 
+        # 7-17 ETH狙击: 独立 eth/usd RTDS 实例(与ETH市场结算 oracle 同源)。
+        # ETH 无交易所喂价兜底(Chainlink-only): eth feed 断线时 ETH 狙击自然静默, 不误用 BTC 价。
+        self.eth_chainlink_feed: Optional[ChainlinkFeed] = None
+        if self._lag_cfg.get("eth_enabled"):
+            self.eth_chainlink_feed = ChainlinkFeed(
+                config, poll_interval_s=cl_poll, symbol="eth/usd"
+            )
+
         # LSTM v4 Fusion (May 12 Phase 0 — docs/lstm_fusion_design.md)
         _lstm_cfg = config["strategy"].get("lstm_filter", {})
         self.feature_buffer = None
@@ -322,6 +330,8 @@ class TradingEngine:
         await self.btc_feed.start()
         await self.ob_manager.start()
         await self.chainlink_feed.start()
+        if self.eth_chainlink_feed is not None:
+            await self.eth_chainlink_feed.start()
         # L2 OB 录制器启动（数据源就绪后）
         await self.ob_recorder.start()
 
@@ -439,6 +449,8 @@ class TradingEngine:
         await self.btc_feed.stop()
         await self.ob_manager.stop()
         await self.chainlink_feed.stop()
+        if self.eth_chainlink_feed is not None:
+            await self.eth_chainlink_feed.stop()
         await self.scanner.close()
         await self.poly_client.close_session()
 
@@ -469,37 +481,45 @@ class TradingEngine:
                     self._active_markets = markets
 
                 btc_now = self.btc_feed.get_price()
-                if btc_now:
-                    # 注入开盘价 (Price To Beat)
-                    # 优先级: Chainlink历史价@window_start > Chainlink当前价 > 交易所
-                    # Bug修复：必须用 window_start 时刻的 Chainlink 价格（Polymarket 结算源），
-                    # 而不是扫描时的当前价格（可能已晚 10-30s，价格漂移导致方向判断错误）
-                    now = datetime.now(timezone.utc)
-                    for m in markets:
-                        if getattr(m, "asset", "btc") != "btc":
-                            continue  # 7-12: ETH等仅录制市场不注入BTC开盘价(会污染start_price)
-                        window_start = m.resolution_time - timedelta(
-                            seconds=m.interval_minutes * 60
-                        )
-                        if window_start <= now:
-                            # 优先：历史价格中最接近 window_start 的 Chainlink 价格
-                            ws_ts = window_start.timestamp()
-                            cl_at_open = self.chainlink_feed.get_price_at(ws_ts, max_delta_s=30.0)
-                            if cl_at_open is not None:
+                # 注入开盘价 (Price To Beat)
+                # 优先级: Chainlink历史价@window_start > Chainlink当前价 > 交易所(仅BTC)
+                # Bug修复：必须用 window_start 时刻的 Chainlink 价格（Polymarket 结算源），
+                # 而不是扫描时的当前价格（可能已晚 10-30s，价格漂移导致方向判断错误）
+                # 7-17 ETH狙击: ETH 市场用 eth/usd RTDS 注入; 无交易所兜底
+                # (eth feed 不可用时 start_price 保持 0 → 狙击自然静默, 绝不误用 BTC 价)
+                now = datetime.now(timezone.utc)
+                for m in markets:
+                    _m_asset = getattr(m, "asset", "btc")
+                    if _m_asset == "btc":
+                        _cl_feed = self.chainlink_feed
+                        if not btc_now and _cl_feed.get_price() is None:
+                            continue  # 双源皆无价, 无可注入
+                    else:
+                        _cl_feed = self.eth_chainlink_feed
+                        if _cl_feed is None:
+                            continue  # ETH仅录制(eth_enabled=false)不注入, 防污染start_price
+                    window_start = m.resolution_time - timedelta(
+                        seconds=m.interval_minutes * 60
+                    )
+                    if window_start <= now:
+                        # 优先：历史价格中最接近 window_start 的 Chainlink 价格
+                        ws_ts = window_start.timestamp()
+                        cl_at_open = _cl_feed.get_price_at(ws_ts, max_delta_s=30.0)
+                        if cl_at_open is not None:
+                            self.scanner.set_start_price(
+                                m.market_id, cl_at_open, source="chainlink"
+                            )
+                        else:
+                            # 历史记录不够远（系统刚启动或CL断线），fallback 到当前价
+                            cl_price = _cl_feed.get_price()
+                            if cl_price is not None:
                                 self.scanner.set_start_price(
-                                    m.market_id, cl_at_open, source="chainlink"
+                                    m.market_id, cl_price, source="chainlink"
                                 )
-                            else:
-                                # 历史记录不够远（系统刚启动或CL断线），fallback 到当前价
-                                cl_price = self.chainlink_feed.get_price()
-                                if cl_price is not None:
-                                    self.scanner.set_start_price(
-                                        m.market_id, cl_price, source="chainlink"
-                                    )
-                                else:
-                                    self.scanner.set_start_price(
-                                        m.market_id, btc_now, source="exchange"
-                                    )
+                            elif _m_asset == "btc" and btc_now:
+                                self.scanner.set_start_price(
+                                    m.market_id, btc_now, source="exchange"
+                                )
 
                 # 只订阅已开窗市场的 token（防止 INVALID OPERATION 风暴）
                 # 未开窗市场的 CLOB token 可能尚未激活，订阅会导致 WS 中毒
@@ -835,33 +855,44 @@ class TradingEngine:
             return
 
         start_price = cached_market.start_price
-        if btc_now is None or btc_now <= 0:
-            logger.warning(f"结算: 市场 {market_id[:20]} 无当前BTC价格，强制结算为LOSS防永久阻塞")
+        # 7-17 ETH狙击: 结算比价必须与市场资产同源。BTC用交易所现价兜底,
+        # ETH无交易所喂价 → 用 eth/usd Chainlink 当前价充当"现价"。
+        _stl_asset = getattr(cached_market, "asset", "btc")
+        _stl_feed = self.chainlink_feed if _stl_asset == "btc" else self.eth_chainlink_feed
+        px_now = btc_now if _stl_asset == "btc" else (
+            _stl_feed.get_price() if _stl_feed is not None else None
+        )
+        if px_now is None or px_now <= 0:
+            logger.warning(
+                f"结算: 市场 {market_id[:20]} 无当前{_stl_asset.upper()}价格，"
+                f"强制结算为LOSS防永久阻塞"
+            )
             self.pos_mgr.record_settlement(market_id, False)
             await self.order_mgr.cancel_market_orders(market_id)
             return
 
         # 优先使用市场结算时刻的 Chainlink 历史价格（最接近 T=0 的记录）
-        # Bug修复：不能用 get_settlement_price()（当前价），因为结算后BTC可能已大幅反弹
-        settle_price = btc_now
-        settle_source = "交易所"
-        if cached_market is not None and cached_market.resolution_time is not None:
+        # Bug修复：不能用 get_settlement_price()（当前价），因为结算后现货可能已大幅反弹
+        settle_price = px_now
+        settle_source = "交易所" if _stl_asset == "btc" else "Chainlink(当前)"
+        if cached_market.resolution_time is not None and _stl_feed is not None:
             res_ts = cached_market.resolution_time.timestamp()
-            cl_at_res = self.chainlink_feed.get_price_at(res_ts, max_delta_s=60.0)
+            cl_at_res = _stl_feed.get_price_at(res_ts, max_delta_s=60.0)
             if cl_at_res is not None:
                 settle_price = cl_at_res
                 settle_source = "Chainlink@T=0"
-        if settle_source == "交易所":
+        if settle_source == "交易所" and _stl_feed is not None:
             # 无历史记录，fallback 到当前 Chainlink 价格
-            cl_price = self.chainlink_feed.get_settlement_price()
+            cl_price = _stl_feed.get_settlement_price()
             if cl_price is not None:
                 settle_price = cl_price
                 settle_source = "Chainlink(当前)"
-        divergence = abs(btc_now - settle_price)
-        if divergence > 10:
+        divergence = abs(px_now - settle_price)
+        # 阈值按资产定标(review P2): $10@BTC≈0.01%, ETH等比≈$0.3 → 用相对偏差统一
+        if settle_price > 0 and divergence / settle_price > 0.0001:
             logger.info(
-                f"结算价偏差: 交易所=${btc_now:,.2f} {settle_source}=${settle_price:,.2f} "
-                f"差=${divergence:.1f}"
+                f"结算价偏差({_stl_asset.upper()}): 现价=${px_now:,.2f} "
+                f"{settle_source}=${settle_price:,.2f} 差=${divergence:.1f}"
             )
 
         # 判定胜负：settle_price ≥ 开盘价 → UP wins, 否则 DOWN wins
@@ -1317,20 +1348,30 @@ class TradingEngine:
             # May06：1h 市场仅录制 OB 数据，不入场（信号 / gates / 风控未针对 1h 校准）
             if market.interval_minutes not in (5, 15):
                 continue
-            # 7-12: 非BTC市场(ETH等)仅录OB, 绝不入场/算信号/狙击
-            # (start_price是ETH价而喂价是BTC, 任何比较都是荒谬值 → 必须最早拦)
-            if getattr(market, "asset", "btc") != "btc":
+            # 7-12: 非BTC市场仅录OB(start_price与喂价资产不符时任何比较都是荒谬值 → 最早拦)
+            # 7-17: ETH 在 eth_enabled 时放行, 但只走下方狙击路径(狙击后 continue 拦在信号层之前)
+            _asset = getattr(market, "asset", "btc")
+            if _asset not in ("btc", "eth"):
                 continue
+            if _asset == "eth" and self.eth_chainlink_feed is None:
+                continue  # ETH仅录制(eth_enabled=false): 绝不入场/算信号/狙击
 
-            # ====== LAG_SNIPER 滞后狙击(7-12): BTC已动而报价未跟 → FAK吃单 ======
+            # ====== LAG_SNIPER 滞后狙击(7-12): 现货已动而报价未跟 → FAK吃单 ======
             # 独立于信号路径。exclusive 的 continue 在下方 sig 计算之后(保持TUI显示+聚合器状态热, review#2)。
             if self._lag_cfg.get("enabled") and can_trade and market.interval_minutes == 5 \
                     and not self.pos_mgr.is_settled(market.market_id):
                 _lag_elapsed = market.interval_minutes * 60 - market.seconds_remaining
                 if (self._lag_cfg.get("min_elapsed_s", 150) <= _lag_elapsed
                         <= self._lag_cfg.get("max_elapsed_s", 270) and market.start_price > 0):
-                    # BTC 现价: Chainlink 优先(与开盘价/结算同源, 消除 oracle 分歧), btc_feed 兜底
-                    _lag_px = self.chainlink_feed.get_price() or self.btc_feed.get_price()
+                    # 现价按资产选源(start_price/现价/结算三者必须同源同资产):
+                    #   BTC: Chainlink 优先(消除 oracle 分歧), btc_feed 兜底
+                    #   ETH: eth/usd Chainlink-only, 30s staleness 门(无交易所兜底, 断线即静默)
+                    if _asset == "btc":
+                        _lag_px = self.chainlink_feed.get_price() or self.btc_feed.get_price()
+                    elif not self.eth_chainlink_feed.is_stale(30):
+                        _lag_px = self.eth_chainlink_feed.get_price()
+                    else:
+                        _lag_px = None
                     if _lag_px:
                         _lag_move = 100.0 * (_lag_px - market.start_price) / market.start_price
                         if abs(_lag_move) >= self._lag_cfg.get("min_move_pct", 0.02):
@@ -1343,6 +1384,9 @@ class TradingEngine:
                                 )
                             else:
                                 logger.debug(f"[LAG_SNIPE] 风控拦截: {_l_reason}")
+            # 7-17: ETH 到此为止 — 信号/DD/fv/GTC 路径全部按 BTC 喂价校准, ETH 不可进入
+            if _asset == "eth":
+                continue
             # 计算入场信号（所有市场都计算，供 TUI 显示）
             sig = self.signal_agg.compute(
                 market, self.btc_feed, self.ob_manager, balance=self._balance

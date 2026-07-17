@@ -18,6 +18,7 @@ lag_sniper:
   max_ask: 0.50         # 7-13 0.55→0.50: 23单实盘 — ≤0.50: 8单7胜+$32.9(真滞后=市场报价<掷硬币); >0.50: 15单33%WR-$31(付公平价赌噪音, 死水盘三连亏全在此桶)。ask≤0.50才是滞后错位的定义。原0.60→0.55→0.50
   order_usdc: 5.0       # 每次狙击金额上限(仍受风控allowed约束)
   cooldown_s: 20        # 同市场重试冷却
+  eth_enabled: true     # 7-17: ETH 5min 狙击(4天OB扫描: 可买区52次 WR75% 毛EV+0.297, 4/4天正, ~13次/天)。价带/move/金额与BTC共用本节参数; ETH现价用eth/usd RTDS(Chainlink-only, 断线即静默); 深度薄(中位$34)故$5单是天花板。改此值需重启
 
 strategy:
   min_edge: 0.08          # 最小入场 edge（v10: 0.10→0.08 放宽，低波动期主信号更易触发）
@@ -494,7 +495,7 @@ markets:
   btc_5min: true
   btc_15min: false         # 6-12 关闭：15m 连续多日扣费 -EV（6-09~6-11 净 -$17/-$13/-$16/-$16，WR 45-57%，坏日还放大亏损）。原"M5跨市场需要"已过时（cross_market.enabled=false）。详见 memory project_micro_5m_15m_split_jun09
   btc_1h: true             # May06: 1h 市场仅录制 OB 数据（不交易），未来策略积累
-  eth_5min_record_only: true  # 7-12: ETH 5min 仅录OB(滞后扫描数据采集, 4-5天后验ETH狙击可行性)。main.py三处asset守卫确保绝不交易
+  eth_5min_record_only: true  # 7-12: ETH 5min 市场发现+OB录制总开关(名字是历史遗留)。是否交易由 lag_sniper.eth_enabled 单独控制(7-17起); 本项false则ETH完全不发现/不录/不交易
   scan_interval_s: 10      # 市场扫描间隔（秒）
 
 logging:
