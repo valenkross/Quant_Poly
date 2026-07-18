@@ -184,6 +184,9 @@ class TradingEngine:
         # 滞后狙击配置(7-12): 启动时缓存一次(review#5)。运行中改 exclusive 需重启(review#2)。
         self._lag_cfg = config.get("lag_sniper", {}) or {}
 
+        # 7-18 结算修复: 正在后台轮询Gamma的market集合(防同一market并发spawn多个轮询循环)
+        self._settle_retry_pending: set[str] = set()
+
         # 7-17 ETH狙击: 独立 eth/usd RTDS 实例(与ETH市场结算 oracle 同源)。
         # ETH 无交易所喂价兜底(Chainlink-only): eth feed 断线时 ETH 狙击自然静默, 不误用 BTC 价。
         self.eth_chainlink_feed: Optional[ChainlinkFeed] = None
@@ -636,11 +639,16 @@ class TradingEngine:
         if outcome in ("UP", "DOWN"):
             self._apply_gamma_settlement(market_id, outcome)
             return
-        # Gamma 未就绪（closed=False，结算写入延迟约 20-60s）→ 后台重试，不阻塞扫描循环
-        # 复盘根因：市场关闭后 ~26s 才检测到，此时 Gamma 未更新，fallback Chainlink 当前价
-        # 与链上结算时刻（T=0）价格不同，导致 3 笔 UP 仓位被误判为 WIN（实为 LOSS）
-        logger.info(f"Gamma 未就绪，启动后台重试: 市场={market_id[:20]}")
-        asyncio.create_task(self._settle_with_gamma_retry(market_id, btc_now))
+        # Gamma 未就绪（closed=False，结算写入延迟实测约 5min）→ 后台轮询, 不阻塞扫描循环
+        # 7-18: 去重(review P1) — method 1/2/3 可能为同一market并发触发, 现窗口10min更长,
+        # 防重复spawn多个轮询循环(重复Gamma流量+日志噪音); is_settled已防重复结算, 此处防重复任务。
+        if market_id in self._settle_retry_pending:
+            logger.debug(f"Gamma 重试任务已在跑, 跳过重复spawn: 市场={market_id[:20]}")
+            return
+        logger.info(f"Gamma 未就绪，启动后台轮询(≤10min): 市场={market_id[:20]}")
+        self._settle_retry_pending.add(market_id)
+        _t = asyncio.create_task(self._settle_with_gamma_retry(market_id, btc_now))
+        _t.add_done_callback(lambda _: self._settle_retry_pending.discard(market_id))
 
     def _settle_via_chain_balance(self, market_id: str, outcome: str):
         """链上 token balance 仲裁：查 UP/DOWN 双 token 余额，按 outcome 计算真实兑现。
@@ -806,11 +814,18 @@ class TradingEngine:
             f"P&L=${pos.market_value - pos.cost:+.2f}"
         )
 
+    # 7-18 结算bug修复: Gamma官方是唯一权威(与Polymarket链上结算一致)。
+    # 原4次×30s=120s重试几乎从不成功(实测582单仅1单等到Gamma), 转Chainlink兜底
+    # 用 get_price_at(±60s) 判胜负, 对 razor-thin 单判反(审计: 111单记反6单, 全部记成赢实为输)。
+    # 修法: Gamma 等到底(GAMMA_RETRY_MAX×30s), 一就绪立即结算(正常只占真实延迟槽位);
+    # 兜底降为超长时限后的应急, 且标记待对账(reconcile 安全网会用官方结果纠正)。
+    GAMMA_RETRY_MAX = 20  # 20×30s=600s(10min): Gamma 写入延迟上限, 覆盖绝大多数结算
+
     async def _settle_with_gamma_retry(self, market_id: str, btc_now: Optional[float]) -> None:
-        """后台重试 Gamma 结算，最多 4 次（每次间隔 30s）；全部失败后 fallback Chainlink。"""
+        """后台轮询 Gamma 官方结算直到就绪(最多 GAMMA_RETRY_MAX×30s)；耗尽才应急兜底。"""
         logger = logging.getLogger(__name__)
         try:
-            for attempt in range(4):
+            for attempt in range(self.GAMMA_RETRY_MAX):
                 await asyncio.sleep(30)
                 if self.pos_mgr.is_settled(market_id):
                     return  # 已被其他路径结算，跳出
@@ -819,13 +834,21 @@ class TradingEngine:
                 except Exception:
                     outcome = None
                 if outcome in ("UP", "DOWN"):
-                    logger.info(f"Gamma 重试成功({attempt + 1}/4): 市场={market_id[:20]} 结果={outcome}")
+                    logger.info(
+                        f"Gamma 官方就绪({attempt + 1}/{self.GAMMA_RETRY_MAX}): "
+                        f"市场={market_id[:20]} 结果={outcome}"
+                    )
                     self._apply_gamma_settlement(market_id, outcome)
                     return
-                logger.info(f"Gamma 第{attempt + 1}/4次重试未就绪: 市场={market_id[:20]}")
-            # 4 次重试（共等待 120s）用完 → fallback 旧 Chainlink 判定
+                logger.info(
+                    f"Gamma 第{attempt + 1}/{self.GAMMA_RETRY_MAX}次未就绪: 市场={market_id[:20]}"
+                )
+            # 轮询耗尽(10min, Gamma 真宕机) → 应急 Chainlink 兜底, 醒目标记待对账
             if not self.pos_mgr.is_settled(market_id):
-                logger.warning(f"Gamma 重试耗尽(120s)，fallback Chainlink: 市场={market_id[:20]}")
+                logger.error(
+                    f"[结算-应急兜底] Gamma 10min未就绪, 用Chainlink临时判定(razor-thin可能判反, "
+                    f"reconcile将用官方纠正): 市场={market_id[:20]}"
+                )
                 await self._settle_expired_market(market_id, btc_now)
         except Exception as e:
             logger.error(f"结算重试任务异常: 市场={market_id[:20]} 错误={e}", exc_info=True)
