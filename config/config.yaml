@@ -19,7 +19,7 @@ lag_sniper:
   order_usdc: 10.0      # BTC每次狙击金额上限(仍受风控allowed约束)。7-18 5→10: 100单里程碑(61%WR/+$151.92/全桶+EV/后半程68%)用户批准翻倍; BTC档位深度中位$128无成交压力。200单再评$15-20
   eth_order_usdc: 5.0   # ETH单独size: 深度中位仅$34(p25=$13), $5是成交天花板, 不随BTC加仓
   cooldown_s: 20        # 同市场重试冷却
-  eth_enabled: true     # 7-17: ETH 5min 狙击(4天OB扫描: 可买区52次 WR75% 毛EV+0.297, 4/4天正, ~13次/天; dryrun 12单83%)。价带/move与BTC共用; ETH现价用eth/usd RTDS(Chainlink-only, 断线即静默)。改此值需重启
+  eth_enabled: false    # 7-19 停用(true→false): 实盘0W6L -$26.18。扫描75%/dryrun83%未复现——薄簿(中位$34)致adverse fill(2单便宜成交@0.30-0.32=触发后1s内ask暴跌, 吃到刀口)+部分成交。dryrun按限价模拟不含滑点故高估。退回record-only(eth_5min_record_only仍true, 继续收OB)。将来若解决薄簿下单再重启启用
 
 strategy:
   min_edge: 0.08          # 最小入场 edge（v10: 0.10→0.08 放宽，低波动期主信号更易触发）
