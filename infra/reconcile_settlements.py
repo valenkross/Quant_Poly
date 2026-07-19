@@ -75,7 +75,10 @@ for idx, r in enumerate(body):
         "new_outcome": new_outcome, "new_pnl": new_pnl,
     })
     if APPLY:
-        r[8] = f"{new_amt:.4f}"   # amount_usdc(兑现)
+        # 字段索引(0基): 7=amount_usdc(兑现), 8=pnl, 9=outcome
+        # 7-19修: 原误把pnl(r[8])写成兑现额且漏设amount_usdc(r[7]), 致纠正的亏损pnl=0
+        r[7] = f"{new_amt:.4f}"   # 兑现额: 赢=shares, 输=0
+        r[8] = f"{new_pnl:.4f}"   # pnl: 赢=shares-cost, 输=-cost
         r[9] = new_outcome
 
 # 报告
