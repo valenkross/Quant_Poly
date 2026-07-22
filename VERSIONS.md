@@ -14,7 +14,7 @@
 |---|---|
 | 标的 | 纯 BTC(ETH 停用) |
 | 每单金额 | **$10** |
-| min_move_pct | 0.02% |
+| min_move_pct | **0.01%**(7-22稳定版基础上重新调低, 保留min_elapsed 180) |
 | min_elapsed_s | 180 |
 | max_ask | 0.50 |
 | eth_enabled | false(ETH 狙击代码休眠) |
