@@ -15,7 +15,7 @@
 | 项 | 值 |
 |---|---|
 | 标的 | 纯 BTC(ETH 狙击代码**全移除**, 非仅停用) |
-| 每单金额 | **$5**(order_usdc + max_position_usdc 均回 $5) |
+| 每单金额 | **$10**(7-23 回退后用户加仓: order_usdc + max_position_usdc 均改 $10) |
 | min_move_pct | **0.02%** |
 | min_elapsed_s | 180 |
 | max_ask | 0.50 |
