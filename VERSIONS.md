@@ -1,28 +1,29 @@
 # 版本记录 — 滞后狙击器 (Lag Sniper)
 
-> 记录每个打标签的版本 + 关键里程碑提交。最后更新: 2026-07-22
+> 记录每个打标签的版本 + 关键里程碑提交。最后更新: 2026-07-23
 > 回退命令: `git checkout <标签名>` → rsync src/ config/ 到服务器 → 重启进程
 > 服务器一键回退脚本: `bash /home/ubuntu/rollback.sh` (回 v2.0) 或对应快照目录
 
 ---
 
-## 🟢 当前实盘版本: v2.4-stable-jul22
+## 🟢 当前实盘版本: v2.0-lag-sniper (7-23 用户完整回退)
 
-**commit** `53cace2` · 2026-07-22 · **稳定版(用户回退目标)**
+**revert commit** `c034cca` · 2026-07-23 · **完整回退到 v2.0 纯BTC里程碑版(逐字节)**
+
+用户 7-23 决定**完整**回退到 v2.0(不是只回参数): `git checkout cdd64a9 -- src/ config/config.yaml` → src/+config 逐字节=cdd64a9 → 部署重启。进程 924444 起, 余额 $197.75。
 
 | 项 | 值 |
 |---|---|
-| 标的 | 纯 BTC(ETH 停用) |
-| 每单金额 | **$10** |
-| min_move_pct | **0.01%**(7-22稳定版基础上重新调低, 保留min_elapsed 180) |
+| 标的 | 纯 BTC(ETH 狙击代码**全移除**, 非仅停用) |
+| 每单金额 | **$5**(order_usdc + max_position_usdc 均回 $5) |
+| min_move_pct | **0.02%** |
 | min_elapsed_s | 180 |
 | max_ask | 0.50 |
-| eth_enabled | false(ETH 狙击代码休眠) |
 | eth_5min_record_only | true(仍录制 ETH OB) |
-| 结算修复 | ✅ 有(等 Gamma 官方到底) |
-| 对账修复 | ✅ 有(reconcile 字段修复) |
+| 结算修复 | ❌ **回退丢失**(v2.0 是 4×30s=120s→Chainlink fallback, razor-thin 判反 bug 回归 — 用户接受"先不管") |
+| 对账修复 | ✅ 保留(infra/reconcile_settlements.py 未 revert, 独立审计 cron, 反可事后抓回被误记结算) |
 
-**含义**: 从实验版回滚了 2 个实验参数(min_move、min_elapsed),保留所有 bug 修复 + $10 加仓。参数都是 8 天扫描验证过的值。
+**含义**: 用户要精确回到 7-13 那版验证过的纯 BTC 里程碑代码(89单60.7%+$135.50 5/5天全正), 暂不管结算/对账两个 bug。运行系统(src/+config)逐字节=cdd64a9; 唯一保留的后 v2.0 文件是 infra/reconcile 审计脚本(不在交易主循环, 是重新引入的结算 bug 的事后安全网)。history 保留在 eth-sniper 分支, 想再前进直接 checkout 后续 commit。
 
 ---
 
@@ -44,7 +45,12 @@
 - 实验内容: min_move 降到 0.01(回测支撑)、min_elapsed 150 A/B(赌一把,168s 唯一数据点亏损)
 - 用途: 保存实验状态,想重启实验随时 checkout
 
-### v2.4-stable-jul22 — 稳定版(当前实盘) ⬆见上
+### v2.4-stable-jul22 — 稳定版(已被 7-23 回退取代)
+**commit** `53cace2`(+ `b1c5d18` min_move 0.01)· 2026-07-22
+- ETH 停用 · **$10** · min_move 0.01 · min_elapsed 180 · max_ask 0.50 · 含结算+对账修复
+- 用途: 想回到"带修复的 $10 版",checkout `b1c5d18`
+
+### ⬆ v2.0-lag-sniper — 当前实盘(7-23 完整回退, 见顶部)
 
 ---
 
@@ -66,7 +72,9 @@
 | `2758c50` | — | max_ask 0.49→0.50 改回 + 量能信号验证闭环(量能对狙击无用) |
 | `6ca4700` | 7-20 | min_move 0.02→0.01%(8 天回测 + FRESH_S 稳健性支撑) |
 | `8743bf4` | 7-22 | min_elapsed 180→150 A/B · **= v2.3-experiments 标签** |
-| **`53cace2`** | 7-22 | **回退稳定版 · = v2.4-stable 标签(当前实盘)** |
+| **`53cace2`** | 7-22 | **回退稳定版 · = v2.4-stable 标签** |
+| `b1c5d18` | 7-22 | 稳定版基础上 min_move 0.02→0.01(只捡回 min_move 实验) |
+| **`c034cca`** | 7-23 | **完整回退运行系统到 v2.0(用户决定, 暂不管结算/对账bug)· 当前实盘** |
 
 ---
 
