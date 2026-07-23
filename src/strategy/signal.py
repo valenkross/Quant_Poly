@@ -1647,18 +1647,16 @@ class SignalAggregator:
           - 持仓到结算是 5min 二元期权的最优策略（结算支付 $1 或 $0）
           - 只在 spread 窄且有利润时才提前卖出
         """
-        # ====== Hold-to-Settle 持仓：完全跳过所有早退（May16 方案 A）======
-        # 不走 entropy / SPIKE / MEDIUM / HARD_SL / borderline_exit / dynamic_stop
-        # 唯一退出路径：market.is_settled = True（自然到期，由 main.py 结算逻辑接管）
-        # 7-17: 此检查必须在任何 btc_feed 读取之前 — ETH 狙击仓(HTS)也会进本函数,
-        # BTC 喂价对 ETH 市场是串价; HTS 早返回保证 BTC 数学永不触及非 BTC 持仓。
-        if getattr(position, 'hold_to_settlement', False):
-            vol = btc_feed.get_volatility() or self.vol_fallback  # 仅填充展示字段
-            return self._hold_signal(market, position, vol, market.seconds_remaining)
-
         exchange_btc = btc_feed.get_price()
         vol = btc_feed.get_volatility() or self.vol_fallback
         time_remaining = market.seconds_remaining
+
+        # ====== Hold-to-Settle 实验持仓：完全跳过所有早退（May16 方案 A）======
+        # 这类仓位由 HTS 实验创建，刻意承受 -100% 风险换取自然结算 EV
+        # 不走 entropy / SPIKE / MEDIUM / HARD_SL / borderline_exit / dynamic_stop
+        # 唯一退出路径：market.is_settled = True（自然到期，由 main.py 结算逻辑接管）
+        if getattr(position, 'hold_to_settlement', False):
+            return self._hold_signal(market, position, vol, time_remaining)
 
         # ====== 6-21: hold-to-resolution 主开关 ======
         # 普通方向仓(UP/DOWN)全程 hold 到结算, 跳过所有早退(HARD_SL/SPIKE/MEDIUM/TP/ev_reversed)。

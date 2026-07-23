@@ -74,7 +74,7 @@ class MarketScanner:
     SLUG_PREFIX_5M = "btc-updown-5m-"
     SLUG_PREFIX_15M = "btc-updown-15m-"
     SLUG_PREFIX_1H = "btc-updown-1h-"
-    SLUG_PREFIX_ETH_5M = "eth-updown-5m-"  # 7-12录制/7-17狙击: ETH 5min
+    SLUG_PREFIX_ETH_5M = "eth-updown-5m-"  # 7-12: ETH 5min 仅OB录制(滞后扫描数据采集)
 
     def __init__(self, config: dict):
         self.config = config
@@ -82,7 +82,7 @@ class MarketScanner:
         self.enable_5min = config["markets"].get("btc_5min", True)
         self.enable_15min = config["markets"].get("btc_15min", False)
         self.enable_1h = config["markets"].get("btc_1h", False)  # May06: OB 录制用
-        self.enable_eth_5m = config["markets"].get("eth_5min_record_only", False)  # ETH发现总开关(交易由lag_sniper.eth_enabled控制)
+        self.enable_eth_5m = config["markets"].get("eth_5min_record_only", False)  # 7-12: 仅OB录制
         self._session: Optional[aiohttp.ClientSession] = None
         self._markets: dict[str, Market] = {}  # market_id → Market
 

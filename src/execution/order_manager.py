@@ -2523,9 +2523,8 @@ class OrderManager:
             self._lag_snipe_last[market_id] = now
             return False
         self._lag_snipe_last[market_id] = now  # 成败均冷却, 防每tick重试
-        _asset_tag = getattr(market, "asset", "btc").upper()  # 7-17: ETH扩展后日志区分资产
         logger.info(
-            f"[LAG_SNIPE] 触发: {_asset_tag} {direction} move={move_pct:+.3f}% ask={ask:.2f} "
+            f"[LAG_SNIPE] 触发: {direction} move={move_pct:+.3f}% ask={ask:.2f} "
             f"→ FAK {shares}份 @{price:.2f} 市场={market_id[:16]}"
         )
         result = await self.client.place_limit_order(
@@ -2567,7 +2566,7 @@ class OrderManager:
             signal_source="lag_sniper",
         )
         logger.info(
-            f"[LAG_SNIPE] ✅成交: {_asset_tag} {direction} {filled_shares}份 @{actual_price:.3f} "
+            f"[LAG_SNIPE] ✅成交: {direction} {filled_shares}份 @{actual_price:.3f} "
             f"市场={market_id[:16]}"
         )
         return True
