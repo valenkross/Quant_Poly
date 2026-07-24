@@ -20,7 +20,7 @@
 | min_elapsed_s | 180 |
 | max_ask | 0.50 |
 | eth_5min_record_only | true(仍录制 ETH OB) |
-| 结算修复 | ❌ **回退丢失**(v2.0 是 4×30s=120s→Chainlink fallback, razor-thin 判反 bug 回归 — 用户接受"先不管") |
+| 结算修复 | ✅ **7-24 重放回来**(commit `4a35e06`: GAMMA_RETRY_MAX=20 等 Gamma 官方到底; 原回退丢失, 用户后决定修回) |
 | 对账修复 | ✅ 保留(infra/reconcile_settlements.py 未 revert, 独立审计 cron, 反可事后抓回被误记结算) |
 
 **含义**: 用户要精确回到 7-13 那版验证过的纯 BTC 里程碑代码(89单60.7%+$135.50 5/5天全正), 暂不管结算/对账两个 bug。运行系统(src/+config)逐字节=cdd64a9; 唯一保留的后 v2.0 文件是 infra/reconcile 审计脚本(不在交易主循环, 是重新引入的结算 bug 的事后安全网)。history 保留在 eth-sniper 分支, 想再前进直接 checkout 后续 commit。
