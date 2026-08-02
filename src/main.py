@@ -42,6 +42,7 @@ from src.strategy.arbitrage import ArbitrageDetector
 from src.strategy.async_arb_v2 import AsyncArbDetector
 from src.execution.async_arb_executor import AsyncArbExecutor
 from src.strategy.signal import Signal, SignalAggregator
+from src.strategy.momentum_rider import MomentumRider
 from src.ui.dashboard import Dashboard, LogBuffer
 from src.monitoring.network_monitor import NetworkMonitor
 
@@ -183,6 +184,11 @@ class TradingEngine:
 
         # 滞后狙击配置(7-12): 启动时缓存一次(review#5)。运行中改 exclusive 需重启(review#2)。
         self._lag_cfg = config.get("lag_sniper", {}) or {}
+        # 突破追踪配置(8-02): 大位移方向确认追单, 与lag_sniper互补
+        self._brk_cfg = config.get("breakout_entry", {}) or {}
+
+        # OB Momentum Rider: 窗口内价格动量追踪
+        self.momentum_rider = MomentumRider(config)
 
         # 7-18 结算修复: 正在后台轮询Gamma的market集合(防同一market并发spawn多个轮询循环)
         self._settle_retry_pending: set[str] = set()
@@ -1345,6 +1351,65 @@ class TradingEngine:
             if getattr(market, "asset", "btc") != "btc":
                 continue
 
+            # ====== MOMENTUM_RIDER OB动量追踪: 持续喂数据 + t=150s 检查信号 ======
+            if self.momentum_rider.enabled and can_trade and market.interval_minutes == 5 \
+                    and not self.pos_mgr.is_settled(market.market_id):
+                _mr_elapsed = market.interval_minutes * 60 - market.seconds_remaining
+                # 持续追踪两个 token 的 ask 轨迹
+                for _mr_tid in (market.token_id_up, market.token_id_down):
+                    _mr_book = self.ob_manager.get_book(_mr_tid)
+                    if _mr_book and _mr_book.best_ask:
+                        _mr_ask_sz = 0.0
+                        if _mr_book.asks:
+                            _mr_ask_sz = float(_mr_book.asks[0].size)
+                        self.momentum_rider.track_ask(
+                            market.market_id, _mr_tid, _mr_elapsed,
+                            float(_mr_book.best_ask), _mr_ask_sz,
+                        )
+                # t≈150s 时检查信号
+                _mr_sig = self.momentum_rider.check_signal(
+                    market.market_id, market.token_id_up, market.token_id_down,
+                    _mr_elapsed,
+                    btc_direction_up=None,  # streak 由下方 CL 判断
+                )
+                if _mr_sig:
+                    # Streak 确认: 用 CL 价格回算前 N 个窗口方向
+                    if self.momentum_rider.min_streak > 0 and market.start_price > 0:
+                        _mr_cl_now = self.chainlink_feed.get_price() or self.btc_feed.get_price()
+                        if _mr_cl_now:
+                            # 当前窗口方向
+                            _mr_btc_up_now = _mr_cl_now >= market.start_price
+                            # 回算前几个窗口方向 (CL feed 有历史价格)
+                            _mr_streak_count = 0
+                            _mr_epoch_s = market.interval_minutes * 60
+                            for _mr_offset in range(1, self.momentum_rider.min_streak + 3):
+                                _mr_prev_start = self.chainlink_feed.get_price_at_offset(
+                                    _mr_offset * _mr_epoch_s
+                                )
+                                _mr_prev_end = self.chainlink_feed.get_price_at_offset(
+                                    (_mr_offset - 1) * _mr_epoch_s
+                                )
+                                if _mr_prev_start and _mr_prev_end:
+                                    _mr_prev_up = _mr_prev_end >= _mr_prev_start
+                                    if _mr_prev_up == (_mr_sig.direction == "UP"):
+                                        _mr_streak_count += 1
+                                    else:
+                                        break
+                                else:
+                                    break
+                            if _mr_streak_count < self.momentum_rider.min_streak:
+                                _mr_sig = None  # streak 不足, 取消信号
+                    if _mr_sig:
+                        _mr_ok, _mr_size, _mr_reason = self.risk_mgr.check_order(
+                            market.market_id, self.momentum_rider.order_usdc
+                        )
+                        if _mr_ok:
+                            await self.order_mgr.try_momentum_snipe(
+                                market, _mr_sig, _mr_size
+                            )
+                        else:
+                            logger.debug(f"[MOMENTUM] 风控拦截: {_mr_reason}")
+
             # ====== LAG_SNIPER 滞后狙击(7-12): BTC已动而报价未跟 → FAK吃单 ======
             # 独立于信号路径。exclusive 的 continue 在下方 sig 计算之后(保持TUI显示+聚合器状态热, review#2)。
             if self._lag_cfg.get("enabled") and can_trade and market.interval_minutes == 5 \
@@ -1366,6 +1431,28 @@ class TradingEngine:
                                 )
                             else:
                                 logger.debug(f"[LAG_SNIPE] 风控拦截: {_l_reason}")
+
+            # ====== BREAKOUT_ENTRY 突破追踪(8-02): 大位移+高ask方向确认追单 ======
+            # 与lag_sniper互补: lag打ask≤0.49; breakout打ask 0.50-0.75(方向确定但价高)
+            if self._brk_cfg.get("enabled") and can_trade and market.interval_minutes == 5 \
+                    and not self.pos_mgr.is_settled(market.market_id):
+                _brk_elapsed = market.interval_minutes * 60 - market.seconds_remaining
+                if (self._brk_cfg.get("min_elapsed_s", 180) <= _brk_elapsed
+                        <= self._brk_cfg.get("max_elapsed_s", 270) and market.start_price > 0):
+                    _brk_px = self.chainlink_feed.get_price() or self.btc_feed.get_price()
+                    if _brk_px:
+                        _brk_move = 100.0 * (_brk_px - market.start_price) / market.start_price
+                        if abs(_brk_move) >= self._brk_cfg.get("min_move_pct", 0.03):
+                            _b_ok, _b_size, _b_reason = self.risk_mgr.check_order(
+                                market.market_id, self._brk_cfg.get("order_usdc", 5.0)
+                            )
+                            if _b_ok:
+                                await self.order_mgr.try_breakout_entry(
+                                    market, _brk_move, _b_size
+                                )
+                            else:
+                                logger.debug(f"[BREAKOUT] 风控拦截: {_b_reason}")
+
             # 计算入场信号（所有市场都计算，供 TUI 显示）
             sig = self.signal_agg.compute(
                 market, self.btc_feed, self.ob_manager, balance=self._balance

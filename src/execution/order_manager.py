@@ -151,6 +151,13 @@ class OrderManager:
         self.lag_snipe_order_usdc = float(_lag.get("order_usdc", 5.0))
         self.lag_snipe_cooldown_s = float(_lag.get("cooldown_s", 20.0))
         self._lag_snipe_last: dict[str, float] = {}  # market_id → 上次尝试时刻(成败均冷却)
+        # 突破追踪(8-02): 大位移方向确认追单。依据 1256窗口回测 WR97-100% EV+0.23~0.44/股。
+        _brk = config.get("breakout_entry", {}) or {}
+        self.breakout_min_ask = float(_brk.get("min_ask", 0.50))
+        self.breakout_max_ask = float(_brk.get("max_ask", 0.75))
+        self.breakout_order_usdc = float(_brk.get("order_usdc", 5.0))
+        self.breakout_cooldown_s = float(_brk.get("cooldown_s", 10.0))
+        self._breakout_last: dict[str, float] = {}  # market_id → 上次尝试时刻
         # 入场价格上限 — 只在 token ≤ 此价格时入场（确保赔率平衡）
         self.max_entry_price = config["execution"].get("max_entry_price", 0.88)
         # 入场价格下限 — 低于此价市场共识不足（50/50区间），止损也难触发
@@ -2567,6 +2574,181 @@ class OrderManager:
         )
         logger.info(
             f"[LAG_SNIPE] ✅成交: {direction} {filled_shares}份 @{actual_price:.3f} "
+            f"市场={market_id[:16]}"
+        )
+        return True
+
+    async def try_momentum_snipe(self, market, mr_signal, allowed_size_usdc: float) -> bool:
+        """OB Momentum Rider 入场: 窗口内价格动量追踪 → FAK 买入持有到结算。
+
+        依据: 30天OB回测 精炼参数 WR78.3% EV+0.231/股。
+        与 lag_snipe 类似但信号源不同: lag=报价滞后, momentum=定价不足。
+        """
+        market_id = market.market_id
+        if self.pos_mgr.is_settled(market_id) or self.pos_mgr.get_position(market_id):
+            return False
+        if market_id in self._active_orders or market_id in self._gtc_orders:
+            return False
+
+        direction = mr_signal.direction
+        token_id = mr_signal.token_id
+        book = self.ob_manager.get_book(token_id) if self.ob_manager else None
+        if not book or not book.best_ask:
+            return False
+
+        ask = float(book.best_ask)
+        # 价格带检查(与回测参数一致)
+        if not (0.48 <= ask <= 0.62):  # 略宽于回测参数, 容忍实时滑动
+            logger.debug(f"[MOMENTUM] ask={ask:.3f} 超出价带 市场={market_id[:16]}")
+            return False
+
+        # 深度检查
+        price = round(min(ask + 0.01, 0.62) / self.price_tick) * self.price_tick
+        size_usdc = min(float(allowed_size_usdc), 10.0)
+        shares = int(size_usdc / price) if price > 0 else 0
+        if shares < MIN_SHARES or shares * price < MIN_ORDER_USDC:
+            return False
+        depth = sum(
+            float(lvl.size) for lvl in (book.asks or [])
+            if float(lvl.price) <= price
+        )
+        if depth < shares:
+            logger.info(f"[MOMENTUM] 深度不足 depth={depth:.0f} < {shares} 市场={market_id[:16]}")
+            return False
+
+        logger.info(
+            f"[MOMENTUM] 触发: {direction} v={mr_signal.velocity:.3f} ask={ask:.3f} "
+            f"streak={mr_signal.streak} → FAK {shares}份 @{price:.2f} 市场={market_id[:16]}"
+        )
+        result = await self.client.place_limit_order(
+            token_id=token_id,
+            side="BUY",
+            price=price,
+            size=shares,
+        )
+        if not result:
+            logger.info(f"[MOMENTUM] FAK 未成交/失败 市场={market_id[:16]}")
+            return False
+        if result.size_matched <= 0:
+            logger.error(f"[MOMENTUM] result非None但size_matched=0 市场={market_id[:16]}")
+            return False
+
+        filled_shares = result.size_matched
+        actual_price = result.avg_fill_price if result.avg_fill_price > 0 else price
+        market_slug = getattr(market, "slug", "") or ""
+        order = ActiveOrder(
+            order_id=result.order_id,
+            market_id=market_id,
+            token_id=token_id,
+            side="BUY",
+            price=actual_price,
+            size=filled_shares,
+            direction=direction,
+            signal_score=mr_signal.velocity,
+            slug=market_slug,
+        )
+        self._active_orders[market_id] = order
+        self.pos_mgr.record_fill(
+            market_id=market_id,
+            token_id=token_id,
+            direction=direction,
+            shares=filled_shares,
+            fill_price=actual_price,
+            slug=market_slug,
+            hold_to_settlement=True,
+            signal_source="momentum_rider",
+        )
+        logger.info(
+            f"[MOMENTUM] ✅成交: {direction} {filled_shares}份 @{actual_price:.3f} "
+            f"市场={market_id[:16]}"
+        )
+        return True
+
+    async def try_breakout_entry(self, market, move_pct: float, allowed_size_usdc: float) -> bool:
+        """突破追踪入场(8-02): BTC大位移后方向确认, 顺向token已调价但仍可追 → FAK买入持有到结算。
+
+        依据: 1256窗口回测(8天OB) BTC move≥0.03%@t=225s, 顺向WR=97-100% EV+0.23~0.44/股。
+        与lag_snipe互补: lag打ask≤0.49(MM打盹); breakout打ask 0.50-0.75(方向确定)。
+        自带闸门(价带/深度/冷却/持仓查重), 不走信号路径。
+        """
+        market_id = market.market_id
+        if self.pos_mgr.is_settled(market_id) or self.pos_mgr.get_position(market_id):
+            return False
+        if market_id in self._active_orders or market_id in self._gtc_orders:
+            return False
+        now = _time.time()
+        if now - self._breakout_last.get(market_id, 0.0) < self.breakout_cooldown_s:
+            return False
+        if move_pct == 0.0:
+            return False
+        direction = "UP" if move_pct > 0 else "DOWN"
+        token_id = market.token_id_up if direction == "UP" else market.token_id_down
+        book = self.ob_manager.get_book(token_id) if self.ob_manager else None
+        if not book or not book.best_ask:
+            return False
+        ask = float(book.best_ask)
+        if not (self.breakout_min_ask <= ask <= self.breakout_max_ask):
+            return False
+        # 深度: ask+1c 内可吃量必须覆盖目标股数
+        price = round(min(ask + 0.01, self.breakout_max_ask) / self.price_tick) * self.price_tick
+        size_usdc = min(float(allowed_size_usdc), self.breakout_order_usdc)
+        shares = int(size_usdc / price) if price > 0 else 0
+        if shares < MIN_SHARES or shares * price < MIN_ORDER_USDC:
+            return False
+        depth = sum(
+            float(lvl.size) for lvl in (book.asks or [])
+            if float(lvl.price) <= price
+        )
+        if depth < shares:
+            logger.info(
+                f"[BREAKOUT] 深度不足 depth={depth:.0f} < {shares} 市场={market_id[:16]}"
+            )
+            self._breakout_last[market_id] = now
+            return False
+        self._breakout_last[market_id] = now
+        logger.info(
+            f"[BREAKOUT] 触发: {direction} move={move_pct:+.3f}% ask={ask:.2f} "
+            f"→ FAK {shares}份 @{price:.2f} 市场={market_id[:16]}"
+        )
+        result = await self.client.place_limit_order(
+            token_id=token_id,
+            side="BUY",
+            price=price,
+            size=shares,
+        )
+        if not result:
+            logger.info(f"[BREAKOUT] FAK 未成交/失败 市场={market_id[:16]}")
+            return False
+        if result.size_matched <= 0:
+            logger.error(f"[BREAKOUT] result非None但size_matched=0 市场={market_id[:16]}")
+            return False
+        filled_shares = result.size_matched
+        actual_price = result.avg_fill_price if result.avg_fill_price > 0 else price
+        market_slug = getattr(market, "slug", "") or ""
+        order = ActiveOrder(
+            order_id=result.order_id,
+            market_id=market_id,
+            token_id=token_id,
+            side="BUY",
+            price=actual_price,
+            size=filled_shares,
+            direction=direction,
+            signal_score=move_pct,
+            slug=market_slug,
+        )
+        self._active_orders[market_id] = order
+        self.pos_mgr.record_fill(
+            market_id=market_id,
+            token_id=token_id,
+            direction=direction,
+            shares=filled_shares,
+            fill_price=actual_price,
+            slug=market_slug,
+            hold_to_settlement=True,
+            signal_source="breakout_entry",
+        )
+        logger.info(
+            f"[BREAKOUT] ✅成交: {direction} {filled_shares}份 @{actual_price:.3f} "
             f"市场={market_id[:16]}"
         )
         return True
