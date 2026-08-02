@@ -55,7 +55,7 @@ class ChainlinkFeed:
         self._last_updated: float = 0.0   # Data Streams 推送时间戳（秒）
         self._last_fetched: float = 0.0   # 本地收到消息的时间
         # 存储 (local_time: float, price: float) 对，用于历史价格查询
-        self._price_history: deque = deque(maxlen=300)  # ~300s 历史（取决于推送频率）
+        self._price_history: deque = deque(maxlen=2000)  # ~33min 历史（支持 streak 回算）
         self._running = False
         self._task: Optional[asyncio.Task] = None
 
@@ -203,3 +203,8 @@ class ChainlinkFeed:
         if abs(best_ts - target_ts) <= max_delta_s:
             return best_price
         return None
+
+    def get_price_at_offset(self, offset_s: float, max_delta_s: float = 60.0) -> Optional[float]:
+        """返回 offset_s 秒前的 CL 价格。offset_s=300 表示 5min 前。"""
+        target = time.time() - offset_s
+        return self.get_price_at(target, max_delta_s)
