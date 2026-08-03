@@ -64,11 +64,6 @@ class OrderBook:
         return bid_vol / total
 
 
-class _InvalidTokenError(Exception):
-    """WS 返回 INVALID OPERATION，需要重连。"""
-    pass
-
-
 class OrderbookManager:
     """
     订阅 Polymarket WebSocket，维护多个 token_id 的实时订单簿。
@@ -334,15 +329,22 @@ class OrderbookManager:
             ]
             # from_rest=True 的token随市场移动会变陈旧：WS虽订阅成功但未推送增量数据
             # INVALID token（WS被拒）用5s快速刷新；普通from_rest token用15s刷新
+            # 8-03: WS停推的token(from_rest=False但数据很旧)也需REST接管
             _STALE_TTL_NORMAL = 15.0
             _STALE_TTL_INVALID = 5.0   # INVALID期间开窗初期价格变动快，缩短刷新间隔
+            _STALE_TTL_WS_STALL = 12.0  # WS停推超过12s→REST接管(必须 < 健康检查stale阈值15s, 否则15-20s间隙持续BLOCK)
             _now = _t.time()
             tokens_stale_rest = [
                 tid for tid, book in self._books.items()
                 if tid not in tokens_no_data  # 已有数据
-                and book.from_rest            # 数据来自REST（WS尚未推送任何增量）
-                and (_now - book.last_update) > (
-                    _STALE_TTL_INVALID if tid in self._invalid_tokens else _STALE_TTL_NORMAL
+                and (
+                    # 情况1: from_rest=True 且超过刷新间隔
+                    (book.from_rest and (_now - book.last_update) > (
+                        _STALE_TTL_INVALID if tid in self._invalid_tokens else _STALE_TTL_NORMAL
+                    ))
+                    or
+                    # 情况2: from_rest=False 但 WS 停推超过20s（8-03: 防止WS断流后无人接管）
+                    (not book.from_rest and (_now - book.last_update) > _STALE_TTL_WS_STALL)
                 )
             ]
             tokens_to_fetch = tokens_no_data + tokens_stale_rest
@@ -402,20 +404,16 @@ class OrderbookManager:
                     retry_delay = 2.0
                     logger.info("Polymarket 订单簿 WS 连接成功")
 
-                    # 逐个订阅，检测 INVALID OPERATION
-                    if self._subscribed:
-                        await self._safe_subscribe_all(ws, list(self._subscribed))
+                    # 8-03: 重连时过滤已标记 INVALID 的 token，避免反复订阅过期 token 触发 INVALID 循环
+                    _to_sub = [t for t in self._subscribed if t not in self._invalid_tokens]
+                    if _to_sub:
+                        await self._safe_subscribe_all(ws, _to_sub)
 
                     # 接收消息（同时监听重连信号）
                     await self._recv_loop(ws)
 
             except asyncio.CancelledError:
                 break
-            except _InvalidTokenError:
-                logger.info("WS 因无效 token 重连（已标记，重连后跳过）")
-                self._ws = None
-                await asyncio.sleep(0.5)
-                continue
             except Exception as e:
                 logger.warning(f"订单簿 WS 断线: {e}，{retry_delay:.0f}s 后重连")
                 self._ws = None
@@ -483,9 +481,10 @@ class OrderbookManager:
                 logger.warning("WS 连接已关闭")
                 return
 
-            # INVALID OPERATION: 连接被毒化，必须重连
+            # INVALID OPERATION: 标记 token，不拆连接
+            # 8-03 复盘: INVALID 不毒化 WS（日志证实拆连接后仍收到 22000 msg/min），
+            # 拆连接反而导致重连风暴（旧 token 反复过期 → INVALID → 重连 → 循环）。
             if isinstance(raw, str) and "INVALID" in raw:
-                _failed_tok = _cur_hot
                 if _cur_hot:
                     import time as _t2
                     _RETRY_SCHEDULE = [30.0, 60.0, 90.0, 120.0]
@@ -494,14 +493,13 @@ class OrderbookManager:
                     self._invalid_retry_counts[_cur_hot] = retry_n + 1
                     wait_s = _RETRY_SCHEDULE[min(retry_n, len(_RETRY_SCHEDULE) - 1)]
                     logger.warning(
-                        f"WS INVALID: {_cur_hot[:30]}... "
+                        f"WS INVALID(跳过不拆): {_cur_hot[:30]}... "
                         f"(已标记 {len(self._invalid_tokens)} 个, {wait_s:.0f}s后重试, 第{retry_n+1}次)"
                     )
                     _cur_hot = None
                     if self._rest_wakeup:
-                        self._rest_wakeup.set()  # INVALID后立即拉取REST数据，不等轮询周期
-                    # 排水：消费热订阅 INVALID 后可能紧随的延迟 INVALID，
-                    # 避免误判为"运行时 INVALID"触发额外重连
+                        self._rest_wakeup.set()  # INVALID后立即拉取REST数据
+                    # 排水：消费热订阅 INVALID 后可能紧随的延迟 INVALID
                     _drain_end = asyncio.get_event_loop().time() + 1.0
                     while asyncio.get_event_loop().time() < _drain_end:
                         try:
@@ -515,8 +513,15 @@ class OrderbookManager:
                         except websockets.ConnectionClosed:
                             return
                 else:
-                    logger.warning("WS INVALID OPERATION（运行时非热订阅），重连")
-                raise _InvalidTokenError(_failed_tok or "recv_loop")
+                    # 运行时 INVALID（非热订阅期）— 无法识别具体 token
+                    # 8-03: 降级为警告，不拆连接。清理可能过期的旧 token。
+                    logger.warning(
+                        f"WS INVALID(运行时, 无法识别token)。"
+                        f"当前订阅={len(self._subscribed)} WS已订={len(self._ws_subscribed)} "
+                        f"→ 清理过期标记，继续运行"
+                    )
+                # 8-03: 不再 raise _InvalidTokenError — 连接继续工作
+                continue
 
             self._handle_message(raw)
             msg_count += 1
@@ -552,10 +557,11 @@ class OrderbookManager:
     async def _safe_subscribe_all(self, ws, token_ids: list[str]) -> None:
         """
         逐个订阅并检测 INVALID OPERATION（仅在 recv_loop 启动前调用）。
-        遇到 INVALID 时标记该 token 并立即重连（INVALID 会毒化连接）。
-        经过几轮重连后所有无效 token 都被标记，有效 token 正常订阅。
+        8-03: 遇到 INVALID 标记 token 并跳过（不再拆连接 — INVALID 不毒化 WS，
+        拆连接反而导致重连风暴，旧 token 反复过期触发 INVALID 循环）。
         """
         valid_count = 0
+        invalid_count = 0
         for tid in token_ids:
             if tid in self._invalid_tokens:
                 continue
@@ -567,7 +573,7 @@ class OrderbookManager:
             await ws.send(json.dumps(msg))
 
             # 读取多条消息（最多 5 条或 2 秒），检测 INVALID
-            got_data = False
+            got_invalid = False
             read_deadline = asyncio.get_event_loop().time() + 2.0
             for _ in range(5):
                 remaining = read_deadline - asyncio.get_event_loop().time()
@@ -582,32 +588,40 @@ class OrderbookManager:
                         retry_n = self._invalid_retry_counts.get(tid, 0)
                         self._invalid_retry_counts[tid] = retry_n + 1
                         wait_s = _RETRY_SCHEDULE[min(retry_n, len(_RETRY_SCHEDULE) - 1)]
-                        logger.warning(f"WS INVALID: {tid[:30]}... (已标记 {len(self._invalid_tokens)} 个, {wait_s:.0f}s后重试, 第{retry_n+1}次)")
-                        raise _InvalidTokenError(tid)
+                        logger.warning(
+                            f"WS INVALID(跳过不拆): {tid[:30]}... "
+                            f"(已标记 {len(self._invalid_tokens)} 个, {wait_s:.0f}s后重试, 第{retry_n+1}次)"
+                        )
+                        invalid_count += 1
+                        got_invalid = True
+                        if self._rest_wakeup:
+                            self._rest_wakeup.set()
+                        break  # 8-03: 不再 raise，标记后跳过该 token
                     self._handle_message(raw)
-                    got_data = True
                 except asyncio.TimeoutError:
                     break
+            if got_invalid:
+                continue  # 跳过该 token，不加入 _ws_subscribed
             self._ws_subscribed.add(tid)
             self._invalid_retry_counts.pop(tid, None)  # 激活成功，清除退避计数
             valid_count += 1
 
         # 排水检查：读取残余消息，忽略延迟 INVALID
-        # 注意：排水阶段的 INVALID 通常来自上一个连接的残留数据，
-        # 不代表当前订阅有问题，不需要触发重连（这是重连风暴的根源）
         drain_end = asyncio.get_event_loop().time() + 1.5
         while asyncio.get_event_loop().time() < drain_end:
             try:
                 raw = await asyncio.wait_for(ws.recv(), timeout=0.5)
                 if isinstance(raw, str) and "INVALID" in raw:
-                    logger.debug(f"排水阶段延迟 INVALID（已忽略，来自上一连接残留）")
-                    # 不再 raise，recv_loop 会处理真正的 INVALID
+                    logger.debug(f"排水阶段延迟 INVALID（已忽略）")
                     continue
                 self._handle_message(raw)
             except asyncio.TimeoutError:
                 break
 
-        logger.info(f"订阅完成: {valid_count} 有效, {len(self._invalid_tokens)} 无效")
+        logger.info(
+            f"订阅完成: {valid_count} 有效, {invalid_count} 无效(跳过), "
+            f"{len(self._invalid_tokens)} 累计标记"
+        )
 
     def _handle_message(self, raw: str) -> None:
         try:

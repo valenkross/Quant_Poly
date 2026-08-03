@@ -422,17 +422,9 @@ class SignalAggregator:
                 is_unhealthy = True
                 unhealthy_reason = f"{label}_stale_{age:.1f}s"
                 break
-            try:
-                imb = book.imbalance(depth=5)
-            except Exception:
-                imb = None
-            if imb is not None and (
-                imb <= self.ob_health_extreme_imb
-                or imb >= (1.0 - self.ob_health_extreme_imb)
-            ):
-                is_unhealthy = True
-                unhealthy_reason = f"{label}_imb_{imb:.3f}"
-                break
+            # 8-03: 移除 extreme_imbalance 检查。
+            # 原因: 5分钟二元期权中，BTC单边移动时输的一侧token自然枯竭(imb→0)，
+            # 这是市场正确定价而非数据异常。保留该检查会在策略最需要触发时(BTC大位移)误拦。
 
         if is_unhealthy:
             events.append(now)
