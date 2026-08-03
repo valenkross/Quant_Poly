@@ -186,6 +186,10 @@ class TradingEngine:
         self._lag_cfg = config.get("lag_sniper", {}) or {}
         # 突破追踪配置(8-02): 大位移方向确认追单, 与lag_sniper互补
         self._brk_cfg = config.get("breakout_entry", {}) or {}
+        # 8-03: Breakout位移轨迹 market_id → deque[(ts, move_pct)], 供持续性门使用
+        from collections import deque as _deque_brk
+        self._deque_brk = _deque_brk
+        self._brk_move_hist: dict[str, _deque_brk] = {}
 
         # OB Momentum Rider: 窗口内价格动量追踪
         self.momentum_rider = MomentumRider(config)
@@ -1436,6 +1440,22 @@ class TradingEngine:
             # 与lag_sniper互补: lag打ask≤0.49; breakout打ask 0.50-0.75(方向确定但价高)
             if self._brk_cfg.get("enabled") and can_trade and market.interval_minutes == 5 \
                     and not self.pos_mgr.is_settled(market.market_id):
+                # 8-03 位移轨迹连续采样(从窗口开始, 不只入场窗口内):
+                # 复盘两笔实盘亏损均为"反转后接盘"——触发时的位移是残余量, 实际位移已在收缩。
+                # 清理已结算市场的历史
+                for _mid_done in [k for k, v in self._brk_move_hist.items()
+                                  if not v or self.pos_mgr.is_settled(k)]:
+                    del self._brk_move_hist[_mid_done]
+                _brk_px_t = self.chainlink_feed.get_price() or self.btc_feed.get_price()
+                if _brk_px_t and market.start_price > 0:
+                    import time as _t_brk_h
+                    _mv_t = 100.0 * (_brk_px_t - market.start_price) / market.start_price
+                    _now_h = _t_brk_h.time()
+                    _hist_h = self._brk_move_hist.setdefault(market.market_id, self._deque_brk())
+                    _hist_h.append((_now_h, _mv_t))
+                    _win_h = float(self._brk_cfg.get("move_persist_window_s", 90.0))
+                    while _hist_h and _now_h - _hist_h[0][0] > _win_h:
+                        _hist_h.popleft()
                 _brk_elapsed = market.interval_minutes * 60 - market.seconds_remaining
                 if (self._brk_cfg.get("min_elapsed_s", 180) <= _brk_elapsed
                         <= self._brk_cfg.get("max_elapsed_s", 270) and market.start_price > 0):
@@ -1443,15 +1463,27 @@ class TradingEngine:
                     if _brk_px:
                         _brk_move = 100.0 * (_brk_px - market.start_price) / market.start_price
                         if abs(_brk_move) >= self._brk_cfg.get("min_move_pct", 0.03):
-                            _b_ok, _b_size, _b_reason = self.risk_mgr.check_order(
-                                market.market_id, self._brk_cfg.get("order_usdc", 5.0)
-                            )
-                            if _b_ok:
-                                await self.order_mgr.try_breakout_entry(
-                                    market, _brk_move, _b_size
+                            # 8-03 位移持续性门: |当前位移| 必须 ≥ |近期峰值| × (1-decay_max),
+                            # 否则位移在收缩 = BTC正在反转, 拒绝入场(防接盘)
+                            _hist = self._brk_move_hist.get(market.market_id)
+                            _peak_abs = max((abs(_mv) for _, _mv in _hist), default=0.0) if _hist else 0.0
+                            _decay_max = float(self._brk_cfg.get("move_decay_max", 0.30))
+                            if _peak_abs > 0 and abs(_brk_move) < _peak_abs * (1.0 - _decay_max):
+                                logger.info(
+                                    f"[BREAKOUT] 位移衰减拒入场: |当前|={abs(_brk_move):.3f}% "
+                                    f"< |峰值|={_peak_abs:.3f}%×{1.0 - _decay_max:.2f} "
+                                    f"(位移收缩=反转进行中) 市场={market.market_id[:16]}"
                                 )
                             else:
-                                logger.info(f"[BREAKOUT] 风控拦截: {_b_reason}")
+                                _b_ok, _b_size, _b_reason = self.risk_mgr.check_order(
+                                    market.market_id, self._brk_cfg.get("order_usdc", 5.0)
+                                )
+                                if _b_ok:
+                                    await self.order_mgr.try_breakout_entry(
+                                        market, _brk_move, _b_size
+                                    )
+                                else:
+                                    logger.info(f"[BREAKOUT] 风控拦截: {_b_reason}")
 
             # 计算入场信号（所有市场都计算，供 TUI 显示）
             sig = self.signal_agg.compute(

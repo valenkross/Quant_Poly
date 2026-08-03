@@ -48,6 +48,8 @@ breakout_entry:
   max_ask: 0.75           # 回测0.70-0.85 WR99% EV+0.23; 保守取0.75(EV+0.33)
   order_usdc: 5.0         # 小额验证期
   cooldown_s: 10          # 同市场冷却
+  move_persist_window_s: 90.0  # 8-03 位移持续性门: 回看窗口(秒)
+  move_decay_max: 0.30    # 8-03 |当前位移|<|峰值|×(1-此值)则拒入场(位移收缩=反转中)。复盘: 两笔实盘亏损均为反转后接盘(峰值-0.173%→残余-0.070%时入场)
   min_elapsed_s: 180      # 与lag_sniper相同窗口
   max_elapsed_s: 270
 
