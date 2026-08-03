@@ -1414,6 +1414,27 @@ class TradingEngine:
                         else:
                             logger.info(f"[MOMENTUM] 风控拦截: {_mr_reason}")
 
+            # ====== 位移轨迹连续采样(8-03): Lag/Breakout 共用 ======
+            # 从窗口开始连续采样 |move| 轨迹, 供入场持续性门使用。
+            # 复盘: Breakout两笔+Lag一笔实盘亏损均为"大位移完全回吐后的残余位移入场"。
+            if can_trade and market.interval_minutes == 5 \
+                    and not self.pos_mgr.is_settled(market.market_id):
+                # 清理已结算市场的历史
+                for _mid_done in [k for k, v in self._brk_move_hist.items()
+                                  if not v or self.pos_mgr.is_settled(k)]:
+                    del self._brk_move_hist[_mid_done]
+                _brk_px_t = self.chainlink_feed.get_price() or self.btc_feed.get_price()
+                if _brk_px_t and market.start_price > 0:
+                    import time as _t_brk_h
+                    _mv_t = 100.0 * (_brk_px_t - market.start_price) / market.start_price
+                    _now_h = _t_brk_h.time()
+                    _hist_h = self._brk_move_hist.setdefault(market.market_id, self._deque_brk())
+                    _hist_h.append((_now_h, _mv_t))
+                    _win_h = max(float(self._brk_cfg.get("move_persist_window_s", 90.0)),
+                                 float(self._lag_cfg.get("move_persist_window_s", 90.0)))
+                    while _hist_h and _now_h - _hist_h[0][0] > _win_h:
+                        _hist_h.popleft()
+
             # ====== LAG_SNIPER 滞后狙击(7-12): BTC已动而报价未跟 → FAK吃单 ======
             # 独立于信号路径。exclusive 的 continue 在下方 sig 计算之后(保持TUI显示+聚合器状态热, review#2)。
             if self._lag_cfg.get("enabled") and can_trade and market.interval_minutes == 5 \
@@ -1426,36 +1447,34 @@ class TradingEngine:
                     if _lag_px:
                         _lag_move = 100.0 * (_lag_px - market.start_price) / market.start_price
                         if abs(_lag_move) >= self._lag_cfg.get("min_move_pct", 0.02):
-                            _l_ok, _l_size, _l_reason = self.risk_mgr.check_order(
-                                market.market_id, self._lag_cfg.get("order_usdc", 5.0)
-                            )
-                            if _l_ok:
-                                await self.order_mgr.try_lag_snipe(
-                                    market, _lag_move, _l_size
+                            # 8-03 位移持续性门: 复盘3289635——BTC曾冲到+0.135%后完全回吐,
+                            # 触发时残余+0.021%(仅峰值16%)买UP, 结算DOWN亏$5.08。
+                            # 位移大幅回吐后的残余量≈零线噪声, 报价≤0.49不是错位是公允。
+                            _hist_l = self._brk_move_hist.get(market.market_id)
+                            _peak_l = max((abs(_mv) for _, _mv in _hist_l), default=0.0) if _hist_l else 0.0
+                            _decay_l = float(self._lag_cfg.get("move_decay_max", 0.50))
+                            if _peak_l > 0 and abs(_lag_move) < _peak_l * (1.0 - _decay_l):
+                                logger.info(
+                                    f"[LAG_SNIPE] 位移衰减拒入场: |当前|={abs(_lag_move):.3f}% "
+                                    f"< |峰值|={_peak_l:.3f}%×{1.0 - _decay_l:.2f} "
+                                    f"(位移大幅回吐,残余量≈零线噪声) 市场={market.market_id[:16]}"
                                 )
                             else:
-                                logger.info(f"[LAG_SNIPE] 风控拦截: {_l_reason}")
+                                _l_ok, _l_size, _l_reason = self.risk_mgr.check_order(
+                                    market.market_id, self._lag_cfg.get("order_usdc", 5.0)
+                                )
+                                if _l_ok:
+                                    await self.order_mgr.try_lag_snipe(
+                                        market, _lag_move, _l_size
+                                    )
+                                else:
+                                    logger.info(f"[LAG_SNIPE] 风控拦截: {_l_reason}")
 
             # ====== BREAKOUT_ENTRY 突破追踪(8-02): 大位移+高ask方向确认追单 ======
             # 与lag_sniper互补: lag打ask≤0.49; breakout打ask 0.50-0.75(方向确定但价高)
             if self._brk_cfg.get("enabled") and can_trade and market.interval_minutes == 5 \
                     and not self.pos_mgr.is_settled(market.market_id):
-                # 8-03 位移轨迹连续采样(从窗口开始, 不只入场窗口内):
-                # 复盘两笔实盘亏损均为"反转后接盘"——触发时的位移是残余量, 实际位移已在收缩。
-                # 清理已结算市场的历史
-                for _mid_done in [k for k, v in self._brk_move_hist.items()
-                                  if not v or self.pos_mgr.is_settled(k)]:
-                    del self._brk_move_hist[_mid_done]
-                _brk_px_t = self.chainlink_feed.get_price() or self.btc_feed.get_price()
-                if _brk_px_t and market.start_price > 0:
-                    import time as _t_brk_h
-                    _mv_t = 100.0 * (_brk_px_t - market.start_price) / market.start_price
-                    _now_h = _t_brk_h.time()
-                    _hist_h = self._brk_move_hist.setdefault(market.market_id, self._deque_brk())
-                    _hist_h.append((_now_h, _mv_t))
-                    _win_h = float(self._brk_cfg.get("move_persist_window_s", 90.0))
-                    while _hist_h and _now_h - _hist_h[0][0] > _win_h:
-                        _hist_h.popleft()
+                # 8-03 位移轨迹采样已提升到上方共用块(Lag/Breakout共用 _brk_move_hist)
                 _brk_elapsed = market.interval_minutes * 60 - market.seconds_remaining
                 if (self._brk_cfg.get("min_elapsed_s", 180) <= _brk_elapsed
                         <= self._brk_cfg.get("max_elapsed_s", 270) and market.start_price > 0):
