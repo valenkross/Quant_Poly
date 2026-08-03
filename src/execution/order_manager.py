@@ -2686,6 +2686,16 @@ class OrderManager:
         book = self.ob_manager.get_book(token_id) if self.ob_manager else None
         if not book or not book.best_ask:
             return False
+        # OB新鲜度门(8-02 复盘修): 顺向token必须在最近10s内有更新, 否则报价不可信
+        _ob_age = now - getattr(book, 'last_update', 0.0)
+        if _ob_age > 10.0:
+            logger.info(
+                f"[BREAKOUT] OB陈旧 age={_ob_age:.0f}s > 10s 市场={market_id[:16]}"
+            )
+            return False
+        if getattr(book, 'from_rest', False):
+            logger.debug(f"[BREAKOUT] OB仅REST无WS 市场={market_id[:16]}")
+            return False
         ask = float(book.best_ask)
         if not (self.breakout_min_ask <= ask <= self.breakout_max_ask):
             return False
