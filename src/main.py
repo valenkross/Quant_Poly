@@ -1295,10 +1295,10 @@ class TradingEngine:
                 logger.warning(f"[ARB_V2] tick_arb_v2_lifecycle 异常: {_e_av2t}")
 
         # VPIN 检查
+        # 8-03: 只算当前窗口市场。旧口径含全部~10个活跃市场，临期市场一侧必然枯竭
+        # (0.99/0.01)会把加总失衡推向~1，导致BTC单边移动时(恰是策略想交易时)误杀。
         all_token_ids = []
-        for m in self._active_markets:
-            if getattr(m, "asset", "btc") != "btc":
-                continue  # 7-12: VPIN只依据BTC市场OB(防ETH模式误触发killswitch)
+        for m in current_markets_dict.values():
             all_token_ids.extend([m.token_id_up, m.token_id_down])
         vpin_ok = self.risk_mgr.check_vpin(self.ob_manager, all_token_ids)
 
@@ -1408,7 +1408,7 @@ class TradingEngine:
                                 market, _mr_sig, _mr_size
                             )
                         else:
-                            logger.debug(f"[MOMENTUM] 风控拦截: {_mr_reason}")
+                            logger.info(f"[MOMENTUM] 风控拦截: {_mr_reason}")
 
             # ====== LAG_SNIPER 滞后狙击(7-12): BTC已动而报价未跟 → FAK吃单 ======
             # 独立于信号路径。exclusive 的 continue 在下方 sig 计算之后(保持TUI显示+聚合器状态热, review#2)。
@@ -1430,7 +1430,7 @@ class TradingEngine:
                                     market, _lag_move, _l_size
                                 )
                             else:
-                                logger.debug(f"[LAG_SNIPE] 风控拦截: {_l_reason}")
+                                logger.info(f"[LAG_SNIPE] 风控拦截: {_l_reason}")
 
             # ====== BREAKOUT_ENTRY 突破追踪(8-02): 大位移+高ask方向确认追单 ======
             # 与lag_sniper互补: lag打ask≤0.49; breakout打ask 0.50-0.75(方向确定但价高)
@@ -1451,7 +1451,7 @@ class TradingEngine:
                                     market, _brk_move, _b_size
                                 )
                             else:
-                                logger.debug(f"[BREAKOUT] 风控拦截: {_b_reason}")
+                                logger.info(f"[BREAKOUT] 风控拦截: {_b_reason}")
 
             # 计算入场信号（所有市场都计算，供 TUI 显示）
             sig = self.signal_agg.compute(
