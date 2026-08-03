@@ -43,7 +43,7 @@ lag_sniper:
 # 与lag_sniper互补: lag打ask≤0.49(MM打盹,极稀有); breakout打ask 0.50-0.75(方向确定,频率高)
 breakout_entry:
   enabled: true
-  min_move_pct: 0.035     # 8-02 0.03→0.035: 首单复盘 move=0.030踩线触发后反转亏损, 提高确认度
+  min_move_pct: 0.06      # 8-03 0.035→0.06: 3289349复盘位移在±0.06%内震荡, 0.035落在噪声带内反复触碰。阈值必须超出自然噪声幅度; Lag不受影响(筛选靠价带)
   min_ask: 0.50           # 下限=lag上限(互补不重叠)
   max_ask: 0.75           # 回测0.70-0.85 WR99% EV+0.23; 保守取0.75(EV+0.33)
   order_usdc: 5.0         # 小额验证期
