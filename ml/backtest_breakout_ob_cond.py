@@ -13,13 +13,14 @@ import numpy as np
 from collections import defaultdict
 
 DB = sys.argv[1] if len(sys.argv) > 1 else "/home/ubuntu/Quant_Poly/logs/ob_history_2026-08-03.sqlite"
+CSV_PATH = sys.argv[2] if len(sys.argv) > 2 else "/home/ubuntu/Quant_Poly/logs/regime_price_history.csv"
 MOVE_TH = 0.06
 ASK_LO, ASK_HI = 0.50, 0.75
 SAMPLES = list(range(180, 271, 10))
 
 # === 加载CL 1min价格 ===
 prices = {}
-with open("/home/ubuntu/Quant_Poly/logs/regime_price_history.csv") as f:
+with open(CSV_PATH) as f:
     for line in f:
         p = line.strip().split(",")
         if len(p) == 2:
