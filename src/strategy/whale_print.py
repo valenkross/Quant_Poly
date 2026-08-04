@@ -46,6 +46,9 @@ class WhalePrintShadow:
         wp = config.get("whale_print", {}) or {}
         self.enabled: bool = bool(wp.get("shadow_enabled", True))
         self.size_multiplier: float = float(wp.get("size_multiplier", 5.0))
+        # 8-05 实盘标定: 倍数阈值失效(Binance tick中位数≈0.0001BTC, 5×后14%tick都算大单)
+        # → 改用分位数定义大单(默认 p99 = 最重的 1% tick)
+        self.percentile: float = float(wp.get("percentile", 0.99))
         self.log_cooldown_s: float = float(wp.get("log_cooldown_s", 10.0))
         self._btc_feed = btc_feed
         self._last_log_at: dict[str, float] = {}
@@ -90,12 +93,12 @@ class WhalePrintShadow:
         if not self._cooled_down(market_id):
             return False
 
-        # 采集三个窗口的大单特征
+        # 采集三个窗口的大单特征（分位数阈值，8-05 标定）
         stats = {}
         for sec in _STAT_WINDOWS:
             try:
                 stats[sec] = self._btc_feed.large_trade_stats(
-                    sec, self.size_multiplier
+                    sec, self.size_multiplier, percentile=self.percentile
                 )
             except Exception:
                 stats[sec] = None
@@ -131,6 +134,7 @@ class WhalePrintShadow:
             f"[WhalePrint] 影子样本 market={market_id[:16]} move={move_pct:+.4f}% "
             f"gate={gate_result} 大单净失衡 30s={_g(30.0, 'net_ratio'):+.2f} "
             f"60s={_g(60.0, 'net_ratio'):+.2f} 90s={_g(90.0, 'net_ratio'):+.2f} "
-            f"大单笔数60s={int(_g(60.0, 'count'))} 占比60s={_g(60.0, 'share'):.2f}"
+            f"大单笔数30s={int(_g(30.0, 'count'))} 60s={int(_g(60.0, 'count'))} "
+            f"占比60s={_g(60.0, 'share'):.2f} 阈值={_g(60.0, 'threshold'):.4f}BTC"
         )
         return True

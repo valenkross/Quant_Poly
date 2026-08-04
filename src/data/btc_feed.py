@@ -385,15 +385,18 @@ class BtcFeed:
     # WhalePrint 大单统计（Phase 1, 8-05）
     # ------------------------------------------------------------------
     def large_trade_stats(
-        self, seconds: float, size_multiplier: float = 5.0
+        self, seconds: float, size_multiplier: float = 5.0, percentile: float = 0.99
     ) -> Optional[dict]:
         """
         统计最近 seconds 秒内的大单特征（WhalePrint 影子记录用）。
 
-        大单定义：单笔成交量 ≥ size_multiplier × 近期中位数单笔量。
-        用中位数而非均值：均值本身会被大单抬高，中位数基线更稳。
+        大单定义：单笔成交量 ≥ 近期量分布的 percentile 分位数。
+        8-05 实盘标定：Binance BTC tick 量分布极端右偏（中位数≈0.0001 BTC），
+        倍数阈值（5×中位数≈0.0005）会把 14% tick 都判成大单、占量 97%，
+        特征失去区分度 → 改用分位数定义（p99 = 最重的 1% tick 才算大单）。
+        size_multiplier 参数保留但不再使用（兼容旧配置）。
 
-        Returns（数据不足 < 20 tick 时返回 None）:
+        Returns（基线样本 < 50 tick 或窗口内 < 20 tick 时返回 None）:
           {
             "threshold":   大单判定阈值（volume）,
             "count":       窗口内大单笔数,
@@ -406,14 +409,14 @@ class BtcFeed:
         now = datetime.now(timezone.utc).timestamp()
         cutoff = now - seconds
 
-        # 基线：近期 tick 量中位数（最多取最近 300 笔，含窗口外样本，基线更稳）
-        base_vols = sorted(v for _, _, v, _ in list(self._prices)[-300:])
-        if len(base_vols) < 20:
+        # 基线：近期 tick 量分位数（最近 2000 笔，含窗口外样本，基线更稳）
+        base_vols = sorted(v for _, _, v, _ in list(self._prices)[-2000:])
+        if len(base_vols) < 50:
             return None
-        median_vol = base_vols[len(base_vols) // 2]
-        if median_vol <= 0:
+        idx = min(len(base_vols) - 1, int(len(base_vols) * percentile))
+        threshold = base_vols[idx]
+        if threshold <= 0:
             return None
-        threshold = median_vol * size_multiplier
 
         buy_vol = 0.0
         sell_vol = 0.0

@@ -46,7 +46,8 @@ lag_sniper:
 whale_print:
   shadow_enabled: true      # 影子记录开关(不参与任何决策)
   tick_record_enabled: true # BTC tick 落盘开关(~60-120MB/天)
-  size_multiplier: 5.0      # 大单定义: 单笔量 ≥ 5× 近期中位数单笔量(中位数基线不被大单自身抬高)
+  size_multiplier: 5.0      # [已废弃 8-05] 倍数阈值实测失效, 保留仅为兼容
+  percentile: 0.99          # 大单定义(8-05实盘标定): 单笔量 ≥ 近期2000tick量分布的p99。原倍数法失效: Binance tick中位数≈0.0001BTC, 5×后14%tick都算大单、占量97%, 无区分度
   log_cooldown_s: 10.0      # 同市场影子样本最小间隔(防交易循环刷行)
 
 # === 突破追踪 Breakout Entry (8-02) — 大位移方向确认追单 ===
