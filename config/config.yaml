@@ -39,6 +39,16 @@ lag_sniper:
   move_decay_max: 0.50    # 8-03 |当前位移|<|峰值|×(1-此值)则拒入场。复盘3289635: BTC冲到+0.135%后完全回吐, 残余+0.021%(峰值16%)入场亏$5.08。比Breakout(0.30)宽松: BTC动了站稳不动(当前≈峰值)是Lag的理想场景
   cooldown_s: 5         # 8-02 20→5: 深度不足后5s重试
 
+# === WhalePrint 大单印记 (8-05) — Lag Sniper 辅助信号研究 ===
+# 假设: 大单(impulse)造成的位移会持续, 小单扩散(diffusion)磨过阈值的位移会回归。
+# Phase 1 只记录不决策: Lag 触发点的大单特征写入 logs/whale_print_shadow.csv,
+# BTC tick 全量落盘 logs/btc_ticks_YYYY-MM-DD.sqlite。满一周样本后 Phase 2 做区分度检验。
+whale_print:
+  shadow_enabled: true      # 影子记录开关(不参与任何决策)
+  tick_record_enabled: true # BTC tick 落盘开关(~60-120MB/天)
+  size_multiplier: 5.0      # 大单定义: 单笔量 ≥ 5× 近期中位数单笔量(中位数基线不被大单自身抬高)
+  log_cooldown_s: 10.0      # 同市场影子样本最小间隔(防交易循环刷行)
+
 # === 突破追踪 Breakout Entry (8-02) — 大位移方向确认追单 ===
 # 依据: 1256窗口回测(8天OB): BTC move≥0.03%@t=225s, 顺向token WR=97-100%
 # ask 0.50-0.60 WR97% EV+0.44 | 0.55-0.70 WR99% EV+0.38 | 0.70-0.85 WR99% EV+0.23

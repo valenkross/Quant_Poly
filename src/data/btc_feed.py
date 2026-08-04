@@ -97,6 +97,10 @@ class BtcFeed:
         self.trigger_event: asyncio.Event = asyncio.Event()
         self._last_trigger_ts: float = 0.0
 
+        # tick sink（WhalePrint Phase 1, 8-05）：外部录制器订阅每笔 tick。
+        # 回调签名 (ts, price, volume, side)；只做 append 级操作，禁止阻塞。
+        self._tick_sinks: list = []
+
     async def start(self) -> None:
         self._running = True
         self._ws_task = asyncio.create_task(self._run(), name="btc_feed")
@@ -159,10 +163,19 @@ class BtcFeed:
                 self._vol_short_buf.append(volume)
                 if len(self._prices) <= 3:
                     logger.debug(f"BTC tick #{len(self._prices)}: ${price:,.2f}")
+                for sink in self._tick_sinks:
+                    try:
+                        sink(ts, price, volume, side)
+                    except Exception:
+                        pass  # sink 异常不得影响主数据流
                 if self._vol_trigger_enabled:
                     self._check_volume_trigger(volume)
         except Exception:
             pass
+
+    def register_tick_sink(self, fn) -> None:
+        """注册 tick 订阅回调 fn(ts, price, volume, side)。供 tick 录制器使用。"""
+        self._tick_sinks.append(fn)
 
     def _check_volume_trigger(self, current_vol: float) -> None:
         """
@@ -367,6 +380,68 @@ class BtcFeed:
 
         slope = num / den  # 单位：price/second
         return slope * seconds / mean_p * 100
+
+    # ------------------------------------------------------------------
+    # WhalePrint 大单统计（Phase 1, 8-05）
+    # ------------------------------------------------------------------
+    def large_trade_stats(
+        self, seconds: float, size_multiplier: float = 5.0
+    ) -> Optional[dict]:
+        """
+        统计最近 seconds 秒内的大单特征（WhalePrint 影子记录用）。
+
+        大单定义：单笔成交量 ≥ size_multiplier × 近期中位数单笔量。
+        用中位数而非均值：均值本身会被大单抬高，中位数基线更稳。
+
+        Returns（数据不足 < 20 tick 时返回 None）:
+          {
+            "threshold":   大单判定阈值（volume）,
+            "count":       窗口内大单笔数,
+            "net_ratio":   大单净失衡 (买量-卖量)/(买量+卖量) ∈ [-1,1],
+            "share":       大单量占窗口总量比例 ∈ [0,1],
+          }
+        """
+        if not self._prices:
+            return None
+        now = datetime.now(timezone.utc).timestamp()
+        cutoff = now - seconds
+
+        # 基线：近期 tick 量中位数（最多取最近 300 笔，含窗口外样本，基线更稳）
+        base_vols = sorted(v for _, _, v, _ in list(self._prices)[-300:])
+        if len(base_vols) < 20:
+            return None
+        median_vol = base_vols[len(base_vols) // 2]
+        if median_vol <= 0:
+            return None
+        threshold = median_vol * size_multiplier
+
+        buy_vol = 0.0
+        sell_vol = 0.0
+        total_vol = 0.0
+        count = 0
+        n_ticks = 0
+        for ts, _p, vol, side in self._prices:
+            if ts < cutoff:
+                continue
+            n_ticks += 1
+            total_vol += vol
+            if vol >= threshold:
+                count += 1
+                if side == "buy":
+                    buy_vol += vol
+                else:
+                    sell_vol += vol
+        if n_ticks < 20:
+            return None
+        big_total = buy_vol + sell_vol
+        net_ratio = (buy_vol - sell_vol) / big_total if big_total > 0 else 0.0
+        share = big_total / total_vol if total_vol > 0 else 0.0
+        return {
+            "threshold": threshold,
+            "count": count,
+            "net_ratio": net_ratio,
+            "share": share,
+        }
 
     def buy_vol_ratio(self, seconds: float) -> Optional[float]:
         """

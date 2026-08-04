@@ -33,6 +33,8 @@ from src.data.chainlink_feed import ChainlinkFeed
 from src.data.orderbook import OrderbookManager
 from src.data.sharded_orderbook import ShardedOrderbookManager
 from src.data.ob_recorder import OrderBookRecorder
+from src.data.tick_recorder import BtcTickRecorder
+from src.strategy.whale_print import WhalePrintShadow
 from src.risk.entry_gates import EntryGateContext, GateConfig, check_all_gates, reset_edge_persistence
 from src.discovery.market_scanner import Market, MarketScanner
 from src.execution.order_manager import OrderManager
@@ -146,6 +148,14 @@ class TradingEngine:
             sample_interval_s=config.get("data", {}).get("ob_record_interval_s", 0.5),
             n_levels=config.get("data", {}).get("ob_record_levels", 10),
         )
+        # BTC tick 录制器（WhalePrint Phase 1, 8-05）— 仿 OB recorder，异步背景任务
+        # 目的：为 WhalePrint 回测 + Lag 触发时机 tick 级重放积累历史数据
+        if config.get("whale_print", {}).get("tick_record_enabled", True):
+            self.tick_recorder = BtcTickRecorder(btc_feed=self.btc_feed)
+        else:
+            self.tick_recorder = None
+        # WhalePrint 大单印记影子记录器（只记录不决策，零风险）
+        self.whale_shadow = WhalePrintShadow(config, self.btc_feed)
         # 入场否决门系统（P0+P1，Homerun-inspired，2026-05-04）
         # 11 个 gates，在 risk_mgr 之后、order placement 之前过滤入场
         # 拒绝写入 logs/gate_rejections.sqlite 供离线分析（option B）
@@ -337,6 +347,9 @@ class TradingEngine:
         await self.chainlink_feed.start()
         # L2 OB 录制器启动（数据源就绪后）
         await self.ob_recorder.start()
+        # BTC tick 录制器启动（WhalePrint Phase 1）
+        if self.tick_recorder is not None:
+            await self.tick_recorder.start()
 
         # 等待 BTC 价格就绪（60s 超时，需要至少 3 个 tick）
         for i in range(60):
@@ -447,6 +460,13 @@ class TradingEngine:
             await self.ob_recorder.stop()
         except Exception as e:
             logging.getLogger(__name__).warning(f"OB 录制器停止异常: {e}")
+
+        # 关闭 BTC tick 录制（WhalePrint Phase 1）
+        if self.tick_recorder is not None:
+            try:
+                await self.tick_recorder.stop()
+            except Exception as e:
+                logging.getLogger(__name__).warning(f"BTC tick 录制器停止异常: {e}")
 
         # 关闭数据源 + aiohttp session
         await self.btc_feed.stop()
@@ -1459,16 +1479,33 @@ class TradingEngine:
                                     f"< |峰值|={_peak_l:.3f}%×{1.0 - _decay_l:.2f} "
                                     f"(位移大幅回吐,残余量≈零线噪声) 市场={market.market_id[:16]}"
                                 )
+                                # WhalePrint 影子记录(8-05): 衰减拒入场样本同样 valuable
+                                _book_wp = self.ob_manager.get_book(market.token_id_up)
+                                self.whale_shadow.maybe_log(
+                                    market.market_id, _lag_elapsed, _lag_move, _peak_l,
+                                    (_book_wp.best_ask if _book_wp else None), "decay_reject",
+                                )
                             else:
                                 _l_ok, _l_size, _l_reason = self.risk_mgr.check_order(
                                     market.market_id, self._lag_cfg.get("order_usdc", 5.0)
                                 )
                                 if _l_ok:
+                                    # WhalePrint 影子记录(8-05): 闸门全过样本, 只记录不干预决策
+                                    _book_wp = self.ob_manager.get_book(market.token_id_up)
+                                    self.whale_shadow.maybe_log(
+                                        market.market_id, _lag_elapsed, _lag_move, _peak_l,
+                                        (_book_wp.best_ask if _book_wp else None), "proceed",
+                                    )
                                     await self.order_mgr.try_lag_snipe(
                                         market, _lag_move, _l_size
                                     )
                                 else:
                                     logger.info(f"[LAG_SNIPE] 风控拦截: {_l_reason}")
+                                    _book_wp = self.ob_manager.get_book(market.token_id_up)
+                                    self.whale_shadow.maybe_log(
+                                        market.market_id, _lag_elapsed, _lag_move, _peak_l,
+                                        (_book_wp.best_ask if _book_wp else None), "risk_reject",
+                                    )
 
             # ====== BREAKOUT_ENTRY 突破追踪(8-02): 大位移+高ask方向确认追单 ======
             # 与lag_sniper互补: lag打ask≤0.49; breakout打ask 0.50-0.75(方向确定但价高)
