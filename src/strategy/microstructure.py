@@ -133,26 +133,37 @@ class MicrostructureModel:
     def _acceleration(self, btc_feed: BtcFeed) -> float:
         """
         F2: 价格加速度（动量的变化率）。
-        比较最近 5s 的回报 vs 前一个 5s 的回报。
+        P3-1 (8-06): 改用更长窗口 + 多点采样平均，减少噪声。
+        原实现仅比较 5s vs 10s 差分，单笔 tick 即可主导。
+        新实现: 比较 10s 窗口 vs 前一个 10s 窗口，并取多个窗口对平均。
         返回 [-1, 1]。
         """
-        # 最近 5s 涨幅
-        mom_recent = btc_feed.price_change_pct(5) or 0.0
-        # 10s 前到 5s 前的涨幅（通过差分）
-        mom_10s = btc_feed.price_change_pct(10) or 0.0
-        mom_prev = mom_10s - mom_recent  # 前一个 5s 窗口的近似涨幅
+        # 多窗口对加速度估计: [recent_window, prev_window]
+        # (10s vs 前10s), (15s vs 前15s), (20s vs 前20s)
+        accel_estimates = []
+        for half_s in [10, 15, 20]:
+            mom_recent = btc_feed.price_change_pct(half_s)
+            mom_full = btc_feed.price_change_pct(half_s * 2)
+            if mom_recent is None or mom_full is None:
+                continue
+            mom_prev = mom_full - mom_recent  # 前一个 half_s 窗口的涨幅
+            accel_estimates.append(mom_recent - mom_prev)
 
-        accel = mom_recent - mom_prev
+        if not accel_estimates:
+            return 0.0
 
-        # 归一化
+        # 多窗口平均（减少单窗口噪声）
+        accel = sum(accel_estimates) / len(accel_estimates)
+
+        # 归一化（用 30s 波动率做参考）
         vol_short = btc_feed.get_volatility_short(60)
         if vol_short and vol_short > 0:
-            expected_std = vol_short * math.sqrt(5 / SECONDS_PER_YEAR) * 100
+            expected_std = vol_short * math.sqrt(15 / SECONDS_PER_YEAR) * 100
             if expected_std > 0:
                 z = accel / expected_std
                 return max(-1.0, min(1.0, z / 3.0))
 
-        return max(-1.0, min(1.0, accel * 100))  # 粗糙归一化
+        return max(-1.0, min(1.0, accel * 50))  # 粗糙归一化
 
     def _vol_regime(self, btc_feed: BtcFeed) -> tuple[float, str]:
         """

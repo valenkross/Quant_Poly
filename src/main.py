@@ -1604,10 +1604,14 @@ class TradingEngine:
             # OB重定价保护：fv与市场mid差异>25c说明做市商正在撤单重挂，ask侧空置
             # 此时force_fak提交必然被拒（无对手方），禁用force_fak等OB重新稳定
             _fv_mid_gap = abs((sig.fair_value_up or 0.5) - mid_up)
+            # P3-2 (8-06): 高价区间优先 GTC maker 入场（省 7% taker fee）
+            # 当入场价 ≥ 0.55 时，不强制 FAK，让 GTC 被动挂单成交
+            _implied_entry_price = max(mid_up, 1.0 - mid_up)  # 买入价≈mid或补集
             _is_force_fak = (
                 self.order_mgr.entry_mode == "gtc"
                 and sig.edge >= self.order_mgr.fak_edge_threshold
                 and _fv_mid_gap < 0.25  # fv-mid差异≥25c时OB正在重定价，禁用force_fak
+                and _implied_entry_price < 0.55  # P3-2: 高价入场用GTC省taker费
             )
             # HTS 实验信号强制 FAK：HTS 要求 ask≥0.55，吃单 +1c 成本可控；GTC 挂着可能错过实验额度
             if getattr(sig, 'hold_to_settlement', False):

@@ -1054,6 +1054,12 @@ class SignalAggregator:
         # ====== 信心系数 ======
         confidence = self._compute_confidence(edge_direction, btc_feed, obi_raw)
 
+        # P1-1 (8-06): DOWN 信号 confidence 加成
+        # 实盘471笔: DOWN WR=64.4%+$68 vs UP WR=57.5%-$28, DOWN信号质量显著更高
+        # 可能原因: BTC下跌时Polymarket反应更慢(滞后机会更多), UP追涨更易被市场定价
+        if edge_direction == -1:
+            confidence *= 1.10
+
         # ====== Token 级 OB 健康分（May04 信号质量优化 P1）======
         # 衰减或置零来自 OB 数据不稳定市场的信号置信度
         _ob_health_mult = self._ob_health_multiplier(market, ob_manager)
