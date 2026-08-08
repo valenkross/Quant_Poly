@@ -16,7 +16,7 @@ lag_sniper:
   min_move_pct: 0.02    # BTC距开盘触发线, 单位=百分点(0.02即0.02%≈$12@62k)。与扫描定义一致(mv=100*Δ/开盘价)。真正的筛选靠价带
   min_ask: 0.40         # 报价下限(低于此=市场强烈反对, 扫描WR仅36%)
   max_ask: 0.50         # 7-13 0.55→0.50: 23单实盘 — ≤0.50: 8单7胜+$32.9(真滞后=市场报价<掷硬币); >0.50: 15单33%WR-$31(付公平价赌噪音, 死水盘三连亏全在此桶)。ask≤0.50才是滞后错位的定义。原0.60→0.55→0.50
-  order_usdc: 5.0       # 每次狙击金额上限(仍受风控allowed约束)
+  order_usdc: 10.0      # 8-06: $5→$10, 与microstructure对齐。实盘WR已验证，放大提取EV
   cooldown_s: 20        # 同市场重试冷却
 
 strategy:
@@ -222,7 +222,7 @@ execution:
 
   price_tick: 0.01        # 最小价格步长
   refresh_threshold: 0.02 # 当公允价值偏移超过此值时刷新挂单
-  max_entry_price: 0.60   # 8-06 0.64→0.60: 0.55-0.65区间EV/sh仅+0.018(扣7%taker fee后≈负), 0.65-0.80胜率44%亏-$38。收窄到正EV区
+  max_entry_price: 0.55   # 8-07 0.60→0.55: 8-07实盘26笔中21笔成交在0.55-0.60, WR=42.9% P&L=-$2.2(赔率倒挂: 赢+$1.9输-$3.1需WR>62%保本); 0.49-0.55档WR=80%+$6.4。砍高价负EV档
   min_entry_price: 0.48   # 8-06 0.45→0.48: 0.45-0.50微结构WR56.7%(小样本), 0.50-0.55才是70.7%黄金区
   hold_to_resolution: true  # 6-21验证: 普通UP/DOWN仓全程hold到结算(跳过所有早退)。依据: 信号方向~60%真实准确率(Gamma 363笔), scalp早退把62%方向力毁成40-50%实现胜率。仅dry-run验证中
   high_price_size_threshold: 0.65  # 高价缩仓门槛（0.70→0.65，配合 max_entry_price 0.68）
@@ -294,7 +294,7 @@ execution:
   closing_loss_pct: 0.25            # 临近结算止损：T<90s + BTC确认方向 + 亏损>25% → 强制FAK（忽略spread）
 
 risk:
-  max_position_usdc: 5.0   # 6-24 实盘验证: $20→$5 限Kelly上限。目的=测真实WR非赚钱, 小size撑~30-50笔到地板才有样本(大size 5-6笔烧光测不出)。确认WR~60%+再放大
+  max_position_usdc: 10.0  # 8-06: $5→$10。471笔microstructure 61.1%WR已验证，Kelly上限放大以提取更多EV
   max_total_usdc: 200.0    # 跨所有市场最大总敞口（USDC）
   kelly_fraction: 0.15     # Kelly 系数（1/6.7 Kelly — 更保守，配合高频小额策略）
   stop_loss_pct: 0.20      # 止损阈值（持仓亏损 20% 时平仓）
