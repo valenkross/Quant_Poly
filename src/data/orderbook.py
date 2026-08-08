@@ -257,8 +257,11 @@ class OrderbookManager:
 
         # 检查是否有 token 需要新订阅（不在 WS 上且非无效）
         need_sub = self._subscribed - self._ws_subscribed - set(self._invalid_tokens.keys())
-        if need_sub and new_tokens:
-            logger.info(f"需要热订阅 {len(need_sub)} 个新 token（通知 recv_loop）")
+        # 8-08 修复: 去掉 new_tokens 门。旧缺陷: token 热订阅 INVALID 后 REST 先填入簿数据,
+        # 标记过期后 new_tokens 恒 False → 永不重新热订阅 → 该窗口整段 REST-only(WS活跃=0/4)。
+        # recv_loop 侧已按 _hot_queue/_cur_hot 去重, 重复触发无害。
+        if need_sub:
+            logger.info(f"需要热订阅 {len(need_sub)} 个 token（通知 recv_loop，含 INVALID 退避到期重试）")
             self._needs_reconnect.set()
         # 新增空book时立即唤醒REST补偿，不等20s轮询周期
         if new_tokens and self._rest_wakeup:
@@ -434,8 +437,8 @@ class OrderbookManager:
 
         _hot_queue: list[str] = []      # 待热订阅的 token 队列
         _cur_hot: str | None = None     # 当前正在 INVALID 检测期的 token
-        _hot_expire = 0.0               # 检测期截止时间（超时则确认成功）
-        _hot_sub_sent_at = 0.0          # 热订阅发送时刻，用于过滤 REST 预缓存数据的误确认
+        _hot_expire_wall = 0.0          # 检测期截止时间（墙钟，超时则确认成功）
+        _hot_sub_sent_at = 0.0          # 热订阅发送时刻(墙钟)，用于过滤 REST 预缓存数据的误确认
 
         while self._running:
             # 检查是否有新 token 需要热订阅（不断线，直接发订阅消息）
@@ -456,8 +459,11 @@ class OrderbookManager:
                 _cur_hot = _hot_queue.pop(0)
                 msg = {"type": "subscribe", "channel": "order_book", "assets_ids": [_cur_hot]}
                 await ws.send(json.dumps(msg))
-                _hot_sub_sent_at = asyncio.get_event_loop().time()
-                _hot_expire = _hot_sub_sent_at + 1.5
+                # 8-08 修复: 统一用墙钟(_t.time())。旧缺陷: 此处用 loop.time() 而 book.last_update
+                # 用 time.time(), 两时间基准不可比, L533 比较恒真 → REST 预缓存数据立即误确认
+                # → _cur_hot 被清空 → 真 INVALID 误判为运行时 → 全量重连风暴
+                _hot_sub_sent_at = _time.time()
+                _hot_expire_wall = _hot_sub_sent_at + 1.5
                 logger.info(f"[热订阅] 发送订阅: {_cur_hot[:30]}...")
 
             try:
@@ -473,7 +479,7 @@ class OrderbookManager:
                     )
                     return
                 # 超过检测期仍无 INVALID → 热订阅成功
-                if _cur_hot and asyncio.get_event_loop().time() >= _hot_expire:
+                if _cur_hot and _time.time() >= _hot_expire_wall:
                     logger.info(f"[热订阅] 超时确认成功: {_cur_hot[:30]}...")
                     self._ws_subscribed.add(_cur_hot)
                     self._invalid_retry_counts.pop(_cur_hot, None)
@@ -527,7 +533,13 @@ class OrderbookManager:
             # "运行时非热订阅 INVALID"，触发不必要的全量重连风暴。
             if _cur_hot:
                 book = self._books.get(_cur_hot)
-                if book and (book.bids or book.asks) and book.last_update > _hot_sub_sent_at:
+                # 8-08: 三重过滤防误确认: 非REST来源 + 墙钟严格大于发送时刻 + 有数据
+                if (
+                    book
+                    and (book.bids or book.asks)
+                    and not book.from_rest
+                    and book.last_update > _hot_sub_sent_at
+                ):
                     logger.info(f"[热订阅] 收到WS数据确认成功: {_cur_hot[:30]}...")
                     self._ws_subscribed.add(_cur_hot)
                     self._invalid_retry_counts.pop(_cur_hot, None)
