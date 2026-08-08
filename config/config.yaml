@@ -214,7 +214,7 @@ strategy:
 execution:
   order_size_usdc: 20.0   # 6-22: $10→$20 配合 hold size 验证(深度充足$700+/档)。Kelly 仓位优先
   fixed_order_shares: 0   # 6-28 实验: >0 时每单固定此股数。0=不用(改用下面金额或Kelly)。凯利代码保留
-  fixed_order_usdc: 3.0   # 6-29 实验: >0 时每单≈此USD, 股数=int(usd/价)≥5股最低。优先级低于fixed_order_shares
+  fixed_order_usdc: 0.0   # 8-08: 3.0→0关闭。6-29遗留实验开关绕过Kelly, 导致micro每单硬编码~$3(8-07全部成交$2.65-3.00的真相), Kelly日志$9-10形同虚设。关闭后恢复Kelly sizing(上限$20)
   taker_fee_rate: 0.07    # 6-19: Polymarket taker 费率(crypto/BTC=7%)。公式 shares×rate×p×(1-p); maker免费。pnl已扣此费(净值)
   discord_trade_alerts: true   # 6-24 恢复实盘验证重开
   discord_label: "💰实盘"       # Discord推送前缀, 区分实盘/dry-run; dry-run实例config里改成 "🧪DRY-RUN"
