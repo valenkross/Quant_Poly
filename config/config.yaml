@@ -294,7 +294,7 @@ execution:
   closing_loss_pct: 0.25            # 临近结算止损：T<90s + BTC确认方向 + 亏损>25% → 强制FAK（忽略spread）
 
 risk:
-  max_position_usdc: 10.0  # 8-06: $5→$10。471笔microstructure 61.1%WR已验证，Kelly上限放大以提取更多EV
+  max_position_usdc: 20.0  # 8-08: $10→$20 翻倍。Kelly早已顶满$10上限(日志kelly=$9-10), 实际成交$2.6-3受盘口深度限; 挂单×2可吸收更多对手盘流动性。总敞口上限$200不变
   max_total_usdc: 200.0    # 跨所有市场最大总敞口（USDC）
   kelly_fraction: 0.15     # Kelly 系数（1/6.7 Kelly — 更保守，配合高频小额策略）
   stop_loss_pct: 0.20      # 止损阈值（持仓亏损 20% 时平仓）
