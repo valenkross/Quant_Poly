@@ -351,11 +351,13 @@ class SignalAggregator:
         _cfg = self.config["strategy"].get("lstm_filter", {})
         self.lstm_shadow_mode = bool(_cfg.get("shadow_mode", True))
         self.lstm_min_conf = float(_cfg.get("min_conf", 0.70))
+        # 8-09: chop gate 阈值配置化。原0.05%硬编码在磨底市拦截831次/15h导致零交易
+        self.lstm_gate_chop_pct = float(_cfg.get("gate_chop_pct", 0.05))
         self.lstm_enabled_flag = bool(_cfg.get("enabled", False))
         if self.lstm_enabled_flag and lstm_filter is not None:
             logger.info(
                 f"[LSTM] filter 已激活: shadow_mode={self.lstm_shadow_mode} "
-                f"min_conf={self.lstm_min_conf}"
+                f"min_conf={self.lstm_min_conf} gate_chop_pct={self.lstm_gate_chop_pct}"
             )
 
     def set_lstm_ensemble(self, lstm_ensemble, consensus_min: int) -> None:
@@ -1190,8 +1192,10 @@ class SignalAggregator:
                 _gate_reason = f"hour={_utc_hour}<6 (low-liquidity)"
             else:
                 _btc_5m_pct = btc_feed.price_change_pct(300)
-                if _btc_5m_pct is not None and abs(_btc_5m_pct) < 0.05:
-                    _gate_reason = f"chop |5m_chg|={abs(_btc_5m_pct):.3f}%<0.05%"
+                # 8-09: 阈值配置化, 0.05→0.03。磨底市下0.05%拦831次/15h零交易,
+                # 0.03%仍拒绝真死水(|5m|<$20)但放行微趋势信号
+                if _btc_5m_pct is not None and abs(_btc_5m_pct) < self.lstm_gate_chop_pct:
+                    _gate_reason = f"chop |5m_chg|={abs(_btc_5m_pct):.3f}%<{self.lstm_gate_chop_pct}%"
             if _gate_reason:
                 logger.warning(
                     f"[LSTM_GATE_BLOCK] {direction} 入场被前置 gate 拦截: "

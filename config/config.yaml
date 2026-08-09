@@ -82,6 +82,7 @@ strategy:
     scaler_path: ml/lstm_latest_scaler.pkl
     meta_path: ml/lstm_latest_meta.json
     min_conf: 0.70                       # |p_up - 0.5| ≥ 0.20 才入场（shadow 期不真拦）
+    gate_chop_pct: 0.03                  # 8-09: chop gate阈值 0.05→0.03。磨底市下0.05%拦831次/15h零交易; 0.03%(≈$20)仍拒真死水但放行微趋势
     sample_interval_s: 0.5               # 特征采样节流，匹配训练 0.5s
     lookback: 120                        # 60s 窗口 = 120 × 0.5s
     # Ensemble consensus gate (May 22 D1)：secondary 模型方向投票
