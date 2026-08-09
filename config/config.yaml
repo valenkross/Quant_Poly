@@ -246,7 +246,7 @@ execution:
 
   # GTC Maker 入场策略（方向 C）
   entry_mode: "gtc"          # "gtc"=被动挂单入场 "fak"=主动吃单入场（回退开关）
-  fak_edge_threshold: 0.15   # edge ≥ 此值时强制 FAK 吃单（快速大 edge 场景，GTC 追不上市场）
+  fak_edge_threshold: 0.12   # 8-09: 0.15→0.12 放宽FAK吃单。taker费≈1.7c/股, edge0.12扣费净≈0.10>min_edge0.08留有余量; 解决0.08-0.15区间信号只能GTC干等超时撤单的问题
   fak_retry_slippage: 0.08   # FAK空书失败时，重试价 = 原ask + 此值（最大追价幅度，保证 edge > min_edge）
   gtc_edge_buffer: 0.03      # 挂单价 = fair_value - buffer（确保成交后仍有 edge）
   gtc_max_age_s: 60          # GTC 挂单最长存活（秒），超时撤销
