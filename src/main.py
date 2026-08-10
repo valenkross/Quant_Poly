@@ -1418,27 +1418,52 @@ class TradingEngine:
                     if _spot_px:
                         _spot_move = 100.0 * (_spot_px - market.start_price) / market.start_price
                         if abs(_spot_move) >= self._lag_cfg.get("min_move_pct", 0.02):
-                            _cl_px = self.chainlink_feed.get_price()
-                            _cl_confirm = self._lag_cfg.get("cl_confirm_move_pct", 0.015)
-                            if _cl_px is None:
-                                logger.debug("[LAG_SNIPE] CL价缺失, 本轮跳过(确认锚结算源, 不降级)")
-                            else:
-                                _cl_move = 100.0 * (_cl_px - market.start_price) / market.start_price
-                                if abs(_cl_move) >= _cl_confirm and _spot_move * _cl_move > 0:
-                                    _l_ok, _l_size, _l_reason = self.risk_mgr.check_order(
-                                        market.market_id, self._lag_cfg.get("order_usdc", 5.0)
-                                    )
-                                    if _l_ok:
-                                        await self.order_mgr.try_lag_snipe(
-                                            market, _cl_move, _l_size
-                                        )
-                                    else:
-                                        logger.debug(f"[LAG_SNIPE] 风控拦截: {_l_reason}")
+                            # ====== 8-11 现货极值锚: 开火瞬间现货必须还没反转 ======
+                            # 复盘 3447089: 现货尖峰已掉头, UP ask 6秒内 0.70→0.40 砸穿价带。
+                            # CL 确认是信息链下游, 对反转无预判力(看到的全是过去)——
+                            # 反转检测必须锚现货: 现价从近 W 秒同向极值回撤超 R 成
+                            # → 定性为砸穿反转而非滞后错位, 拦截。FAK 无成交前撤单窗口,
+                            # 等价保护前移到开火决策。成交后仍 HOLD_TO_SETTLE 不反复(8-11 拍板)
+                            _persist_w = self._lag_cfg.get("spot_persist_window_s", 5)
+                            _persist_r = self._lag_cfg.get("spot_persist_max_retrace_ratio", 0.30)
+                            _persist_ok = True
+                            _px_win = [p for _, p in self.btc_feed.get_prices_window(_persist_w)]
+                            if _px_win:
+                                if _spot_move > 0:
+                                    _extreme_leg = max(_px_win) - market.start_price
+                                    _cur_leg = _spot_px - market.start_price
                                 else:
-                                    logger.debug(
-                                        f"[LAG_SNIPE] CL确认未过: spot={_spot_move:+.3f}% "
-                                        f"cl={_cl_move:+.3f}% 确认线={_cl_confirm}% 市场={market.market_id[:16]}"
+                                    _extreme_leg = market.start_price - min(_px_win)
+                                    _cur_leg = market.start_price - _spot_px
+                                if _extreme_leg > 0 and _cur_leg < (1.0 - _persist_r) * _extreme_leg:
+                                    _persist_ok = False
+                                    logger.info(
+                                        f"[LAG_SNIPE] 现货极值锚拦截: spot={_spot_move:+.3f}% "
+                                        f"从近{_persist_w}s极值回撤>{_persist_r:.0%}位移 "
+                                        f"方向={'UP' if _spot_move > 0 else 'DOWN'} 市场={market.market_id[:16]}"
                                     )
+                            if _persist_ok:
+                                _cl_px = self.chainlink_feed.get_price()
+                                _cl_confirm = self._lag_cfg.get("cl_confirm_move_pct", 0.015)
+                                if _cl_px is None:
+                                    logger.debug("[LAG_SNIPE] CL价缺失, 本轮跳过(确认锚结算源, 不降级)")
+                                else:
+                                    _cl_move = 100.0 * (_cl_px - market.start_price) / market.start_price
+                                    if abs(_cl_move) >= _cl_confirm and _spot_move * _cl_move > 0:
+                                        _l_ok, _l_size, _l_reason = self.risk_mgr.check_order(
+                                            market.market_id, self._lag_cfg.get("order_usdc", 5.0)
+                                        )
+                                        if _l_ok:
+                                            await self.order_mgr.try_lag_snipe(
+                                                market, _cl_move, _l_size
+                                            )
+                                        else:
+                                            logger.debug(f"[LAG_SNIPE] 风控拦截: {_l_reason}")
+                                    else:
+                                        logger.debug(
+                                            f"[LAG_SNIPE] CL确认未过: spot={_spot_move:+.3f}% "
+                                            f"cl={_cl_move:+.3f}% 确认线={_cl_confirm}% 市场={market.market_id[:16]}"
+                                        )
             # 计算入场信号（所有市场都计算，供 TUI 显示）
             sig = self.signal_agg.compute(
                 market, self.btc_feed, self.ob_manager, balance=self._balance
