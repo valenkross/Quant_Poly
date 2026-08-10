@@ -619,6 +619,12 @@ class TradingEngine:
         # Gamma 未就绪（closed=False，结算写入延迟约 20-60s）→ 后台重试，不阻塞扫描循环
         # 复盘根因：市场关闭后 ~26s 才检测到，此时 Gamma 未更新，fallback Chainlink 当前价
         # 与链上结算时刻（T=0）价格不同，导致 3 笔 UP 仓位被误判为 WIN（实为 LOSS）
+        # 8-10: 防并发守卫 — 扫描循环每轮都会再触发本方法，不加守卫会堆出多条并行重试链
+        if not hasattr(self, "_settle_retry_inflight"):
+            self._settle_retry_inflight: set = set()
+        if market_id in self._settle_retry_inflight:
+            return
+        self._settle_retry_inflight.add(market_id)
         logger.info(f"Gamma 未就绪，启动后台重试: 市场={market_id[:20]}")
         asyncio.create_task(self._settle_with_gamma_retry(market_id, btc_now))
 
@@ -787,11 +793,16 @@ class TradingEngine:
         )
 
     async def _settle_with_gamma_retry(self, market_id: str, btc_now: Optional[float]) -> None:
-        """后台重试 Gamma 结算，最多 4 次（每次间隔 30s）；全部失败后 fallback Chainlink。"""
+        """后台重试 Gamma 结算，默认 10 次×60s；全部失败后 fallback Chainlink 推断并入待对账队列。"""
         logger = logging.getLogger(__name__)
+        # 8-10: 重试窗口 4×30s(120s)→10×60s。实证 Gamma 结算后 2-3 分钟内才标 closed，
+        # 120s 窗口不够 → 全走 CL 推断兜底，8-09 六笔判反 2 笔虚增 P&L ~$40。
+        _st_cfg = self.config.get("execution", {}).get("settlement", {})
+        attempts = int(_st_cfg.get("gamma_retry_attempts", 10))
+        interval_s = float(_st_cfg.get("gamma_retry_interval_s", 60))
         try:
-            for attempt in range(4):
-                await asyncio.sleep(30)
+            for attempt in range(attempts):
+                await asyncio.sleep(interval_s)
                 if self.pos_mgr.is_settled(market_id):
                     return  # 已被其他路径结算，跳出
                 try:
@@ -799,29 +810,38 @@ class TradingEngine:
                 except Exception:
                     outcome = None
                 if outcome in ("UP", "DOWN"):
-                    logger.info(f"Gamma 重试成功({attempt + 1}/4): 市场={market_id[:20]} 结果={outcome}")
+                    logger.info(f"Gamma 重试成功({attempt + 1}/{attempts}): 市场={market_id[:20]} 结果={outcome}")
                     self._apply_gamma_settlement(market_id, outcome)
                     return
-                logger.info(f"Gamma 第{attempt + 1}/4次重试未就绪: 市场={market_id[:20]}")
-            # 4 次重试（共等待 120s）用完 → fallback 旧 Chainlink 判定
+                logger.info(f"Gamma 第{attempt + 1}/{attempts}次重试未就绪: 市场={market_id[:20]}")
+            # 重试用完 → fallback Chainlink 推断（非权威，入待对账队列等 Gamma 纠错）
             if not self.pos_mgr.is_settled(market_id):
-                logger.warning(f"Gamma 重试耗尽(120s)，fallback Chainlink: 市场={market_id[:20]}")
-                await self._settle_expired_market(market_id, btc_now)
+                logger.warning(
+                    f"Gamma 重试耗尽({attempts}×{interval_s:.0f}s)，fallback Chainlink(待对账): 市场={market_id[:20]}"
+                )
+                await self._settle_expired_market(market_id, btc_now, estimated=True)
         except Exception as e:
             logger.error(f"结算重试任务异常: 市场={market_id[:20]} 错误={e}", exc_info=True)
+        finally:
+            self._settle_retry_inflight.discard(market_id)
         # 绝对兜底：无论上方是否异常，只要持仓还在就强制清零，防止永久阻塞风控
         if not self.pos_mgr.is_settled(market_id):
             logger.warning(f"结算兜底(强制LOSS): 市场={market_id[:20]} — Gamma/Chainlink均失败，防永久阻塞")
-            self.pos_mgr.record_settlement(market_id, False)
+            self.pos_mgr.record_settlement(market_id, False, source="estimated")
             await self.order_mgr.cancel_market_orders(market_id)
 
-    async def _settle_expired_market(self, market_id: str, btc_now: Optional[float]) -> None:
+    async def _settle_expired_market(self, market_id: str, btc_now: Optional[float],
+                                     estimated: bool = False) -> None:
         """
         市场从扫描中消失 → 已结算。
         优先使用 Chainlink 喂价判定胜负（与 Polymarket 链上结算一致），
         Chainlink 不可用时 fallback 到交易所价格。
+
+        estimated=True（8-10）: 调用方为 CL 推断兜底路径（非权威），结算记入
+        待对账队列，后续由 run_settlement_reconcile_loop 用 Gamma outcome 纠错。
         """
         logger = logging.getLogger(__name__)
+        _est_src = "estimated" if estimated else ""
         pos = self.pos_mgr.get_position(market_id)
         if pos is None:
             return  # 该市场没有持仓，无需结算
@@ -830,14 +850,14 @@ class TradingEngine:
         cached_market = self.scanner.get_market(market_id)
         if cached_market is None or cached_market.start_price <= 0:
             logger.warning(f"结算: 市场 {market_id[:20]} 无开盘价，强制结算为LOSS防永久阻塞")
-            self.pos_mgr.record_settlement(market_id, False)
+            self.pos_mgr.record_settlement(market_id, False, source=_est_src)
             await self.order_mgr.cancel_market_orders(market_id)
             return
 
         start_price = cached_market.start_price
         if btc_now is None or btc_now <= 0:
             logger.warning(f"结算: 市场 {market_id[:20]} 无当前BTC价格，强制结算为LOSS防永久阻塞")
-            self.pos_mgr.record_settlement(market_id, False)
+            self.pos_mgr.record_settlement(market_id, False, source=_est_src)
             await self.order_mgr.cancel_market_orders(market_id)
             return
 
@@ -906,6 +926,7 @@ class TradingEngine:
                 market_id, won,
                 actual_pnl_override=pnl,
                 actual_recovered_override=recovered,
+                source=_est_src,
             )
         else:
             # ARB 合成持仓: 链上 token balance 仲裁（Bug 3 fix, May05 #2154087）
@@ -920,7 +941,7 @@ class TradingEngine:
                 )
                 won = chain_won
             else:
-                self.pos_mgr.record_settlement(market_id, won)
+                self.pos_mgr.record_settlement(market_id, won, source=_est_src)
         # 结算后清理该市场的挂单，防止风控仍计数
         await self.order_mgr.cancel_market_orders(market_id)
         # 结算亏损也计入日内亏损限制
@@ -942,6 +963,62 @@ class TradingEngine:
             f"我方={pos.direction} {'✓ WIN' if won else '✗ LOSS'} "
             f"P&L=${pos.market_value - pos.cost:+.2f}"
         )
+
+    async def run_settlement_reconcile_loop(self) -> None:
+        """8-10: 结算对账纠错循环 — CL 推断兜底结算(estimated)后定期查 Gamma 权威 outcome。
+
+        判反则纠错（改写 trades.csv SETTLE 行 + 调整累计 P&L/胜负计数）；
+        超过 reconcile_max_age_h 仍不 closed 则放弃对账（仅日志告警）。
+        背景：8-09 六笔结算全走 CL 兜底，判反 2 笔虚增 P&L ~$40。
+        """
+        logger = logging.getLogger(__name__)
+        _st_cfg = self.config.get("execution", {}).get("settlement", {})
+        interval_s = float(_st_cfg.get("reconcile_interval_s", 300))
+        max_age_h = float(_st_cfg.get("reconcile_max_age_h", 24))
+        logger.info(f"[结算对账] 循环启动: 每{interval_s:.0f}s 查Gamma, 超{max_age_h:.0f}h放弃")
+        while True:
+            try:
+                await asyncio.sleep(interval_s)
+                pending = self.pos_mgr.pending_reconcile_items()
+                if not pending:
+                    continue
+                now_ts = time.time()
+                for mid, item in pending.items():
+                    try:
+                        age_s = now_ts - datetime.fromisoformat(item["ts"]).timestamp()
+                    except Exception:
+                        age_s = 0.0
+                    if age_s > max_age_h * 3600:
+                        logger.warning(
+                            f"[结算对账] Gamma 超{max_age_h:.0f}h未closed，放弃对账: 市场={mid[:20]}"
+                        )
+                        self.pos_mgr.drop_pending_reconcile(mid)
+                        continue
+                    try:
+                        outcome = await self.scanner.fetch_resolved_outcome(mid)
+                    except Exception:
+                        continue
+                    if outcome not in ("UP", "DOWN"):
+                        continue  # 仍未 closed，下轮再查
+                    direction = item.get("direction", "")
+                    if direction in ("UP", "DOWN"):
+                        correct_won = (direction == outcome)
+                    elif direction == "ARB_UP_LEG":
+                        correct_won = (outcome == "UP")
+                    elif direction == "ARB_DOWN_LEG":
+                        correct_won = (outcome == "DOWN")
+                    elif direction in ("ARB", "ARB_V2"):
+                        correct_won = True  # 双腿对冲总有一腿赢
+                    else:
+                        # ARB_V2_LEG_FAILED 等无法映射腿方向 → 放弃对账
+                        logger.warning(f"[结算对账] 无法映射方向 {direction}，放弃: 市场={mid[:20]}")
+                        self.pos_mgr.drop_pending_reconcile(mid)
+                        continue
+                    self.pos_mgr.correct_settlement(mid, correct_won)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.warning(f"[结算对账] 循环异常: {e}")
 
     async def run_feature_push_loop(self) -> None:
         """LSTM v4 feature buffer 专用高频喂样循环（May 12 修复）。
@@ -1863,6 +1940,7 @@ class TradingEngine:
                 self.run_scan_loop(),
                 self.run_trading_loop(),
                 self.run_feature_push_loop(),
+                self.run_settlement_reconcile_loop(),
                 self.run_keyboard_loop(),
             )
         except asyncio.CancelledError:

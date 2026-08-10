@@ -240,6 +240,14 @@ execution:
     bvr_flip_threshold: 0.20    # buy_vol_ratio 5s vs 30s 偏差门槛 → 方向翻转触发
     cooldown_s: 0.5             # 触发后冷却（秒），防止单次大行情多次触发
     fallback_interval_s: 3.0    # 无触发时最长等待（秒），防WS静默
+
+  # 8-10: 结算对账配置。背景: 8-09六笔结算全走CL推断兜底(Gamma 120s窗口内未closed),
+  # 判反2笔虚增P&L~$40。重试窗口延长到10分钟覆盖Gamma closed延迟；仍兜底的入待对账队列纠错
+  settlement:
+    gamma_retry_attempts: 10      # Gamma outcome 重试次数
+    gamma_retry_interval_s: 60    # 重试间隔(秒) → 默认总窗口 10 分钟
+    reconcile_interval_s: 300     # 对账循环间隔(秒): 查待对账队列 vs Gamma 权威 outcome
+    reconcile_max_age_h: 24       # 超此时限 Gamma 仍未 closed 则放弃对账(仅告警)
   dry_run: false          # 6-24 结算bug修复后恢复实盘验证(commit b86dedd: 方向仓按outcome结算不走链上token仲裁)。max_pos$5, 紧盯前几笔对照Polymarket网页确认记账正确
   min_order_usdc: 5.0     # Kelly 计算后的最低下单金额
   sell_cooldown_s: 15     # 卖出后冷却期（秒），防止振荡交易，冷却后允许同市场重入

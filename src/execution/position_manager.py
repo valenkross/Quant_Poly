@@ -131,10 +131,15 @@ class PositionManager:
         # 持仓持久化文件路径
         log_dir = os.path.dirname(self.trade_log_path)
         self._positions_path = os.path.join(log_dir, "positions.json")
+        # 8-10: 待对账队列 — CL价格推断兜底结算(非权威)的市场, 等Gamma closed后用
+        # outcome纠错。8-09实证CL兜底6笔判反2笔(虚增P&L ~$40), 推断值不可作记账依据。
+        self._pending_reconcile: dict[str, dict] = {}
+        self._pending_reconcile_path = os.path.join(log_dir, "pending_reconcile.json")
         os.makedirs(log_dir, exist_ok=True)
         self._init_log()
         self._load_positions()
         self._load_trade_history()
+        self._load_pending_reconcile()
 
     LOG_FIELDS = ["timestamp", "market_id", "slug", "direction", "action",
                    "shares", "price", "amount_usdc", "pnl", "outcome",
@@ -679,6 +684,7 @@ class PositionManager:
         won: bool,
         actual_pnl_override: Optional[float] = None,
         actual_recovered_override: Optional[float] = None,
+        source: str = "",
     ) -> None:
         """记录市场结算结果，计算 P&L。
 
@@ -687,6 +693,9 @@ class PositionManager:
         - actual_recovered_override: 链上实际兑现的 USDC 金额（amount_usdc 用此值）
         合成持仓（如 ARB_UP_LEG 中含未记账 token）market_value 公式只算单 direction，
         会漏算其他 token 的兑现，必须用链上 token balance 双向仲裁。
+
+        source（8-10）: 结算来源标记。"estimated"=CL价格推断兜底（非权威），
+        记入待对账队列，后续用 Gamma outcome 纠错；""/"gamma"/"chain"=权威。
         """
         if market_id in self._settled_ids:
             logger.debug(f"市场 {market_id[:20]} 已结算过，跳过重复结算")
@@ -694,6 +703,13 @@ class PositionManager:
         pos = self._positions.get(market_id)
         if pos is None:
             return
+
+        # 8-10: 持仓删除前先捕获对账所需字段（cost=shares×avg_price）
+        _rec_shares = pos.shares
+        _rec_cost = pos.cost
+        _rec_fee = pos.entry_fee
+        _rec_direction = pos.direction
+        _rec_slug = pos.slug
 
         settlement_price = 1.0 if won else 0.0
         pos.settled = True
@@ -751,9 +767,134 @@ class PositionManager:
             + (" [chain]" if actual_pnl_override is not None else "")
         )
 
+        # 8-10: 非权威结算(estimated)入待对账队列，等 Gamma outcome 纠错
+        if source == "estimated":
+            self._pending_reconcile[market_id] = {
+                "ts": datetime.now(timezone.utc).isoformat(),
+                "direction": _rec_direction,
+                "shares": _rec_shares,
+                "cost": _rec_cost,
+                "fee": _rec_fee,
+                "won": won,
+                "pnl": pnl,
+                "slug": _rec_slug,
+            }
+            self._save_pending_reconcile()
+            logger.info(f"[结算对账] 市场={market_id[:20]} 已入待对账队列(CL推断, 非权威)")
+
         self._settled_ids.add(market_id)
         del self._positions[market_id]
         self._save_positions()
+
+    # ------------------------------------------------------------------
+    # 8-10: 结算对账纠错（CL兜底结算 vs Gamma 权威 outcome）
+    # ------------------------------------------------------------------
+
+    def _load_pending_reconcile(self) -> None:
+        try:
+            if os.path.exists(self._pending_reconcile_path):
+                with open(self._pending_reconcile_path, "r") as f:
+                    self._pending_reconcile = json.load(f)
+                if self._pending_reconcile:
+                    logger.info(f"恢复 {len(self._pending_reconcile)} 个待对账结算")
+        except Exception as e:
+            logger.warning(f"待对账队列恢复失败: {e}")
+
+    def _save_pending_reconcile(self) -> None:
+        try:
+            with open(self._pending_reconcile_path, "w") as f:
+                json.dump(self._pending_reconcile, f, indent=2)
+        except Exception as e:
+            logger.warning(f"待对账队列写入失败: {e}")
+
+    def pending_reconcile_items(self) -> dict:
+        """返回待对账队列副本（market_id → 结算快照）。"""
+        return dict(self._pending_reconcile)
+
+    def drop_pending_reconcile(self, market_id: str) -> None:
+        """放弃对账（Gamma 长期未 closed 等），仅移出队列不改账。"""
+        if self._pending_reconcile.pop(market_id, None) is not None:
+            self._save_pending_reconcile()
+
+    def correct_settlement(self, market_id: str, correct_won: bool) -> Optional[float]:
+        """用 Gamma 权威 outcome 纠错 CL 兜底结算。返回 P&L 修正量（无需修正返回 None）。
+
+        操作：调整累计 P&L 与胜负计数 → 改写 trades.csv 原 SETTLE 行 → 同步内存历史。
+        """
+        item = self._pending_reconcile.get(market_id)
+        if item is None:
+            return None
+        shares = float(item["shares"])
+        cost = float(item["cost"])
+        fee = float(item.get("fee", 0.0))
+        old_won = bool(item["won"])
+        old_pnl = float(item["pnl"])
+        correct_recovered = shares if correct_won else 0.0
+        correct_pnl = correct_recovered - cost - fee
+
+        if old_won == correct_won and abs(correct_pnl - old_pnl) < 0.005:
+            # 推断碰巧正确 — 仅移出队列
+            self._pending_reconcile.pop(market_id, None)
+            self._save_pending_reconcile()
+            return 0.0
+
+        delta = correct_pnl - old_pnl
+        self._total_pnl += delta
+        if old_pnl > 0 and correct_pnl <= 0:
+            self._win_count = max(0, self._win_count - 1)
+        elif old_pnl <= 0 and correct_pnl > 0:
+            self._win_count += 1
+        new_outcome = "WIN" if correct_pnl > 0 else "LOSS"
+
+        # 同步内存历史（TUI 面板）
+        for rec in self._trade_history:
+            if rec.market_id == market_id and rec.action == "SETTLE":
+                rec.price = 1.0 if correct_won else 0.0
+                rec.amount_usdc = correct_recovered
+                rec.pnl = correct_pnl
+                rec.outcome = new_outcome
+                break
+        # 改写 CSV 原 SETTLE 行（下游统计按 action==SETTLE 汇总，保持单行权威）
+        self._rewrite_settle_row(market_id, 1.0 if correct_won else 0.0,
+                                 correct_recovered, correct_pnl, new_outcome)
+
+        self._pending_reconcile.pop(market_id, None)
+        self._save_pending_reconcile()
+        logger.warning(
+            f"[结算纠错] 市场={market_id[:20]} {item.get('direction','?')} "
+            f"{'WIN' if old_won else 'LOSS'}→{'WIN' if correct_won else 'LOSS'} "
+            f"P&L {old_pnl:+.2f}→{correct_pnl:+.2f} (Δ{delta:+.2f}) "
+            f"累计={self._total_pnl:+.2f} [Gamma权威]"
+        )
+        return delta
+
+    def _rewrite_settle_row(self, market_id: str, price: float, amount: float,
+                            pnl: float, outcome: str) -> None:
+        """改写 trades.csv 中指定市场最后一行 SETTLE 记录（原子写：临时文件+替换）。"""
+        try:
+            with open(self.trade_log_path, "r", newline="") as f:
+                reader = csv.DictReader(f)
+                fieldnames = reader.fieldnames or self.LOG_FIELDS
+                rows = list(reader)
+            target = None
+            for row in rows:
+                if row.get("market_id") == market_id and row.get("action") == "SETTLE":
+                    target = row
+            if target is None:
+                logger.warning(f"[结算纠错] 未找到 SETTLE 行: {market_id[:20]}")
+                return
+            target["price"] = f"{price:.4f}"
+            target["amount_usdc"] = f"{amount:.4f}"
+            target["pnl"] = f"{pnl:.4f}"
+            target["outcome"] = outcome
+            tmp_path = self.trade_log_path + ".tmp"
+            with open(tmp_path, "w", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=fieldnames)
+                writer.writeheader()
+                writer.writerows(rows)
+            os.replace(tmp_path, self.trade_log_path)
+        except Exception as e:
+            logger.warning(f"[结算纠错] CSV 改写失败: {e}")
 
     def update_prices(self, token_id: str, current_price: float) -> None:
         """更新持仓的当前市价（用于未实现盈亏显示）。"""
