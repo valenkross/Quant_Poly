@@ -19,6 +19,7 @@ import os
 import signal
 import sys
 import time
+from collections import deque
 from pathlib import Path
 
 import yaml
@@ -183,6 +184,7 @@ class TradingEngine:
 
         # 滞后狙击配置(7-12): 启动时缓存一次(review#5)。运行中改 exclusive 需重启(review#2)。
         self._lag_cfg = config.get("lag_sniper", {}) or {}
+        self._lag_ask_hist: dict = {}  # 8-11 闸A数据源: market_id -> deque[(ts, ask_up, ask_down)]
 
         # LSTM v4 Fusion (May 12 Phase 0 — docs/lstm_fusion_design.md)
         _lstm_cfg = config["strategy"].get("lstm_filter", {})
@@ -1408,6 +1410,15 @@ class TradingEngine:
                 _lag_elapsed = market.interval_minutes * 60 - market.seconds_remaining
                 if (self._lag_cfg.get("min_elapsed_s", 150) <= _lag_elapsed
                         <= self._lag_cfg.get("max_elapsed_s", 270) and market.start_price > 0):
+                    # ====== 8-11 闸A数据源: 每轮记录双腿 ask 快照(供 ask 动量闸) ======
+                    _hist_q = self._lag_ask_hist.setdefault(market.market_id, deque(maxlen=120))
+                    _bk_up_h = self.ob_manager.get_book(market.token_id_up)
+                    _bk_dn_h = self.ob_manager.get_book(market.token_id_down)
+                    _hist_q.append((time.time(),
+                                    _bk_up_h.best_ask if _bk_up_h else None,
+                                    _bk_dn_h.best_ask if _bk_dn_h else None))
+                    while _hist_q and time.time() - _hist_q[0][0] > 20.0:
+                        _hist_q.popleft()
                     # ====== 8-10 重构: 现货触发 + CL 确认（价带逻辑不变）======
                     # 旧版 CL 优先触发是信息链下游: 等 CL 位移过线时做市商早已重定价,
                     # ask>max_ask 与价带互斥 → 趋势行情几乎不开火(8-10 复盘实证)。
@@ -1442,7 +1453,50 @@ class TradingEngine:
                                         f"从近{_persist_w}s极值回撤>{_persist_r:.0%}位移 "
                                         f"方向={'UP' if _spot_move > 0 else 'DOWN'} 市场={market.market_id[:16]}"
                                     )
-                            if _persist_ok:
+                            # ====== 8-11 闸A(主) ask动量闸: ask急砸是盘口的反转判词, 不是滞后空档 ======
+                            # 3447089 再复盘: 砸穿瞬间现货仍+0.02%(一切现货类闸门皆盲),
+                            # 唯一判别信息是 ask 轨迹本身——6秒内 0.70→0.40(5c/s) 是全市场
+                            # 在实时改写定价, 此刻吃单=逆着实时判词下注。真滞后=ask 冻结
+                            # 在旧价附近(动量≈0), 自然放行; 缓慢漂入(≤阈值)亦放行
+                            _mom_w = self._lag_cfg.get("ask_mom_window_s", 5)
+                            _mom_rate = self._lag_cfg.get("ask_mom_max_drop_c_per_s", 4) / 100.0
+                            _mom_ok = True
+                            _dir_up = _spot_move > 0
+                            _lag_tok = market.token_id_up if _dir_up else market.token_id_down
+                            _hist_q2 = self._lag_ask_hist.get(market.market_id)
+                            if _hist_q2:
+                                _now_ts = time.time()
+                                _base_idx = next((i for i, (_t, _au, _ad) in enumerate(_hist_q2)
+                                                  if _now_ts - _t <= _mom_w), None)
+                                if _base_idx is not None:
+                                    _t0, _au0, _ad0 = _hist_q2[_base_idx]
+                                    _ask0 = _au0 if _dir_up else _ad0
+                                    _bk_t = self.ob_manager.get_book(_lag_tok)
+                                    _ask_now = _bk_t.best_ask if _bk_t else None
+                                    _span = _now_ts - _t0
+                                    if _ask0 is not None and _ask_now is not None and _span >= 2.0:
+                                        _drop = _ask0 - _ask_now
+                                        if _drop > _mom_rate * _span:
+                                            _mom_ok = False
+                                            logger.info(
+                                                f"[LAG_SNIPE] ask动量闸拦截: {'UP' if _dir_up else 'DOWN'} ask "
+                                                f"{_ask0:.2f}->{_ask_now:.2f} {_span:.0f}s跌{_drop*100:.1f}c "
+                                                f"(>{_mom_rate*100:.0f}c/s) 市场={market.market_id[:16]}"
+                                            )
+                            # ====== 8-11 闸B(辅) 现货速度闸: 现货已开始逆向回撤 ======
+                            _vel_w = self._lag_cfg.get("spot_vel_window_s", 3)
+                            _vel_th = self._lag_cfg.get("spot_vel_max_adverse_pct", 0.01)
+                            _vel_ok = True
+                            _px_vel = [p for _, p in self.btc_feed.get_prices_window(_vel_w)]
+                            if len(_px_vel) >= 2:
+                                _recent_move = 100.0 * (_spot_px - _px_vel[0]) / _px_vel[0]
+                                if _recent_move * _spot_move < 0 and abs(_recent_move) >= _vel_th:
+                                    _vel_ok = False
+                                    logger.info(
+                                        f"[LAG_SNIPE] 现货速度闸拦截: 近{_vel_w}s现货={_recent_move:+.3f}% "
+                                        f"逆向于触发方向({_spot_move:+.3f}%) 市场={market.market_id[:16]}"
+                                    )
+                            if _persist_ok and _mom_ok and _vel_ok:
                                 _cl_px = self.chainlink_feed.get_price()
                                 _cl_confirm = self._lag_cfg.get("cl_confirm_move_pct", 0.015)
                                 if _cl_px is None:
