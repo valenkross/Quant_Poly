@@ -108,6 +108,7 @@ class GtcOrderState:
     model_version: str = ""  # May26 C: 模型版本 tag
     model_temperature: float = 1.0  # May26 C: 模型 T tag
     fill_favorable_since: float = 0.0  # 6-21: dry-run 成交持续性起算时间戳(0=当前盘口不利)
+    flip_first_ts: float = 0.0  # 8-10: 方向翻转首次检测时间戳(0=未翻转)，持续确认用
 
     @property
     def age_s(self) -> float:
@@ -166,6 +167,9 @@ class OrderManager:
         self.gtc_reprice_threshold = config["execution"].get("gtc_reprice_threshold", 0.03)
         self.gtc_min_fill_pct = config["execution"].get("gtc_min_fill_pct", 0.3)
         self.gtc_cancel_grace_s = config["execution"].get("gtc_cancel_grace_s", 15)
+        # 8-10: 方向翻转持续确认。复盘 3438986: 挂单后 1.7s 内信号亚秒级抖动 UP→DOWN→UP,
+        # 旧逻辑立即撤单错失赢单。翻转必须持续 ≥ 此时长才认定真实翻转；期间若方向回来则重置
+        self.gtc_flip_persist_s = config["execution"].get("gtc_flip_persist_s", 3.0)
         # 6-21: dry-run 成交持续性(秒)。有利盘口须持续此时长才模拟成交, 修正止盈乐观(瞬时闪现的bid实盘抓不住)
         self.dry_run_fill_persist_s = config["execution"].get("dry_run_fill_persist_s", 1.0)
         # P0 mid_drift 撤单（May06 #2161394 教训）：
@@ -2926,10 +2930,34 @@ class OrderManager:
             # 宽限期内：暂不撤单，下轮继续观察
             logger.debug(f"GTC 信号消失但在宽限期内 ({state.age_s:.0f}s < {self.gtc_cancel_grace_s}s)，保留挂单")
 
-        # 4. 方向翻转
+        # 4. 方向翻转（8-10: 加持续确认，防亚秒级信号抖动误撤——复盘 3438986 错失赢单）
         if signal and signal.direction != state.direction:
-            await self._cancel_gtc(state, reason="direction_flip")
+            if state.flip_first_ts <= 0:
+                state.flip_first_ts = _time.time()
+                logger.info(
+                    f"GTC 方向翻转检测: 挂单={state.direction} 信号={signal.direction} "
+                    f"开始持续确认({self.gtc_flip_persist_s:.0f}s) 市场={state.market_id[:16]}"
+                )
+            _flip_age = _time.time() - state.flip_first_ts
+            if _flip_age >= self.gtc_flip_persist_s:
+                logger.info(
+                    f"GTC 方向翻转确认: 持续{_flip_age:.1f}s≥{self.gtc_flip_persist_s:.0f}s "
+                    f"挂单={state.direction}→信号={signal.direction} 市场={state.market_id[:16]}"
+                )
+                await self._cancel_gtc(state, reason="direction_flip")
+                return state
+            logger.debug(
+                f"GTC 翻转持续确认中 ({_flip_age:.1f}s < {self.gtc_flip_persist_s:.0f}s)，保留挂单 "
+                f"市场={state.market_id[:16]}"
+            )
             return state
+        elif signal and state.flip_first_ts > 0:
+            # 方向回来了 → 亚秒级抖动实证，重置计时
+            logger.info(
+                f"GTC 方向恢复: 信号回到 {signal.direction}，翻转未持续，重置计时 "
+                f"市场={state.market_id[:16]}"
+            )
+            state.flip_first_ts = 0.0
 
         # 5. 超时
         if state.age_s > self.gtc_max_age_s:

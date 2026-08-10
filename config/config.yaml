@@ -262,6 +262,7 @@ execution:
   gtc_reprice_threshold: 0.03 # fair_value 变化超此值时改价（撤旧挂新）
   gtc_min_fill_pct: 0.3      # 部分成交 >= 30% 视为有效入场
   gtc_cancel_grace_s: 15    # 信号消失后宽限期（秒），防止信心抖动引发撤单循环
+  gtc_flip_persist_s: 3     # 8-10 新增: 方向翻转持续确认（秒）——翻转须持续此时长才撤GTC，防亚秒级信号抖动误撤（复盘3438986: 1.7s内UP→DOWN→UP抖动立即撤单错失赢单）
   gtc_mid_drift_max: 0.15        # P0 (May06 #2161394 教训): GTC 挂单期 mid 偏离挂单价 > 15c 撤单（防接 informed flow 抛盘）
 
   # Maker 退出（GTC SELL）

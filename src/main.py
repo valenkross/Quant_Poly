@@ -1702,9 +1702,12 @@ class TradingEngine:
             # 复盘 3434284: 低波动窗口 fv 失真，与盘口 mid 分歧 55c+ 持续 2 分钟，
             # edge=fv-price 把模型失真误判为大 edge，临结算逆盘口共识入场 → -$20.7。
             # 临结算时盘口比低波动 fv 可信：大分歧 = 我们处于信息劣势，不是 edge。
+            # 8-10 卫生修复: OB 无数据时 mid_up 是 0.5 兜底值不是真实盘口，gap 是虚高的
+            # （当时闸拦截日志全是 mid=0.500）——无真实 mid 时不判定，该区间由闸1 T<90s 覆盖
+            _mid_is_real = bool(book_up and book_up.mid_price)
             _settle_gate_s = self.config["execution"].get("settle_gate_remaining_s", 120)
             _settle_gate_gap = self.config["execution"].get("settle_gate_fv_mid_max_gap", 0.25)
-            if time_remaining < _settle_gate_s and _fv_mid_gap > _settle_gate_gap:
+            if _mid_is_real and time_remaining < _settle_gate_s and _fv_mid_gap > _settle_gate_gap:
                 logger.info(
                     f"[临结算共识闸] 拦截 T={time_remaining:.0f}s<{_settle_gate_s}s "
                     f"fv_up={sig.fair_value_up:.3f} mid={mid_up:.3f} gap={_fv_mid_gap:.3f}"
