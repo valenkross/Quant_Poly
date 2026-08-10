@@ -1681,6 +1681,19 @@ class TradingEngine:
             # OB重定价保护：fv与市场mid差异>25c说明做市商正在撤单重挂，ask侧空置
             # 此时force_fak提交必然被拒（无对手方），禁用force_fak等OB重新稳定
             _fv_mid_gap = abs((sig.fair_value_up or 0.5) - mid_up)
+            # ====== 闸2 (8-10): 临结算 fv-mid 共识闸 ======
+            # 复盘 3434284: 低波动窗口 fv 失真，与盘口 mid 分歧 55c+ 持续 2 分钟，
+            # edge=fv-price 把模型失真误判为大 edge，临结算逆盘口共识入场 → -$20.7。
+            # 临结算时盘口比低波动 fv 可信：大分歧 = 我们处于信息劣势，不是 edge。
+            _settle_gate_s = self.config["execution"].get("settle_gate_remaining_s", 120)
+            _settle_gate_gap = self.config["execution"].get("settle_gate_fv_mid_max_gap", 0.25)
+            if time_remaining < _settle_gate_s and _fv_mid_gap > _settle_gate_gap:
+                logger.info(
+                    f"[临结算共识闸] 拦截 T={time_remaining:.0f}s<{_settle_gate_s}s "
+                    f"fv_up={sig.fair_value_up:.3f} mid={mid_up:.3f} gap={_fv_mid_gap:.3f}"
+                    f">{_settle_gate_gap:.2f} 方向={sig.direction} 市场={market.market_id[:16]}"
+                )
+                continue
             # P3-2 (8-06): 高价区间优先 GTC maker 入场（省 7% taker fee）
             # 当入场价 ≥ 0.55 时，不强制 FAK，让 GTC 被动挂单成交
             _implied_entry_price = max(mid_up, 1.0 - mid_up)  # 买入价≈mid或补集
@@ -1705,13 +1718,15 @@ class TradingEngine:
                 if (_time_mod.time() - _last_fak) < _fak_cooldown_s:
                     continue
 
-            # ====== 方案A：流动性截止门 ======
+            # ====== 方案A：流动性截止门（=闸1：T<90s 禁止新开仓，8-10 用户拍板）======
             # T < min_entry_remaining_s 时不发起新入场单：
-            #   - 早入场窗口（T=120-240s）：Displacement/Bayesian 应已挂好 GTC
-            #   - T<60s 时订单簿 asks 通常已被撤完，任何新单无法成交
-            #   - 强信号（edge≥0.30 且 conf≥0.90）放宽至45s，捕获ChainlinkModel晚窗口信号
-            _min_entry_t = self.config["execution"].get("min_entry_remaining_s", 60)
-            _min_entry_t_strong = self.config["execution"].get("min_entry_remaining_s_strong", 45)
+            #   - 复盘 3434284: T=31s 入场后 1 秒盘口反转，临结算二元事件暴露 → -$20.7
+            #   - 信号类入场（micro/displacement/chainlink/补充模型）全部走此漏斗；
+            #     Lag Sniper 独立于本路径不受影响（其栖息地本就是晚窗口，且前提是 CL 已实际位移）
+            #   - 强信号延伸窗口默认一并收紧（min_entry_remaining_s_strong=90），
+            #     3434284 正是 edge=0.425 的"强信号"，延伸窗口会把它放进来的
+            _min_entry_t = self.config["execution"].get("min_entry_remaining_s", 90)
+            _min_entry_t_strong = self.config["execution"].get("min_entry_remaining_s_strong", 90)
             _strong_edge_thr = self.config["execution"].get("strong_signal_edge_threshold", 0.30)
             _strong_conf_thr = self.config["execution"].get("strong_signal_conf_threshold", 0.90)
             _is_strong_signal = sig.edge >= _strong_edge_thr and sig.confidence >= _strong_conf_thr

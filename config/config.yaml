@@ -264,10 +264,12 @@ execution:
   gtc_mid_drift_max: 0.15        # P0 (May06 #2161394 教训): GTC 挂单期 mid 偏离挂单价 > 15c 撤单（防接 informed flow 抛盘）
 
   # Maker 退出（GTC SELL）
-  min_entry_remaining_s: 30      # 方案A: 流动性截止（May04 60→30 — 1h 内拦截 180 次成最大瓶颈，v4 三层 SL 已限制下行）
-  min_entry_remaining_s_strong: 20   # 强信号延伸截止（May04 45→20 配合主阈值放宽）
+  min_entry_remaining_s: 90      # 闸1 (8-10): T<90s 禁止新开仓（复盘3434284: T=31s入场后1秒反转 -$20.7；May04曾60→30是这次亏损的根源）
+  min_entry_remaining_s_strong: 90   # 闸1配套: 强信号延伸窗口一并收紧到90s（3434284正是edge=0.425强信号，不收紧会被延伸窗口放进）
   strong_signal_edge_threshold: 0.30  # 强信号边界：edge ≥ 0.30 触发延伸窗口
   strong_signal_conf_threshold: 0.90  # 强信号边界：conf ≥ 0.90 触发延伸窗口
+  settle_gate_remaining_s: 120       # 闸2 (8-10): 临结算 fv-mid 共识闸生效窗口（剩余秒数）
+  settle_gate_fv_mid_max_gap: 0.25   # 闸2: 临结算时 fv 与盘口 mid 最大允许分歧；超出=模型失真非 edge，拦截入场
   ob_recovery_cooldown_s: 20     # OB降级恢复后冷却期（秒）— 刚恢复的OB数据不稳定，复盘（2023023）5s后入场即亏；从60s降至20s减少错失机会
   ob_fallback_min_edge: 0.15    # P2: OB降级后最低 edge 门槛（正常≈0.10，降级时提高至0.15）且禁止 mean_reversion
   entry_rest_max_ask_divergence: 0.05  # 入场前REST ask与WS ask最大允许偏差（0.05=5c）；超出则拦截入场，防WS快照陈旧；复盘（2058489）WS=0.51 REST=0.34差0.17被漏进
