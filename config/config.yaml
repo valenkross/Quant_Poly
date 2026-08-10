@@ -271,7 +271,9 @@ execution:
   strong_signal_edge_threshold: 0.30  # 强信号边界：edge ≥ 0.30 触发延伸窗口
   strong_signal_conf_threshold: 0.90  # 强信号边界：conf ≥ 0.90 触发延伸窗口
   settle_gate_remaining_s: 120       # 闸2 (8-10): 临结算 fv-mid 共识闸生效窗口（剩余秒数）
-  settle_gate_fv_mid_max_gap: 0.25   # 闸2: 临结算时 fv 与盘口 mid 最大允许分歧；超出=模型失真非 edge，拦截入场
+  settle_gate_fv_mid_max_gap: 0.25   # 闸2: 临结算时 fv 与盘口 mid 最大允许 分歧；超出=模型失真非 edge，拦截入场
+  early_noise_gate_elapsed_s: 30     # 闸3 (8-10): 开盘噪声闸——elapsed<30s 内位移未达下限禁入场（复盘3448744: 开盘14秒对0.02%噪声高置信入场→-$12.48）
+  early_noise_gate_min_disp_pct: 0.05 # 闸3: 开盘段放行所需最小位移（百分点）；≥此值=真急拉/急杀，方向有信息量
   ob_recovery_cooldown_s: 20     # OB降级恢复后冷却期（秒）— 刚恢复的OB数据不稳定，复盘（2023023）5s后入场即亏；从60s降至20s减少错失机会
   ob_fallback_min_edge: 0.15    # P2: OB降级后最低 edge 门槛（正常≈0.10，降级时提高至0.15）且禁止 mean_reversion
   entry_rest_max_ask_divergence: 0.05  # 入场前REST ask与WS ask最大允许偏差（0.05=5c）；超出则拦截入场，防WS快照陈旧；复盘（2058489）WS=0.51 REST=0.34差0.17被漏进

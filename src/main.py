@@ -614,9 +614,9 @@ class TradingEngine:
             outcome = None
             logger.warning(f"Gamma 结算查询异常: {e}")
         if outcome in ("UP", "DOWN"):
-            self._apply_gamma_settlement(market_id, outcome)
+            await self._apply_gamma_settlement(market_id, outcome)
             return
-        # Gamma 未就绪（closed=False，结算写入延迟约 20-60s）→ 后台重试，不阻塞扫描循环
+        # Gamma 未就绪（closed=False，结算写入延迟约 20-60s）→ 后台重试，不阻塞 扫描循环
         # 复盘根因：市场关闭后 ~26s 才检测到，此时 Gamma 未更新，fallback Chainlink 当前价
         # 与链上结算时刻（T=0）价格不同，导致 3 笔 UP 仓位被误判为 WIN（实为 LOSS）
         # 8-10: 防并发守卫 — 扫描循环每轮都会再触发本方法，不加守卫会堆出多条并行重试链
@@ -696,8 +696,10 @@ class TradingEngine:
             logger.warning(f"[SETTLE_CHAIN] 链上结算查询失败 市场={market_id[:20]}: {e}")
             return None
 
-    def _apply_gamma_settlement(self, market_id: str, outcome: str) -> None:
-        """应用 Gamma 权威结算结果（同步，可从多处调用）。"""
+    async def _apply_gamma_settlement(self, market_id: str, outcome: str) -> None:
+        """应用 Gamma 权威结算结果（可从多处调用）。8-10: 改 async——原同步版内
+        cancel_market_orders 无 await 从未执行，结算清理空转致 _active_orders 泄漏、
+        风控槽位只增不减锁死全部入场（8-10 复盘 3447089/3448744 实证）"""
         logger = logging.getLogger(__name__)
         pos = self.pos_mgr.get_position(market_id)
         if pos is None or self.pos_mgr.is_settled(market_id):
@@ -747,7 +749,7 @@ class TradingEngine:
                 actual_pnl_override=sim_pnl,
                 actual_recovered_override=sim_recovered,
             )
-            self.order_mgr.cancel_market_orders(market_id)
+            await self.order_mgr.cancel_market_orders(market_id)
             if not won:
                 self.risk_mgr.record_loss()        # 6-24补: 连亏缩量/日亏计数(原directional分支漏)
             else:
@@ -776,7 +778,7 @@ class TradingEngine:
             won = chain_won  # 用链上结果覆盖 won，下方 record_loss / log 一致
         else:
             self.pos_mgr.record_settlement(market_id, won)
-        self.order_mgr.cancel_market_orders(market_id)
+        await self.order_mgr.cancel_market_orders(market_id)
         if not won:
             self.risk_mgr.record_loss()
         else:
@@ -811,7 +813,7 @@ class TradingEngine:
                     outcome = None
                 if outcome in ("UP", "DOWN"):
                     logger.info(f"Gamma 重试成功({attempt + 1}/{attempts}): 市场={market_id[:20]} 结果={outcome}")
-                    self._apply_gamma_settlement(market_id, outcome)
+                    await self._apply_gamma_settlement(market_id, outcome)
                     return
                 logger.info(f"Gamma 第{attempt + 1}/{attempts}次重试未就绪: 市场={market_id[:20]}")
             # 重试用完 → fallback Chainlink 推断（非权威，入待对账队列等 Gamma 纠错）
@@ -1714,6 +1716,28 @@ class TradingEngine:
                     f">{_settle_gate_gap:.2f} 方向={sig.direction} 市场={market.market_id[:16]}"
                 )
                 continue
+            # ====== 闸3 (8-10): 开盘噪声闸 ======
+            # 复盘 3448744: 开盘 14 秒对 0.02% 微位移高置信入场(edge=0.26 conf=1.65)，
+            # 7 秒后 BTC 反向，全窗口在开盘价±$18 震荡，结算 UP → -$12.48。
+            # elapsed < 闸限内位移未达阈值 = 纯噪声，方向无信息量，禁入场；
+            # 位移足够大（真正的开盘急拉/急杀）则放行
+            _window_total_s = market.interval_minutes * 60
+            _elapsed_in_window = _window_total_s - time_remaining
+            _early_gate_s = self.config["execution"].get("early_noise_gate_elapsed_s", 30)
+            if _elapsed_in_window < _early_gate_s and market.start_price > 0:
+                _btc_px_early = self.btc_feed.get_price()
+                _early_disp_pct = (
+                    100.0 * abs(_btc_px_early - market.start_price) / market.start_price
+                    if _btc_px_early else 0.0
+                )
+                _early_min_disp = self.config["execution"].get("early_noise_gate_min_disp_pct", 0.05)
+                if _early_disp_pct < _early_min_disp:
+                    logger.info(
+                        f"[开盘噪声闸] 拦截 elapsed={_elapsed_in_window:.0f}s<{_early_gate_s}s "
+                        f"disp={_early_disp_pct:.3f}%<{_early_min_disp}% "
+                        f"方向={sig.direction} 市场={market.market_id[:16]}"
+                    )
+                    continue
             # P3-2 (8-06): 高价区间优先 GTC maker 入场（省 7% taker fee）
             # 当入场价 ≥ 0.55 时，不强制 FAK，让 GTC 被动挂单成交
             _implied_entry_price = max(mid_up, 1.0 - mid_up)  # 买入价≈mid或补集
