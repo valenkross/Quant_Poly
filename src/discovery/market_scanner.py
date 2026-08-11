@@ -29,6 +29,8 @@ class Market:
     slug: str = ""              # Gamma API slug，如 "btc-updown-5m-1775826300"
     asset: str = "btc"          # 7-12: 标的资产("btc"/"eth")。非btc市场仅录OB不交易(main.py三处守卫)
     _price_from_chainlink: bool = False  # 开盘价是否来自 Chainlink（仅允许升级一次）
+    # 8-12 基准卫生：开盘价锁定无法验证（窗口起点容差内无CL tick）时置 True，禁止入场
+    start_price_dirty: bool = False
 
     @property
     def display_name(self) -> str:
@@ -137,6 +139,9 @@ class MarketScanner:
                 if cached._price_from_chainlink:
                     market._price_from_chainlink = True
                     market.start_price = cached.start_price
+                # 8-12: 继承基准污染标记（扫描重建对象不得洗掉）
+                if cached.start_price_dirty:
+                    market.start_price_dirty = True
             self._markets[market.market_id] = market
             markets.append(market)
 

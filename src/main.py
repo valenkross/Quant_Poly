@@ -485,13 +485,24 @@ class TradingEngine:
                         )
                         if window_start <= now:
                             # 优先：历史价格中最接近 window_start 的 Chainlink 价格
+                            # 8-12 基准卫生: 容差从 30s 收紧到 3s——复盘 3471824 锁在窗口起点后
+                            # 4s 的尖峰顶($63,998 偏差$75)，位移类模型全窗口被系统性误导。
+                            # 容差内无 tick = 基准不可验证 → 标记污染，该市场禁入场
                             ws_ts = window_start.timestamp()
-                            cl_at_open = self.chainlink_feed.get_price_at(ws_ts, max_delta_s=30.0)
+                            _lock_tol = self.config["execution"].get("baseline_lock_max_delay_s", 3.0)
+                            cl_at_open = self.chainlink_feed.get_price_at(ws_ts, max_delta_s=_lock_tol)
                             if cl_at_open is not None:
                                 self.scanner.set_start_price(
                                     m.market_id, cl_at_open, source="chainlink"
                                 )
                             else:
+                                # 基准不可验证：标记污染；价格仍写入供展示，但禁止入场
+                                if not m.start_price_dirty:
+                                    m.start_price_dirty = True
+                                    logger.warning(
+                                        f"[基准污染] {m.market_id[:16]} 窗口起点±{_lock_tol:.0f}s内无CL价格，"
+                                        f"开盘基准不可验证，该市场禁止入场"
+                                    )
                                 # 历史记录不够远（系统刚启动或CL断线），fallback 到当前价
                                 cl_price = self.chainlink_feed.get_price()
                                 if cl_price is not None:
@@ -1403,6 +1414,12 @@ class TradingEngine:
             if getattr(market, "asset", "btc") != "btc":
                 continue
 
+            # ====== 闸0 (8-12): 基准污染禁入 ======
+            # 复盘 3471824: 开盘价锁定恰逢尖峰顶，所有基于 start_price 的位移类信号
+            # （微结构/位移模型/Lag Sniper 触发）被系统性误导。基准不可验证 → 全部禁入
+            if market.start_price_dirty:
+                continue
+
             # ====== LAG_SNIPER 滞后狙击(7-12): BTC已动而报价未跟 → FAK吃单 ======
             # 独立于信号路径。exclusive 的 continue 在下方 sig 计算之后(保持TUI显示+聚合器状态热, review#2)。
             if self._lag_cfg.get("enabled") and can_trade and market.interval_minutes == 5 \
@@ -1597,16 +1614,35 @@ class TradingEngine:
                 if _msig and _msig.is_active:
                     self.model_registry.record_signal(_msig, market.market_id)
 
+            # ====== 8-12 修复: 补充入场复用 chop 闸判定（复盘 3471824）======
+            # LSTM chop 闸在 signal.compute() 内部，而补充入场（OBI/displacement 等）在
+            # compute 返回后改写 sig，绕过闸门—— 8-10 23:12:29 chop 判定后 52ms，
+            # displacement 补充入场照样 DOWN $20。chop 市场=噪声上抛硬币，补充入场一律禁止
+            _aux_chop_blocked = False
+            _aux_5m_pct = None
+            if (self.signal_agg.lstm_enabled_flag
+                    and self.signal_agg.lstm_filter is not None):
+                _aux_5m_pct = self.btc_feed.price_change_pct(300)
+                if (_aux_5m_pct is not None
+                        and abs(_aux_5m_pct) < self.signal_agg.lstm_gate_chop_pct):
+                    _aux_chop_blocked = True
+
             # OBI 模型（早/中窗口：T>90s）
             obi_sig = model_signals.get("obi")
             if obi_sig and obi_sig.is_active and time_remaining > ACTIVE_WINDOW_CL:
                 if sig.action != "BUY":
-                    sig.action = "BUY"
-                    sig.direction = obi_sig.direction
-                    sig.edge = obi_sig.edge
-                    sig.fair_value_up = obi_sig.fair_value_up
-                    sig.strategy = "obi"
-                    self._signals[market.market_id] = sig
+                    if _aux_chop_blocked:
+                        logger.info(
+                            f"[补充入场chop闸] obi 拦截: chop |5m|={abs(_aux_5m_pct):.3f}%"
+                            f"<{self.signal_agg.lstm_gate_chop_pct}% 市场={market.market_id[:16]}"
+                        )
+                    else:
+                        sig.action = "BUY"
+                        sig.direction = obi_sig.direction
+                        sig.edge = obi_sig.edge
+                        sig.fair_value_up = obi_sig.fair_value_up
+                        sig.strategy = "obi"
+                        self._signals[market.market_id] = sig
 
             # Displacement / CrossMarket / Bayesian（全时段补充，按优先级尝试）
             # ★ Fix: 补充入场必须通过 min_confidence 门（复盘：贝叶斯 conf=0.41 绕过 0.70 阈值触发 force_fak）
@@ -1620,6 +1656,13 @@ class TradingEngine:
                 ]:
                     m_sig = model_signals.get(model_key)
                     if m_sig and m_sig.is_active:
+                        # 8-12: 补充入场复用 chop 闸（原闸在 compute 内，此处绕过）
+                        if _aux_chop_blocked:
+                            logger.info(
+                                f"[补充入场chop闸] {strategy_label} 拦截: chop |5m|={abs(_aux_5m_pct):.3f}%"
+                                f"<{self.signal_agg.lstm_gate_chop_pct}% 市场={market.market_id[:16]}"
+                            )
+                            continue
                         if m_sig.confidence < _min_conf:
                             logger.info(
                                 f"[{strategy_label}] 补充入场置信度不足: conf={m_sig.confidence:.2f} "
@@ -1795,6 +1838,23 @@ class TradingEngine:
                     f">{_settle_gate_gap:.2f} 方向={sig.direction} 市场={market.market_id[:16]}"
                 )
                 continue
+            # ====== 闸4 (8-12): 低位移 fv-mid 共识闸（任意 T）======
+            # 复盘 3474945: T=124s 刚出闸2(<120s)范围，噪声位移 0.019%，fv_up=0.84 vs
+            # mid=0.475 分歧 36c 照样入场 → 25 秒后反转，-$11.67。
+            # 微位移 + 模型/盘口大分歧 = 在噪声上逆市场实时判词下注，任意 T 都拦
+            _g4_max_disp = self.config["execution"].get("fv_mid_gate_max_disp_pct", 0.05)
+            _g4_spot = self.btc_feed.get_price()
+            if (_mid_is_real and _g4_spot and market.start_price > 0
+                    and time_remaining >= _settle_gate_s):
+                _g4_disp = 100.0 * abs(_g4_spot - market.start_price) / market.start_price
+                if _g4_disp < _g4_max_disp and _fv_mid_gap > _settle_gate_gap:
+                    logger.info(
+                        f"[低位移共识闸] 拦截 T={time_remaining:.0f}s "
+                        f"disp={_g4_disp:.3f}%<{_g4_max_disp}% fv_up={sig.fair_value_up:.3f} "
+                        f"mid={mid_up:.3f} gap={_fv_mid_gap:.3f}>{_settle_gate_gap:.2f} "
+                        f"方向={sig.direction} 市场={market.market_id[:16]}"
+                    )
+                    continue
             # ====== 闸3 (8-10): 开盘噪声闸 ======
             # 复盘 3448744: 开盘 14 秒对 0.02% 微位移高置信入场(edge=0.26 conf=1.65)，
             # 7 秒后 BTC 反向，全窗口在开盘价±$18 震荡，结算 UP → -$12.48。
