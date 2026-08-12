@@ -1542,6 +1542,8 @@ class TradingEngine:
             if sig is None:
                 continue
             self._signals[market.market_id] = sig
+            # Fix B (8-13): compute 内部刚算过的 OB 健康封锁标志（复盘 3515444）
+            _ob_health_blocked = getattr(self.signal_agg, "_ob_health_blocked_now", False)
 
             # LAG_SNIPER 独占模式(7-12): 传统信号入场停用(5min与15min均停, 有意为之——
             # 452单分析显示除滞后单外净-$22.6)。sig 仍每轮计算: TUI显示+聚合器状态保持热(review#1/#2)。
@@ -1552,6 +1554,11 @@ class TradingEngine:
             time_remaining = market.seconds_remaining
             book_up = self.ob_manager.get_book(market.token_id_up)
             mid_up = book_up.mid_price if (book_up and book_up.mid_price) else 0.5
+            # Fix A (8-13): _mid_is_real 与 mid_up 同帧快照——复盘 8-12 晚 5h：闸 4 条件
+            # 全满足却漏拦 6 笔亏损单。原因：原 _mid_is_real 在下方 await(GTC lifecycle)
+            # 之后才重读 book，REST 刷新并发清空盘口的瞬间 mid_price=None → 闸 2/闸 4
+            # 被静默跳过。同帧读取消除竞态
+            _mid_is_real = bool(book_up and book_up.mid_price)
             from types import SimpleNamespace
             market_view = SimpleNamespace(
                 market_id=market.market_id,
@@ -1636,6 +1643,11 @@ class TradingEngine:
                             f"[补充入场chop闸] obi 拦截: chop |5m|={abs(_aux_5m_pct):.3f}%"
                             f"<{self.signal_agg.lstm_gate_chop_pct}% 市场={market.market_id[:16]}"
                         )
+                    elif _ob_health_blocked:
+                        logger.info(
+                            f"[补充入场OB健康封锁] obi 跳过: OB_HEALTH_BLOCK 生效"
+                            f" 市场={market.market_id[:16]}"
+                        )
                     else:
                         sig.action = "BUY"
                         sig.direction = obi_sig.direction
@@ -1661,6 +1673,14 @@ class TradingEngine:
                             logger.info(
                                 f"[补充入场chop闸] {strategy_label} 拦截: chop |5m|={abs(_aux_5m_pct):.3f}%"
                                 f"<{self.signal_agg.lstm_gate_chop_pct}% 市场={market.market_id[:16]}"
+                            )
+                            continue
+                        # Fix B (8-13): OB 健康封锁生效时补充入场同样禁止（复盘 3515444：
+                        # conf×0 后 displacement 用自己的 conf=0.82 照样进场 → -$10.78）
+                        if _ob_health_blocked:
+                            logger.info(
+                                f"[补充入场OB健康封锁] {strategy_label} 跳过: OB_HEALTH_BLOCK 生效"
+                                f" 市场={market.market_id[:16]}"
                             )
                             continue
                         if m_sig.confidence < _min_conf:
@@ -1708,6 +1728,11 @@ class TradingEngine:
                                 logger.info(
                                     f"[ChainlinkModel] 补充入场置信度不足: conf={cl_sig.confidence:.2f} "
                                     f"< {_min_conf:.2f}，跳过 市场={market.market_id}"
+                                )
+                            elif _ob_health_blocked:
+                                logger.info(
+                                    f"[补充入场OB健康封锁] chainlink 跳过: OB_HEALTH_BLOCK 生效"
+                                    f" 市场={market.market_id[:16]}"
                                 )
                             elif (
                                 (cl_sig.direction == "DOWN" and sig.market_mid_up > _consensus_thresh if hasattr(sig, 'market_mid_up') else False) or
@@ -1828,7 +1853,7 @@ class TradingEngine:
             # 临结算时盘口比低波动 fv 可信：大分歧 = 我们处于信息劣势，不是 edge。
             # 8-10 卫生修复: OB 无数据时 mid_up 是 0.5 兜底值不是真实盘口，gap 是虚高的
             # （当时闸拦截日志全是 mid=0.500）——无真实 mid 时不判定，该区间由闸1 T<90s 覆盖
-            _mid_is_real = bool(book_up and book_up.mid_price)
+            # Fix A (8-13): _mid_is_real 已上移至模型信号层与 mid_up 同帧快照，防 await 后竞态
             _settle_gate_s = self.config["execution"].get("settle_gate_remaining_s", 120)
             _settle_gate_gap = self.config["execution"].get("settle_gate_fv_mid_max_gap", 0.25)
             if _mid_is_real and time_remaining < _settle_gate_s and _fv_mid_gap > _settle_gate_gap:

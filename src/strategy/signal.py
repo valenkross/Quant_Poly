@@ -1065,6 +1065,10 @@ class SignalAggregator:
         # ====== Token 级 OB 健康分（May04 信号质量优化 P1）======
         # 衰减或置零来自 OB 数据不稳定市场的信号置信度
         _ob_health_mult = self._ob_health_multiplier(market, ob_manager)
+        # Fix B (8-13): 暴露封锁标志给交易循环——复盘 3515444：OB_HEALTH_BLOCK 把主信号
+        # conf×0 后，displacement 补充入场用自己的 conf 改写 sig 照样进场(-$10.78)。
+        # 补充入场分支见此标志一律跳过
+        self._ob_health_blocked_now = _ob_health_mult <= 0.0
         if _ob_health_mult < 1.0:
             confidence *= _ob_health_mult
 
