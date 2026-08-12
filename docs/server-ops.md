@@ -4,10 +4,10 @@
 
 | 项目 | 值 |
 |------|---|
-| 服务器 IP | 108.129.118.156 |
+| 服务器 IP | 54.195.185.221（⚠️ 8-12 更正：旧 IP 54.195.185.221 已废弃，勿再使用） |
 | 区域 | AWS eu-west-1（爱尔兰） |
 | 系统 | Ubuntu 26.04 LTS |
-| SSH 密钥 | `D:/cc_workspace/Quant_Poly/Kross_Ireland.pem` |
+| SSH 密钥 | `Kross_Ireland.pem` |
 | 项目路径 | `/home/ubuntu/Quant_Poly` |
 | 服务名 | `quant-poly` |
 
@@ -16,13 +16,13 @@
 ## SSH 连接
 
 ```bash
-ssh -i "D:/cc_workspace/Quant_Poly/Kross_Ireland.pem" -o StrictHostKeyChecking=no ubuntu@108.129.118.156
+ssh -i "Kross_Ireland.pem" -o StrictHostKeyChecking=no ubuntu@54.195.185.221
 ```
 
 在 Claude Code 中用 `!` 前缀远程执行：
 
 ```
-! ssh -i "D:/cc_workspace/Quant_Poly/Kross_Ireland.pem" -o StrictHostKeyChecking=no ubuntu@108.129.118.156 "命令"
+! ssh -i "Kross_Ireland.pem" -o StrictHostKeyChecking=no ubuntu@54.195.185.221 "命令"
 ```
 
 ---
@@ -56,7 +56,7 @@ sudo systemctl disable quant-poly
 系统运行在服务器的 tmux session `trading` 中，本地 SSH 进去 attach 即可看到完整 TUI：
 
 ```bash
-ssh -i "D:/cc_workspace/Quant_Poly/Kross_Ireland.pem" -t ubuntu@108.129.118.156 "tmux attach -t trading"
+ssh -i "Kross_Ireland.pem" -t ubuntu@54.195.185.221 "tmux attach -t trading"
 ```
 
 - **退出 TUI 但保持系统运行**：`Ctrl+B`，再按 `D`（detach）
@@ -96,27 +96,27 @@ cat ~/Quant_Poly/logs/positions.json
 # 1. 本地 git commit + push（已自动完成）
 
 # 2. 上传修改的文件到服务器（按需替换路径）
-scp -i "D:/cc_workspace/Quant_Poly/Kross_Ireland.pem" \
+scp -i "Kross_Ireland.pem" \
   "D:/cc_workspace/Quant_Poly/src/main.py" \
-  ubuntu@108.129.118.156:~/Quant_Poly/src/
+  ubuntu@54.195.185.221:~/Quant_Poly/src/
 
 # 3. 重启服务生效
-ssh -i "D:/cc_workspace/Quant_Poly/Kross_Ireland.pem" ubuntu@108.129.118.156 \
+ssh -i "Kross_Ireland.pem" ubuntu@54.195.185.221 \
   "sudo systemctl restart quant-poly"
 ```
 
 **上传整个 src 目录：**
 ```bash
-scp -i "D:/cc_workspace/Quant_Poly/Kross_Ireland.pem" -r \
+scp -i "Kross_Ireland.pem" -r \
   "D:/cc_workspace/Quant_Poly/src" \
-  ubuntu@108.129.118.156:~/Quant_Poly/
+  ubuntu@54.195.185.221:~/Quant_Poly/
 ```
 
 **上传 config：**
 ```bash
-scp -i "D:/cc_workspace/Quant_Poly/Kross_Ireland.pem" -r \
+scp -i "Kross_Ireland.pem" -r \
   "D:/cc_workspace/Quant_Poly/config" \
-  ubuntu@108.129.118.156:~/Quant_Poly/
+  ubuntu@54.195.185.221:~/Quant_Poly/
 ```
 
 ---
@@ -125,19 +125,19 @@ scp -i "D:/cc_workspace/Quant_Poly/Kross_Ireland.pem" -r \
 
 ### 清空幽灵持仓（positions.json）
 ```bash
-ssh -i "D:/cc_workspace/Quant_Poly/Kross_Ireland.pem" ubuntu@108.129.118.156 \
+ssh -i "Kross_Ireland.pem" ubuntu@54.195.185.221 \
   "echo '{}' > ~/Quant_Poly/logs/positions.json && sudo systemctl restart quant-poly"
 ```
 
 ### 紧急停止交易
 ```bash
-ssh -i "D:/cc_workspace/Quant_Poly/Kross_Ireland.pem" ubuntu@108.129.118.156 \
+ssh -i "Kross_Ireland.pem" ubuntu@54.195.185.221 \
   "sudo systemctl stop quant-poly"
 ```
 
 ### 查看进程资源占用
 ```bash
-ssh -i "D:/cc_workspace/Quant_Poly/Kross_Ireland.pem" ubuntu@108.129.118.156 \
+ssh -i "Kross_Ireland.pem" ubuntu@54.195.185.221 \
   "ps aux | grep python && free -h && df -h /"
 ```
 
