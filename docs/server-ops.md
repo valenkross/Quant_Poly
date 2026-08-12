@@ -97,7 +97,7 @@ cat ~/Quant_Poly/logs/positions.json
 
 # 2. 上传修改的文件到服务器（按需替换路径）
 scp -i "Kross_Ireland.pem" \
-  "D:/cc_workspace/Quant_Poly/src/main.py" \
+  "src/main.py" \
   ubuntu@54.195.185.221:~/Quant_Poly/src/
 
 # 3. 重启服务生效
@@ -108,14 +108,14 @@ ssh -i "Kross_Ireland.pem" ubuntu@54.195.185.221 \
 **上传整个 src 目录：**
 ```bash
 scp -i "Kross_Ireland.pem" -r \
-  "D:/cc_workspace/Quant_Poly/src" \
+  "src" \
   ubuntu@54.195.185.221:~/Quant_Poly/
 ```
 
 **上传 config：**
 ```bash
 scp -i "Kross_Ireland.pem" -r \
-  "D:/cc_workspace/Quant_Poly/config" \
+  "config" \
   ubuntu@54.195.185.221:~/Quant_Poly/
 ```
 
