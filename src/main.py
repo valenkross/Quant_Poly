@@ -1847,6 +1847,19 @@ class TradingEngine:
             # OB重定价保护：fv与市场mid差异>25c说明做市商正在撤单重挂，ask侧空置
             # 此时force_fak提交必然被拒（无对手方），禁用force_fak等OB重新稳定
             _fv_mid_gap = abs((sig.fair_value_up or 0.5) - mid_up)
+            # ====== 闸5 (8-13): 置信度封顶闸 ======
+            # 校准研究(401笔成交按conf分桶): C桶(1.0-1.2) 胜率65.7%/ROI+19.6% 是真 alpha；
+            # D桶(1.2-1.5) 胜率49.6%/ROI-23.0%、E桶(≥1.5封顶) ROI-3.9% —— conf>1.2 系统性
+            # 反向。机制：conf 冲高 = fv 大幅偏离盘口共识的"模型赢辩论、市场赢结算"形态，
+            # 且 Kelly 按 edge 放大仓位，错的确信亏得最多(3539516 conf=1.57 -$13.05)。
+            # 封顶闸拦截 conf 超阈值的入场；<=0 关闭
+            _max_conf = self.config["execution"].get("max_entry_confidence", 0)
+            if _max_conf > 0 and (sig.confidence or 0) > _max_conf:
+                logger.info(
+                    f"[置信度封顶闸] 拦截 conf={sig.confidence:.2f}>{_max_conf:.2f} "
+                    f"edge={sig.edge:.3f} 方向={sig.direction} 市场={market.market_id[:16]}"
+                )
+                continue
             # ====== 闸2 (8-10): 临结算 fv-mid 共识闸 ======
             # 复盘 3434284: 低波动窗口 fv 失真，与盘口 mid 分歧 55c+ 持续 2 分钟，
             # edge=fv-price 把模型失真误判为大 edge，临结算逆盘口共识入场 → -$20.7。

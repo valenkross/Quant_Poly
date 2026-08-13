@@ -279,6 +279,7 @@ execution:
   settle_gate_remaining_s: 120       # 闸2 (8-10): 临结算 fv-mid 共识闸生效窗口（剩余秒数）
   settle_gate_fv_mid_max_gap: 0.25   # 闸2: 临结算时 fv 与盘口 mid 最大允许分歧；超出=模型失真非 edge，拦截入场
   fv_mid_gate_max_disp_pct: 0.05     # 闸4 (8-12): 低位移共识闸——现货位移低于此值(%)时，任意 T 都要求 fv-mid 分歧 < settle_gate_fv_mid_max_gap
+  max_entry_confidence: 1.25         # 闸5 (8-13): 置信度封顶闸——conf>此值禁入场。校准研究401笔: 1.0-1.2胜率65.7%/ROI+19.6%，>1.2系统性反向(D桶胜率49.6%/-23%)；<=0 关闭
   baseline_lock_max_delay_s: 3.0     # 基准卫生 (8-12): 开盘价锁定只接受窗口起点±该容差(秒)内的 CL tick，否则标记基准污染禁入场
   early_noise_gate_elapsed_s: 30     # 闸3 (8-10): 开盘噪声闸——elapsed<30s 内位移未达下限禁入场（复盘3448744: 开盘14秒对0.02%噪声高置信入场→-$12.48）
   early_noise_gate_min_disp_pct: 0.05 # 闸3: 开盘段放行所需最小位移（百分点）；≥此值=真急拉/急杀，方向有信息量
