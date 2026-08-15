@@ -1456,7 +1456,7 @@ class TradingEngine:
                             _persist_r = self._lag_cfg.get("spot_persist_max_retrace_ratio", 0.30)
                             _persist_ok = True
                             _px_win = [p for _, p in self.btc_feed.get_prices_window(_persist_w)]
-                            if _px_win:
+                            if _px_win and self._lag_cfg.get("spot_persist_enabled", True):  # 8-15: 开关停用
                                 if _spot_move > 0:
                                     _extreme_leg = max(_px_win) - market.start_price
                                     _cur_leg = _spot_px - market.start_price
@@ -1491,7 +1491,8 @@ class TradingEngine:
                                     _bk_t = self.ob_manager.get_book(_lag_tok)
                                     _ask_now = _bk_t.best_ask if _bk_t else None
                                     _span = _now_ts - _t0
-                                    if _ask0 is not None and _ask_now is not None and _span >= 2.0:
+                                    if (_ask0 is not None and _ask_now is not None and _span >= 2.0
+                                            and self._lag_cfg.get("ask_mom_enabled", True)):  # 8-15: 开关停用
                                         _drop = _ask0 - _ask_now
                                         if _drop > _mom_rate * _span:
                                             _mom_ok = False
@@ -1505,7 +1506,8 @@ class TradingEngine:
                             _vel_th = self._lag_cfg.get("spot_vel_max_adverse_pct", 0.01)
                             _vel_ok = True
                             _px_vel = [p for _, p in self.btc_feed.get_prices_window(_vel_w)]
-                            if len(_px_vel) >= 2:
+                            if (len(_px_vel) >= 2
+                                    and self._lag_cfg.get("spot_vel_enabled", True)):  # 8-15: 开关停用
                                 _recent_move = 100.0 * (_spot_px - _px_vel[0]) / _px_vel[0]
                                 if _recent_move * _spot_move < 0 and abs(_recent_move) >= _vel_th:
                                     _vel_ok = False
