@@ -288,6 +288,9 @@ execution:
   baseline_lock_max_delay_s: 3.0     # 基准卫生 (8-12): 开盘价锁定只接受窗口起点±该容差(秒)内的 CL tick，否则标记基准污染禁入场
   early_noise_gate_elapsed_s: 30     # 闸3 (8-10): 开盘噪声闸——elapsed<30s 内位移未达下限禁入场（复盘3448744: 开盘14秒对0.02%噪声高置信入场→-$12.48）
   early_noise_gate_min_disp_pct: 0.05 # 闸3: 开盘段放行所需最小位移（百分点）；≥此值=真急拉/急杀，方向有信息量
+  mid_deadzone_gate_enabled: true    # 闸6 (8-16): 中窗死区闸——全量577笔micro分层: 60-90s入场 n=79 WR 44.3% -$105.6，W26-W33连续5周全部低于盈亏平衡线；此段FV易过度自信+GTC被动成交接飞刀，验证后可改false回退
+  mid_deadzone_start_s: 60           # 闸6: 死区起点（距窗口起点秒数，含）
+  mid_deadzone_end_s: 90             # 闸6: 死区终点（距窗口起点秒数，不含）
   ob_recovery_cooldown_s: 20     # OB降级恢复后冷却期（秒）— 刚恢复的OB数据不稳定，复盘（2023023）5s后入场即亏；从60s降至20s减少错失机会
   ob_fallback_min_edge: 0.15    # P2: OB降级后最低 edge 门槛（正常≈0.10，降级时提高至0.15）且禁止 mean_reversion
   entry_rest_max_ask_divergence: 0.05  # 入场前REST ask与WS ask最大允许偏差（0.05=5c）；超出则拦截入场，防WS快照陈旧；复盘（2058489）WS=0.51 REST=0.34差0.17被漏进

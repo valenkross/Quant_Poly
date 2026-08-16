@@ -1917,6 +1917,22 @@ class TradingEngine:
                         f"方向={sig.direction} 市场={market.market_id[:16]}"
                     )
                     continue
+
+            # ====== 闸6 (8-16): 中窗死区闸 ======
+            # 全量577笔micro成交分层: 窗口起点后60-90s是头号亏损源(n=79, WR 44.3%, -$105.6)，
+            # W26-W33 连续5周全部低于盈亏平衡线(36%-57%)，无一周例外。
+            # 机制: 该时段FV易飙至0.8+但现货位移仅0.02-0.04%(过度自信)，入场后GTC被动
+            # 成交=接飞刀(8-12验尸9连亏路径)。此时间段一律禁新开仓；验证后可随时改enabled关闭
+            _dz_enabled = self.config["execution"].get("mid_deadzone_gate_enabled", True)
+            _dz_start = self.config["execution"].get("mid_deadzone_start_s", 60)
+            _dz_end = self.config["execution"].get("mid_deadzone_end_s", 90)
+            if _dz_enabled and _dz_start <= _elapsed_in_window < _dz_end:
+                logger.info(
+                    f"[闸6死区闸] 拦截 elapsed={_elapsed_in_window:.0f}s "
+                    f"在[{_dz_start},{_dz_end})s死区 方向={sig.direction} "
+                    f"策略={getattr(sig,'strategy','')} 市场={market.market_id[:16]}"
+                )
+                continue
             # P3-2 (8-06): 高价区间优先 GTC maker 入场（省 7% taker fee）
             # 当入场价 ≥ 0.55 时，不强制 FAK，让 GTC 被动挂单成交
             _implied_entry_price = max(mid_up, 1.0 - mid_up)  # 买入价≈mid或补集
