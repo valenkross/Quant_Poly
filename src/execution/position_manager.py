@@ -292,14 +292,28 @@ class PositionManager:
                 if shares < 0.05:
                     logger.warning(f"启动时跳过尘埃仓位: {mid[:20]} shares={shares:.4f} < 0.05")
                     continue
-                # 从 slug 解析实际结算时间戳（窗口开始+间隔），过期市场直接丢弃
+                # 从 slug 解析实际结算时间戳（窗口开始+间隔）。过期市场不载入持仓，
+                # 但入待对账队列——结算对账循环查 Gamma 权威结果后补写 SETTLE 行
+                # (8-17修C: 3620537事故——每日计划重启斩断结算写入, 启动直接丢弃致赢单丢账)
                 slug = info.get("slug", "")
                 if slug:
                     resolution_ts = self._slug_resolution_ts(slug)
                     if resolution_ts > 0 and now_ts > resolution_ts + 300:  # 过期超过5min
+                        _cost = shares * info["avg_price"]
+                        _fee = shares * self.taker_fee_rate * info["avg_price"] * (1.0 - info["avg_price"])
+                        self._pending_reconcile[mid] = {
+                            "ts": datetime.now(timezone.utc).isoformat(),
+                            "direction": info["direction"],
+                            "shares": shares,
+                            "cost": _cost,
+                            "fee": _fee,
+                            "missing_settle": True,
+                        }
+                        self._save_pending_reconcile()
                         logger.warning(
-                            f"启动时丢弃过期市场残余仓位: {mid[:20]} slug={slug} "
-                            f"shares={shares:.4f} (结算时间已过{int((now_ts - resolution_ts)/60)}min)"
+                            f"启动时发现过期市场残余仓位: {mid[:20]} slug={slug} "
+                            f"shares={shares:.4f} (结算时间已过{int((now_ts - resolution_ts)/60)}min) "
+                            f"→ 入待对账队列, 查Gamma后补写SETTLE行"
                         )
                         self._settled_ids.add(mid)
                         continue
@@ -867,6 +881,70 @@ class PositionManager:
             f"累计={self._total_pnl:+.2f} [Gamma权威]"
         )
         return delta
+
+    def write_missing_settlement(self, market_id: str, correct_won: bool) -> Optional[float]:
+        """8-17修C: 补写丢失的 SETTLE 行（启动时残余仓位入队的项目）。
+
+        与 correct_settlement 不同：原 CSV 无 SETTLE 行，这里新增一行并计入累计。
+        链上 redeem 若已完成则钱已入账，本方法只修账本；未完成则仅记 LOSS 账，
+        token 留在链上由链上对账流程处理。
+        """
+        item = self._pending_reconcile.get(market_id)
+        if item is None or not item.get("missing_settle"):
+            return None
+        shares = float(item["shares"])
+        cost = float(item["cost"])
+        fee = float(item.get("fee", 0.0))
+        recovered = shares if correct_won else 0.0
+        pnl = recovered - cost - fee
+        self._total_pnl += pnl
+        self._trade_count += 1
+        if pnl > 0:
+            self._win_count += 1
+            outcome = "WIN"
+        else:
+            outcome = "LOSS"
+
+        # 从 CSV 的 BUY 行取 signal_source/model 字段，保持统计口径一致
+        sig_src, mdl_ver, mdl_temp = "microstructure", "", 1.0
+        try:
+            with open(self.trade_log_path, "r", newline="") as f:
+                for row in csv.DictReader(f):
+                    if row.get("market_id") == market_id and row.get("action") == "BUY":
+                        sig_src = row.get("signal_source") or "microstructure"
+                        mdl_ver = row.get("model_version", "")
+                        try:
+                            mdl_temp = float(row.get("model_temperature") or 1.0)
+                        except (TypeError, ValueError):
+                            mdl_temp = 1.0
+                        break
+        except Exception:
+            pass
+
+        record = TradeRecord(
+            timestamp=datetime.now(timezone.utc).isoformat(),
+            market_id=market_id,
+            direction=item.get("direction", ""),
+            action="SETTLE",
+            shares=shares,
+            price=1.0 if correct_won else 0.0,
+            amount_usdc=recovered,
+            pnl=pnl,
+            outcome=outcome,
+            signal_source=sig_src,
+            model_version=mdl_ver,
+            model_temperature=mdl_temp,
+        )
+        self._trade_history.append(record)
+        self._append_log(record)
+        self._pending_reconcile.pop(market_id, None)
+        self._save_pending_reconcile()
+        logger.warning(
+            f"[补写SETTLE] 市场={market_id[:20]} {item.get('direction','?')} "
+            f"shares={shares:.2f} {'WIN' if correct_won else 'LOSS'} P&L={pnl:+.2f} "
+            f"累计={self._total_pnl:+.2f} [Gamma权威补记]"
+        )
+        return pnl
 
     def _rewrite_settle_row(self, market_id: str, price: float, amount: float,
                             pnl: float, outcome: str) -> None:

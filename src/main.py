@@ -1029,7 +1029,11 @@ class TradingEngine:
                         logger.warning(f"[结算对账] 无法映射方向 {direction}，放弃: 市场={mid[:20]}")
                         self.pos_mgr.drop_pending_reconcile(mid)
                         continue
-                    self.pos_mgr.correct_settlement(mid, correct_won)
+                    # 8-17修C: 启动残余仓位补记路径——无原SETTLE行，新增而非纠错
+                    if item.get("missing_settle"):
+                        self.pos_mgr.write_missing_settlement(mid, correct_won)
+                    else:
+                        self.pos_mgr.correct_settlement(mid, correct_won)
             except asyncio.CancelledError:
                 raise
             except Exception as e:
