@@ -287,10 +287,30 @@ class PositionManager:
                 return
             count = 0
             now_ts = __import__("time").time()
+            # 8-28防幽灵仓: 扫CSV已结算市场集合——3710307事故: 修C只continue不持久化,
+            # 且零交易日无任何其他仓位变动触发_save_positions, 幽灵仓永远留在文件里,
+            # 每次重启重新入队补写一条重复SETTLE(9天虚亏$45.95)。CSV已有SETTLE行=账已记, 直接跳过。
+            csv_settled: set[str] = set()
+            try:
+                with open(self.trade_log_path, "r", newline="") as f:
+                    for row in csv.DictReader(f):
+                        if row.get("action") == "SETTLE" and row.get("market_id"):
+                            csv_settled.add(row["market_id"])
+            except Exception:
+                pass
+            dropped_any = False
             for mid, info in data.items():
                 shares = info["shares"]
                 if shares < 0.05:
                     logger.warning(f"启动时跳过尘埃仓位: {mid[:20]} shares={shares:.4f} < 0.05")
+                    dropped_any = True
+                    continue
+                if mid in csv_settled:
+                    logger.warning(
+                        f"启动时跳过已结算市场残余仓位: {mid[:20]} shares={shares:.4f} "
+                        f"(trades.csv已有SETTLE行, 不再载入/不再补写) [8-28防幽灵仓]"
+                    )
+                    dropped_any = True
                     continue
                 # 从 slug 解析实际结算时间戳（窗口开始+间隔）。过期市场不载入持仓，
                 # 但入待对账队列——结算对账循环查 Gamma 权威结果后补写 SETTLE 行
@@ -316,6 +336,7 @@ class PositionManager:
                             f"→ 入待对账队列, 查Gamma后补写SETTLE行"
                         )
                         self._settled_ids.add(mid)
+                        dropped_any = True
                         continue
                 self._positions[mid] = Position(
                     market_id=info["market_id"],
@@ -334,6 +355,10 @@ class PositionManager:
                     hold_to_settlement=info.get("hold_to_settlement", False),
                 )
                 count += 1
+            # 8-28防幽灵仓: 剔除后立即持久化, 否则文件里的残余仓位下次启动又被发现,
+            # 形成 重启→入队→补写重复SETTLE→再发现 的死循环(3710307事故根因)
+            if dropped_any:
+                self._save_positions()
             if count > 0:
                 logger.warning(
                     f"从磁盘恢复 {count} 个持仓: "
@@ -892,6 +917,21 @@ class PositionManager:
         item = self._pending_reconcile.get(market_id)
         if item is None or not item.get("missing_settle"):
             return None
+        # 8-28防幽灵仓: 补写前查CSV是否已有该市场SETTLE行——有则账已记, 只出队不重记,
+        # 避免任何路径重复入账(3710307事故: 9天重复9条虚亏$45.95)
+        try:
+            with open(self.trade_log_path, "r", newline="") as f:
+                for row in csv.DictReader(f):
+                    if row.get("market_id") == market_id and row.get("action") == "SETTLE":
+                        logger.warning(
+                            f"[补写SETTLE] 跳过: 市场={market_id[:20]} CSV已有SETTLE行, "
+                            f"仅移出待对账队列不重复记账"
+                        )
+                        self._pending_reconcile.pop(market_id, None)
+                        self._save_pending_reconcile()
+                        return None
+        except Exception:
+            pass
         shares = float(item["shares"])
         cost = float(item["cost"])
         fee = float(item.get("fee", 0.0))
