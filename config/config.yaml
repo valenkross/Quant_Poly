@@ -117,7 +117,7 @@ strategy:
 
   # 微结构信号模型（v2 — BTC tick 数据驱动）
   microstructure:
-    enabled: true   # 8-06 重启: 471笔实盘61.1%WR+$39PnL, 0.50-0.55区间70.7%WR+$71。原"49.6%无alpha"为短期样本误判
+    enabled: false  # 9-02: 用户拍板全停，microstructure 一并关闭（此前 Lag Sniper 停火后 microstructure 自动恢复并下单 $19.80 GTC）
     micro_weight: 0.80          # 微结构模型权重（80%）
     obi_weight: 0.20            # Polymarket OBI 辅助权重（20%）
     momentum_windows: [5, 15, 60]   # 动量多窗口（秒）
