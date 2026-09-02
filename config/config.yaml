@@ -9,7 +9,7 @@ network:
 # 稳健性(新鲜度≤2s+剔贴线<0.02%): 249次 WR75% EV+0.220。历史实盘同型24单22胜。
 # 机制: 窗口后段 BTC(Chainlink同结算源)已动, 顺向token报价未跟上 → FAK吃单。
 lag_sniper:
-  enabled: true
+  enabled: false         # 9-02: 用户拍板停火（8-28以来45单17W28L净−$50.91，价带+FAK机制在当前微观结构下只能捕获逆向选择库存）
   exclusive: true       # 8-28回滚v2.4-stable: false→true, lag_sniper独跑(=v2.4时代形态)。历史: 8-06 true→false恢复micro并行; 8-28因lag 29.4%WR+micro被Double Discount闸冻结, 用户拍板整体回v2.4验证黄金期参数。改此值需重启进程(启动时缓存)
   min_elapsed_s: 180    # 7-12 150→180: 8天模拟 263次WR75% EV+0.222 vs 150s起339次70%/+0.169, 净总EV+8%且方差更小; 实盘首日两亏单均159-164s入场(move未站稳段)。太早=方向未定
   max_elapsed_s: 270    # 上限(太晚吃不到/结算竞态)
