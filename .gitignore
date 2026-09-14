@@ -13,6 +13,9 @@ build/
 .env.*
 !.env.example
 
+# Polymarket 账户信息（钱包地址等，本地私有，不入库 — 用户 9-14 指定）
+docs/polymarket_account.md
+
 # Logs
 logs/*.log
 logs/*.csv
